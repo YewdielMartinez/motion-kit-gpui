@@ -17,7 +17,7 @@ Solo Windows de momento: es donde se prueba y donde corre el parche de gpui (ver
 | [`mk_icons`](crates/mk_icons) | 52 iconos pixel art de 16×16 (SVG de `<rect>` con `crispEdges`) más 15 iconos de tipo de archivo, el `enum Icon` / `FileIcon` y un `AssetSource` embebido. Un test verifica las reglas de los SVG. |
 | [`mk_ui`](crates/mk_ui) | Componentes: botones (`Button`, `ActionButton`, `IconButton`, `GhostButton`), `Pill`, `TextField` / `TextArea` (IME, portapapeles), `Select`, `Checkbox`, `RadioGroup`, `Toggle`, `Slider`, `SegmentedControl`, `Popover`, `Tooltip`, `VirtualList`, `ListRow`, `SettingRow`, `Card`, `DitherMeter`, `Spinner`, `EmptyState`, `DropZone`, texto seleccionable, anillo de foco de teclado y una sonda de auditoría de maquetación. Feature `test-support` con ayudantes de test. |
 | [`mk_panels`](crates/mk_panels) | El contrato de paneles: `PanelProvider` (una vista que puede vivir en cualquier zona), `TabModel` / `TabHandle` (una pestaña que se pinta como píldora o como fila de sidebar) y `PanelRegistry`. |
-| [`examples/gallery`](examples/gallery) | Galería con todos los componentes en oscuro, claro y OLED. |
+| [`examples/gallery`](examples/gallery) | `mk-gallery`: la app para explorar tokens, iconos, componentes y paneles (ver [Galería](#galería)). |
 
 ## Instalación
 
@@ -120,24 +120,53 @@ pasa por parámetro (`Select::placeholder`, `EmptyState::new(title)`, `format_el
 6. **Pixel art como acento:** iconos de 16×16 en rejilla de 1 px sin antialias, medidores con dither.
 7. **Movimiento solo en hover / press** (120 ms, escala 0,97 al pulsar). Nada animado en reposo: 0 % de CPU.
 
-## Galería y capturas
+## Galería
+
+`mk-gallery` es la app para explorar el kit: tokens, iconos, cada componente con todas sus variantes y
+estados en vivo, y una demo de `mk_panels`. Cada ejemplo trae su fragmento de código (copiable); los
+fragmentos salen de [`examples/gallery/src/snippets.rs`](examples/gallery/src/snippets.rs), que compila con la
+crate, así que no pueden quedarse desfasados respecto a la API.
 
 ```powershell
-cargo run -p gallery --release -- dark      # dark | light | oled
-# opciones: --closed (popover cerrado)  --rings (anillos de foco forzados)  --select-open
+cargo run -p mk-gallery --release
+cargo run -p mk-gallery --release -- --page select --theme oled --open
 ```
+
+| Opción | Qué hace |
+|---|---|
+| `--page <id>` | Página inicial: `colores`, `tipografia`, `espaciado`, `radios`, `movimiento`, `iconos`, `button`, `action-button`, `pill`, `icon-button`, `segmented-control`, `toggle`, `slider`, `swatch`, `checkbox`, `select`, `text-field`, `tooltip`, `popover`, `list`, `setting-row`, `card`, `meter`, `status`, `empty-state`, `drop-zone`, `focus-card`, `selectable-text`, `paneles`. |
+| `--theme <light\|dark\|oled>` | Modo inicial (también se cambia en la cabecera). |
+| `--lang <es\|en>` | Idioma de los textos de la galería. |
+| `--accent <#RRGGBB>` | Acento inicial (`Theme::with_accent`). |
+| `--size <AnchoxAlto>` | Tamaño de la ventana en px lógicos (mínimo 720×480). |
+| `--open` | Abre el desplegable / popover de la página o enfoca su primer campo, para capturas. |
+
+Teclado: `Tab` / `Mayús+Tab` recorren todos los controles, `Alt+↑` / `Alt+↓` cambian de página y `Ctrl+B`
+muestra la barra lateral cuando la ventana es estrecha (menos de 960 px). Los anillos de foco de las
+columnas «Foco de teclado» están forzados para que se vean sin pulsar nada. En reposo no se anima nada: las
+demos de movimiento son animaciones de una sola vez; solo `StatusGlyph::Working` y `Spinner` se mueven, y solo
+en su página.
 
 `scripts/shot.ps1` abre un exe, espera y guarda su ventana en un PNG con `PrintWindow` (funciona con la
 ventana tapada y no envía ninguna entrada):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/shot.ps1 `
-  -Exe target/release/gallery.exe -Out shots/dark.png -ExeArgs dark
+  -Exe target/release/mk-gallery.exe -Out shots/select.png -ExeArgs "--page,select,--theme,oled,--open"
 ```
 
-| Oscuro | Claro | OLED |
-|---|---|---|
-| ![dark](docs/screenshots/gallery-dark.png) | ![light](docs/screenshots/gallery-light.png) | ![oled](docs/screenshots/gallery-oled.png) |
+| Colores · claro | Iconos · oscuro |
+|---|---|
+| ![Colores](docs/screenshots/gallery-colores-light.png) | ![Iconos](docs/screenshots/gallery-iconos-dark.png) |
+| **Button · oscuro** | **TextField · claro** |
+| ![Button](docs/screenshots/gallery-button-dark.png) | ![TextField](docs/screenshots/gallery-text-field-light.png) |
+| **Select · OLED** | **Paneles · oscuro** |
+| ![Select](docs/screenshots/gallery-select-oled.png) | ![Paneles](docs/screenshots/gallery-paneles-dark.png) |
+
+Las capturas de las seis páginas en los tres modos están en [`docs/screenshots`](docs/screenshots).
+
+Cada etiqueta `v*` genera un release **en borrador** con `mk-gallery.exe` y su `.sha256`
+([`.github/workflows/release.yml`](.github/workflows/release.yml)); publicarlo es un paso manual.
 
 ## Desarrollo
 

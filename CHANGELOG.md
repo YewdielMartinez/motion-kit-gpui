@@ -5,6 +5,17 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). E
 
 ## [Sin publicar]
 
+### Añadido
+- `mk-gallery` (`examples/gallery`): la galería pasa a ser una app de exploración tipo storybook. Barra lateral
+  con Fundamentos (colores copiables, tipografía, espaciado, radios, movimiento con demos de las curvas),
+  Iconos (búsqueda, clic para copiar `Icon::Nombre`), una página por componente con todas sus variantes y
+  estados, y una demo de `mk_panels` con zonas y pestañas. Cabecera con ES / EN, tema Claro / Oscuro / OLED y
+  acento (presets o hex propio) en vivo; responsive hasta 720 px y navegable con teclado. Los fragmentos de
+  código se extraen de `snippets.rs`, que compila con la crate, así que siempre coinciden con la API.
+  Opciones `--page`, `--theme`, `--lang`, `--accent`, `--size` y `--open` para capturas.
+- `release.yml`: con una etiqueta `v*` compila `mk-gallery.exe` en `windows-latest` y lo adjunta (con su SHA256)
+  a un release en borrador.
+
 ## [0.1.0] - 2026-11-30
 
 Primera versión: extracción de la UI reutilizable de Selachi.

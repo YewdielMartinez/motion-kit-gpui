@@ -1,0 +1,70 @@
+# Release de mk-gallery. Con una etiqueta `v*` compila `mk-gallery.exe` en windows-latest y lo adjunta, con su
+# SHA256, a un release EN BORRADOR. Nunca publica: revisar y publicar el borrador es un paso manual.
+#
+# Acciones fijadas por SHA completo (la versión va en el comentario), como en ci.yml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # crear el release en borrador y subir los archivos
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  gallery:
+    name: mk-gallery.exe (borrador)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Rust (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-gpui-${{ hashFiles('vendor/gpui/**', 'patches/gpui-motion-kit.patch') }}
+          save-if: false
+
+      - name: cargo build --release -p mk-gallery
+        run: cargo build --release --locked -p mk-gallery
+
+      - name: Prepare assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/mk-gallery.exe dist/mk-gallery.exe
+          $hash = (Get-FileHash dist/mk-gallery.exe -Algorithm SHA256).Hash.ToLower()
+          # Formato de sha256sum: "<hash>  <archivo>".
+          Set-Content -Path dist/mk-gallery.exe.sha256 -Value "$hash  mk-gallery.exe" -NoNewline -Encoding ascii
+          Get-Content dist/mk-gallery.exe.sha256
+
+      # Crea el borrador si no existe; si ya existe (un re-run), solo reemplaza los archivos.
+      # Un release ya publicado no se toca: el paso falla en lugar de modificarlo.
+      - name: Upload to draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $existing = gh release view $env:TAG --json isDraft 2>$null | ConvertFrom-Json
+          if ($null -eq $existing) {
+            gh release create $env:TAG --draft --verify-tag --title "motion-kit-gpui $env:TAG" `
+              --notes "Borrador generado por CI. Revisa los archivos y publícalo a mano." `
+              dist/mk-gallery.exe dist/mk-gallery.exe.sha256
+          } elseif ($existing.isDraft) {
+            gh release upload $env:TAG dist/mk-gallery.exe dist/mk-gallery.exe.sha256 --clobber
+          } else {
+            Write-Error "El release $env:TAG ya está publicado: no se modifica."
+            exit 1
+          }

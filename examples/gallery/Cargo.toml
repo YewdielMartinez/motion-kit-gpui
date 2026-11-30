@@ -1,11 +1,15 @@
 [package]
-name = "gallery"
+name = "mk-gallery"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 publish = false
-description = "Gallery of every motion-kit-gpui component in dark / light / OLED"
+description = "Storybook of motion-kit-gpui: tokens, icons, every component and a panels demo"
+
+[[bin]]
+name = "mk-gallery"
+path = "src/main.rs"
 
 [lints]
 workspace = true

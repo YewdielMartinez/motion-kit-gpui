@@ -1951,17 +1951,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gallery"
-version = "0.1.0"
-dependencies = [
- "gpui",
- "mk_icons",
- "mk_panels",
- "mk_theme",
- "mk_ui",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3258,6 +3247,17 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mk-gallery"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "mk_icons",
+ "mk_panels",
+ "mk_theme",
+ "mk_ui",
 ]
 
 [[package]]

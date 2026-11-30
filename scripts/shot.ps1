@@ -3,7 +3,7 @@
     Launches an exe, waits, saves its main window to a PNG through PrintWindow (works while the window is
     covered, sends no input), and closes it. Falls back to a screen copy when PrintWindow returns a blank frame.
 .EXAMPLE
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/shot.ps1 -Exe target/release/gallery.exe -Out shots/dark.png -ExeArgs dark
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/shot.ps1 -Exe target/release/mk-gallery.exe -Out shots/colores.png -ExeArgs "--page,colores,--theme,dark"
 #>
 param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out, [int]$WaitSeconds = 5, [string[]]$ExeArgs = @())
 Add-Type -AssemblyName System.Drawing
