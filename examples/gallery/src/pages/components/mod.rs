@@ -1,0 +1,106 @@
+//! Componentes: one page per mk_ui component, with every variant and state live. Each page is a
+//! file here exposing `render`; the registry (`pages/registry.rs`) is what lists them.
+
+use gpui::{App, ClickEvent, Entity, Window};
+use mk_ui::RowStatus;
+
+use crate::app::Gallery;
+use crate::pages::Demo;
+
+/// Callback that updates the demo state with the value a control reports.
+fn upd<A: 'static>(
+    this: &Entity<Gallery>,
+    f: impl Fn(&mut Demo, A) + 'static,
+) -> impl Fn(A, &mut Window, &mut App) + 'static {
+    let this = this.clone();
+    move |v, _, cx| {
+        this.update(cx, |g, cx| {
+            f(&mut g.demo, v);
+            cx.notify();
+        })
+    }
+}
+
+/// Click callback that updates the demo state.
+fn click(
+    this: &Entity<Gallery>,
+    f: impl Fn(&mut Demo) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let this = this.clone();
+    move |_, _, cx| {
+        this.update(cx, |g, cx| {
+            f(&mut g.demo);
+            cx.notify();
+        })
+    }
+}
+
+fn noop(_: &ClickEvent, _: &mut Window, _: &mut App) {}
+
+const ROWS: [(&str, &str, &str, &str, RowStatus); 6] = [
+    (
+        "Refactor del parser",
+        "Parser refactor",
+        "kit · feat/parser",
+        "49m",
+        RowStatus::Working,
+    ),
+    (
+        "Panel de procesos",
+        "Process panel",
+        "kit · procs",
+        "12m",
+        RowStatus::Waiting,
+    ),
+    (
+        "Barra de estado al kit",
+        "Status bar into the kit",
+        "kit · main",
+        "2h",
+        RowStatus::Done,
+    ),
+    (
+        "Costes por rama",
+        "Costs per branch",
+        "kit · billing",
+        "3m",
+        RowStatus::Error,
+    ),
+    (
+        "Persistencia del layout",
+        "Layout persistence",
+        "kit · store",
+        "1h",
+        RowStatus::Done,
+    ),
+    (
+        "Visor con resaltado",
+        "Viewer with highlighting",
+        "kit · viewer",
+        "8m",
+        RowStatus::Waiting,
+    ),
+];
+
+pub mod action_button;
+pub mod button;
+pub mod card;
+pub mod checkbox;
+pub mod drop_zone;
+pub mod empty_state;
+pub mod focus_card;
+pub mod icon_button;
+pub mod list;
+pub mod meter;
+pub mod pill;
+pub mod popover;
+pub mod segmented;
+pub mod select;
+pub mod selectable_text;
+pub mod setting_row;
+pub mod slider;
+pub mod status;
+pub mod swatch;
+pub mod text_field;
+pub mod toggle;
+pub mod tooltip;

@@ -1,0 +1,300 @@
+//! The page registry: the one list of every page of the gallery (id, section, title, renderer,
+//! snippets). The sidebar, `--page`, Alt+Up/Down and the snippet tests all read it.
+//!
+//! # Adding a component page
+//!
+//! 1. Create `pages/components/<name>.rs` with
+//!    `pub fn render(g: &mut Gallery, p: &P, cx: &mut Context<Gallery>) -> AnyElement` that ends in
+//!    `p.section_page(lead, blocks)` (the section eyebrow and the title come from the registry).
+//! 2. Add `pub mod <name>;` to `pages/components/mod.rs`.
+//! 3. Add a line to [`REGISTRY`] inside the "Componentes" group:
+//!    `PageDef::new("<id>", Components, same("<Title>"), components::<name>::render)`
+//!    plus `.snippets(&["<key>"])`, `.aliases(&["<alias>"])` or `.on_open(components::<name>::open)`
+//!    when needed. The render function gets `window` too when it is written as
+//!    `|g, p, window, cx| ...`.
+//! 4. If it shows code, create `snippets/<name>.rs` and list it in `snippets/mod.rs`.
+//!
+//! The integrator of each batch applies steps 2-4 (rule 2 of `docs/plan-de-port.md`); the page file
+//! and the snippet file belong to whoever builds the component.
+
+use gpui::{AnyElement, Context, Window};
+
+use super::{P, components, motion};
+use crate::app::Gallery;
+use crate::nav::Section::{self, Components, Foundations};
+
+/// Builds the whole page (scaffold included).
+pub type RenderFn = fn(&mut Gallery, &P, &mut Window, &mut Context<Gallery>) -> AnyElement;
+
+/// Opens the page's overlay for `--open` (a select list, a popover, a focused field).
+pub type OpenFn = fn(&mut Gallery, &mut Window, &mut Context<Gallery>);
+
+/// One page. Build with [`PageDef::new`] and the `const` builders.
+pub struct PageDef {
+    /// The `--page` value.
+    pub id: &'static str,
+    /// Other accepted `--page` values.
+    pub aliases: &'static [&'static str],
+    pub section: Section,
+    /// Sidebar label and page title, `(es, en)`.
+    pub title: (&'static str, &'static str),
+    pub render: RenderFn,
+    /// Keys of the snippets the page shows (`snippets/<page>.rs`); a test checks they exist.
+    pub snippets: &'static [&'static str],
+    /// `--open` hook; without it `--open` opens the header's accent popover.
+    pub open: Option<OpenFn>,
+}
+
+/// A title that is the same in both languages (component type names).
+pub const fn same(s: &'static str) -> (&'static str, &'static str) {
+    (s, s)
+}
+
+impl PageDef {
+    pub const fn new(
+        id: &'static str,
+        section: Section,
+        title: (&'static str, &'static str),
+        render: RenderFn,
+    ) -> Self {
+        Self {
+            id,
+            aliases: &[],
+            section,
+            title,
+            render,
+            snippets: &[],
+            open: None,
+        }
+    }
+
+    pub const fn aliases(mut self, aliases: &'static [&'static str]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    pub const fn snippets(mut self, keys: &'static [&'static str]) -> Self {
+        self.snippets = keys;
+        self
+    }
+
+    pub const fn on_open(mut self, open: OpenFn) -> Self {
+        self.open = Some(open);
+        self
+    }
+}
+
+/// Every page, grouped by section in sidebar order (a test checks the grouping).
+pub static REGISTRY: &[PageDef] = &[
+    // --- Fundamentos ---------------------------------------------------------------------
+    PageDef::new(
+        "colores",
+        Foundations,
+        ("Colores", "Colors"),
+        |g, p, _, _| g.page_colors(p),
+    )
+    .aliases(&["colors", "colours"])
+    .snippets(&["colors"]),
+    PageDef::new(
+        "tipografia",
+        Foundations,
+        ("Tipografía", "Typography"),
+        |g, p, _, _| g.page_typography(p),
+    )
+    .aliases(&["typography"])
+    .snippets(&["typography"]),
+    PageDef::new(
+        "espaciado",
+        Foundations,
+        ("Espaciado", "Spacing"),
+        |g, p, _, _| g.page_spacing(p),
+    )
+    .aliases(&["spacing"])
+    .snippets(&["spacing"]),
+    PageDef::new("radios", Foundations, ("Radios", "Radii"), |g, p, _, _| {
+        g.page_radii(p)
+    })
+    .aliases(&["radii"])
+    .snippets(&["radii"]),
+    PageDef::new(
+        "movimiento",
+        Foundations,
+        ("Movimiento", "Motion"),
+        motion::render,
+    )
+    .aliases(&["motion"])
+    .snippets(motion::SNIPPETS),
+    // --- Iconos --------------------------------------------------------------------------
+    PageDef::new(
+        "iconos",
+        Section::Icons,
+        same("Icon · FileIcon"),
+        |g, p, _, cx| g.page_icons(p, cx),
+    )
+    .aliases(&["icons"])
+    .snippets(&["icons"]),
+    // --- Componentes ---------------------------------------------------------------------
+    PageDef::new(
+        "button",
+        Components,
+        same("Button"),
+        components::button::render,
+    )
+    .snippets(&["button-variants", "button-states"]),
+    PageDef::new(
+        "action-button",
+        Components,
+        same("ActionButton"),
+        components::action_button::render,
+    )
+    .snippets(&["action-button"]),
+    PageDef::new("pill", Components, same("Pill"), components::pill::render)
+        .snippets(&["pill-tabs", "pill-nav"]),
+    PageDef::new(
+        "icon-button",
+        Components,
+        same("IconButton"),
+        components::icon_button::render,
+    )
+    .snippets(&["icon-button"]),
+    PageDef::new(
+        "segmented-control",
+        Components,
+        same("SegmentedControl"),
+        components::segmented::render,
+    )
+    .aliases(&["segmented"])
+    .snippets(&["segmented", "segmented-icons"]),
+    PageDef::new(
+        "toggle",
+        Components,
+        same("Toggle"),
+        components::toggle::render,
+    )
+    .snippets(&["toggle"]),
+    PageDef::new(
+        "slider",
+        Components,
+        same("Slider"),
+        components::slider::render,
+    )
+    .snippets(&["slider"]),
+    PageDef::new(
+        "swatch",
+        Components,
+        same("SwatchRow"),
+        components::swatch::render,
+    )
+    .snippets(&["swatch"]),
+    PageDef::new(
+        "checkbox",
+        Components,
+        same("Checkbox · Radio"),
+        components::checkbox::render,
+    )
+    .snippets(&["checkbox", "radio-group", "radio-row"]),
+    PageDef::new(
+        "select",
+        Components,
+        same("Select"),
+        components::select::render,
+    )
+    .snippets(&["select"])
+    .on_open(components::select::open),
+    PageDef::new(
+        "text-field",
+        Components,
+        same("TextField · TextArea"),
+        components::text_field::render,
+    )
+    .aliases(&["textfield", "textarea", "text-area"])
+    .snippets(&["text-field", "text-field-variants"])
+    .on_open(components::text_field::open),
+    PageDef::new(
+        "tooltip",
+        Components,
+        same("Tooltip"),
+        components::tooltip::render,
+    )
+    .snippets(&["tooltip"]),
+    PageDef::new(
+        "popover",
+        Components,
+        same("Popover"),
+        components::popover::render,
+    )
+    .snippets(&["popover"])
+    .on_open(components::popover::open),
+    PageDef::new(
+        "list",
+        Components,
+        same("ListRow · VirtualList"),
+        components::list::render,
+    )
+    .snippets(&["list-row", "virtual-list"]),
+    PageDef::new(
+        "setting-row",
+        Components,
+        same("SettingRow"),
+        components::setting_row::render,
+    )
+    .snippets(&["setting-row"]),
+    PageDef::new(
+        "card",
+        Components,
+        same("Card · SectionLabel"),
+        components::card::render,
+    )
+    .snippets(&["card"]),
+    PageDef::new(
+        "meter",
+        Components,
+        same("DitherMeter"),
+        components::meter::render,
+    )
+    .snippets(&["meter"]),
+    PageDef::new(
+        "status",
+        Components,
+        same("StatusGlyph · Spinner"),
+        components::status::render,
+    )
+    .snippets(&["status"]),
+    PageDef::new(
+        "empty-state",
+        Components,
+        same("EmptyState"),
+        components::empty_state::render,
+    )
+    .snippets(&["empty-state"]),
+    PageDef::new(
+        "drop-zone",
+        Components,
+        same("DropZone"),
+        components::drop_zone::render,
+    )
+    .snippets(&["drop-zone"]),
+    PageDef::new(
+        "focus-card",
+        Components,
+        same("FocusCard"),
+        components::focus_card::render,
+    )
+    .snippets(&["focus-card"]),
+    PageDef::new(
+        "selectable-text",
+        Components,
+        same("SelectableText"),
+        components::selectable_text::render,
+    )
+    .snippets(&["selectable-text"]),
+    // --- Paneles -------------------------------------------------------------------------
+    PageDef::new(
+        "paneles",
+        Section::Panels,
+        ("Zonas y pestañas", "Zones and tabs"),
+        |g, p, window, cx| g.page_panels(p, window, cx),
+    )
+    .aliases(&["panels"])
+    .snippets(&["panels"]),
+];

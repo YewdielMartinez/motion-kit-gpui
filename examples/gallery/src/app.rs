@@ -1,6 +1,8 @@
 //! The gallery shell: header (language, theme, accent), sidebar navigation, the page area, the
 //! "copied" toast and the keyboard shortcuts.
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
@@ -71,6 +73,8 @@ pub struct Gallery {
     pub selects: Vec<Entity<Select>>,
     pub demo: Demo,
     pub panels: PanelsDemo,
+    /// Per-page state that does not need the theme (see [`Gallery::state`]).
+    page_state: HashMap<TypeId, Box<dyn Any>>,
 }
 
 impl Gallery {
@@ -127,22 +131,26 @@ impl Gallery {
             selects,
             demo,
             panels,
+            page_state: HashMap::new(),
         }
+    }
+
+    /// The state of a page, created with `Default` the first time it is asked for. Each page keeps
+    /// its own struct here, so adding a page does not touch [`Demo`]. Entities that must follow the
+    /// theme (text fields, selects) still go through [`Demo`].
+    pub fn state<T: Default + 'static>(&mut self) -> &mut T {
+        self.page_state
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::new(T::default()))
+            .downcast_mut::<T>()
+            .unwrap_or_else(|| unreachable!("page state is keyed by its own type"))
     }
 
     /// Opens the overlay of the current page (select list, popover): `--open`.
     pub fn open_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.page {
-            Page::Select => {
-                let s = self.demo.select.clone();
-                s.update(cx, |s, cx| s.open(cx));
-            }
-            Page::Popover => self.demo.popover_open = true,
-            Page::TextField => {
-                let f = self.demo.tf_name.clone();
-                f.read(cx).focus(window);
-            }
-            _ => self.accent_open = true,
+        match self.page.def().open {
+            Some(open) => open(self, window, cx),
+            None => self.accent_open = true,
         }
         cx.notify();
     }
@@ -417,7 +425,7 @@ impl Gallery {
                     .px(px(12.0))
                     .child(SectionLabel::new(&t, section.title(l)).uppercase(true)),
             );
-            for page in Page::ALL.into_iter().filter(|p| p.section() == section) {
+            for page in Page::all().filter(|p| p.section() == section) {
                 list = list.child(
                     Pill::new(format!("nav-{}", page.id()), &t)
                         .full_width(true)

@@ -5,7 +5,7 @@
 //!                                      [--accent #RRGGBB] [--size 1440x900] [--open]
 //! ```
 //!
-//! `--page` takes the ids of [`nav::Page::id`] (`colores`, `iconos`, `button`, `text-field`,
+//! `--page` takes the ids of the registry (`pages/registry.rs`) (`colores`, `iconos`, `button`, `text-field`,
 //! `select`, `paneles`...); `--open` opens the page's overlay (select list, popover) and focuses
 //! the first text field, for captures without synthetic input. Keyboard: Tab / Shift+Tab move
 //! between controls, Alt+Up / Alt+Down change page, Ctrl+B shows the sidebar on narrow windows.
@@ -34,7 +34,7 @@ struct Cli {
 
 fn parse(args: &[String]) -> Result<Cli, String> {
     let mut opts = Options {
-        page: Page::Colors,
+        page: Page::FIRST,
         mode: Mode::Dark,
         lang: Lang::Es,
         accent: 0x00AAFF,
@@ -52,7 +52,7 @@ fn parse(args: &[String]) -> Result<Cli, String> {
             "--page" => {
                 let v = value("--page")?;
                 opts.page = Page::from_id(&v).ok_or_else(|| {
-                    let ids: Vec<_> = Page::ALL.iter().map(|p| p.id()).collect();
+                    let ids: Vec<_> = Page::all().map(|p| p.id()).collect();
                     format!("unknown page `{v}`; pages: {}", ids.join(", "))
                 })?;
             }
@@ -149,7 +149,7 @@ mod tests {
             "--page select --theme oled --lang en --open --size 800x600",
         ))
         .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(cli.opts.page, Page::Select);
+        assert_eq!(Some(cli.opts.page), Page::from_id("select"));
         assert_eq!(cli.opts.mode, Mode::Oled);
         assert_eq!(cli.opts.lang, Lang::En);
         assert!(cli.opts.open);

@@ -4,7 +4,9 @@
 pub mod components;
 pub mod foundations;
 pub mod icons;
+pub mod motion;
 pub mod panels;
+pub mod registry;
 
 use gpui::{
     AnyElement, Context, Entity, FontWeight, HighlightStyle, IntoElement, SharedString, StyledText,
@@ -20,47 +22,6 @@ use crate::app::Gallery;
 use crate::code::{Tok, highlight, snippet};
 use crate::i18n::Lang;
 use crate::nav::Page;
-
-/// Every snippet key a page shows (checked by a test in `code.rs`).
-#[cfg(test)]
-pub const SNIPPET_KEYS: &[&str] = &[
-    "colors",
-    "typography",
-    "spacing",
-    "radii",
-    "motion",
-    "icons",
-    "button-variants",
-    "button-states",
-    "action-button",
-    "pill-tabs",
-    "pill-nav",
-    "icon-button",
-    "segmented",
-    "segmented-icons",
-    "toggle",
-    "slider",
-    "swatch",
-    "checkbox",
-    "radio-group",
-    "radio-row",
-    "select",
-    "text-field",
-    "text-field-variants",
-    "tooltip",
-    "popover",
-    "list-row",
-    "virtual-list",
-    "setting-row",
-    "card",
-    "meter",
-    "status",
-    "empty-state",
-    "drop-zone",
-    "focus-card",
-    "selectable-text",
-    "panels",
-];
 
 /// Ids of the controls drawn in their "keyboard focus" state (the ring is forced, no input needed).
 pub const FORCED_RINGS: &[&str] = &[
@@ -128,8 +89,6 @@ pub struct Demo {
     pub popover_open: bool,
     pub popover_end_open: bool,
     pub focus_card: usize,
-    pub motion_runs: [usize; 5],
-    pub motion_speed: usize,
     pub list_scroll: mk_ui::UniformListScrollHandle,
     pub meter: f32,
 }
@@ -283,8 +242,6 @@ impl Demo {
             popover_open: false,
             popover_end_open: false,
             focus_card: 0,
-            motion_runs: [0; 5],
-            motion_speed: 3,
             list_scroll: mk_ui::UniformListScrollHandle::new(),
             meter: 0.55,
         }
@@ -311,6 +268,8 @@ pub struct P {
     pub t: Theme,
     pub l: Lang,
     pub this: Entity<Gallery>,
+    /// The page being rendered (its registry entry gives the title and section).
+    pub current: Page,
     pub copied: Option<SharedString>,
     /// Width of the page column (content area minus padding).
     pub width: f32,
@@ -321,6 +280,17 @@ pub struct P {
 impl P {
     pub fn tr(&self, es: &'static str, en: &'static str) -> &'static str {
         self.l.t(es, en)
+    }
+
+    /// Scaffold of the page being rendered: section eyebrow and title from the registry, then the
+    /// lead paragraph and the blocks.
+    pub fn section_page(&self, lead: &'static str, blocks: Vec<AnyElement>) -> AnyElement {
+        self.page(
+            self.current.section().title(self.l),
+            self.current.label(self.l),
+            lead,
+            blocks,
+        )
     }
 
     /// Page scaffold: eyebrow (section), title, lead paragraph and the blocks.
@@ -568,20 +538,13 @@ impl Gallery {
             t: self.theme,
             l: self.lang,
             this: cx.entity(),
+            current: self.page,
             copied: self.copied.clone(),
             width,
             scale: window.scale_factor(),
         };
-        let page = match self.page {
-            Page::Colors => self.page_colors(&p),
-            Page::Typography => self.page_typography(&p),
-            Page::Spacing => self.page_spacing(&p),
-            Page::Radii => self.page_radii(&p),
-            Page::Motion => self.page_motion(&p),
-            Page::Icons => self.page_icons(&p, cx),
-            Page::Panels => self.page_panels(&p, window, cx),
-            other => self.page_component(other, &p, cx),
-        };
+        let render = self.page.def().render;
+        let page = render(self, &p, window, cx);
         div()
             .w_full()
             .flex()

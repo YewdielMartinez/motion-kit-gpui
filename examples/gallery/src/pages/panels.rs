@@ -1,6 +1,8 @@
 //! Paneles: a working mk_panels shell with three registered panels mounted in the sidebar and
 //! right zones, and tab models listed as pills in the main zone.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, EventEmitter, FontWeight, IntoElement,
     Render, SharedString, Window, div, prelude::*, px,
@@ -15,6 +17,25 @@ use mk_ui::{Icon, IconButton, Pill, SectionLabel, SegmentedControl, StatusGlyph,
 
 use super::P;
 use crate::app::Gallery;
+use crate::i18n::Lang;
+
+/// Language of the demo content. Panel providers and tab models have no access to the gallery
+/// (that is the point of the contract), so the shell publishes the language here before it draws.
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+
+/// Called by the page before it draws, so panels and tabs follow the ES / EN switch.
+fn set_lang(l: Lang) {
+    ENGLISH.store(l == Lang::En, Ordering::Relaxed);
+}
+
+/// The demo text in the current language.
+fn tr(es: &'static str, en: &'static str) -> &'static str {
+    if ENGLISH.load(Ordering::Relaxed) {
+        en
+    } else {
+        es
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Panels
@@ -125,7 +146,7 @@ impl Render for PanelView {
                     (RowStatus::Error, "Release en borrador", "Draft release"),
                 ]
                 .into_iter()
-                .map(|(st, es, _en)| {
+                .map(|(st, es, en)| {
                     row().child(StatusGlyph::new(&t, st)).child(
                         div()
                             .flex_1()
@@ -133,7 +154,7 @@ impl Render for PanelView {
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .child(es),
+                            .child(tr(es, en)),
                     )
                 }),
             ),
@@ -173,9 +194,9 @@ impl PanelProvider for Provider {
     }
     fn title(&self) -> SharedString {
         match self.kind {
-            Kind::Files => "Archivos",
-            Kind::Outline => "Esquema",
-            Kind::Notes => "Notas",
+            Kind::Files => tr("Archivos", "Files"),
+            Kind::Outline => tr("Esquema", "Outline"),
+            Kind::Notes => tr("Notas", "Notes"),
         }
         .into()
     }
@@ -233,7 +254,8 @@ pub fn register(cx: &mut App) {
 
 struct DocView {
     theme: Theme,
-    lines: Vec<&'static str>,
+    /// `(es, en)` per line; code lines are the same in both.
+    lines: Vec<(&'static str, &'static str)>,
 }
 
 impl Render for DocView {
@@ -260,7 +282,10 @@ impl Render for DocView {
                             .text_color(t.colors.outline)
                             .child(format!("{}", i + 1)),
                     )
-                    .child(if l.is_empty() { " " } else { *l })
+                    .child(match tr(l.0, l.1) {
+                        "" => " ",
+                        line => line,
+                    })
             }))
     }
 }
@@ -332,7 +357,7 @@ impl PanelsDemo {
                    icon: TabIcon,
                    status: Option<RowStatus>,
                    pinned: bool,
-                   lines: Vec<&'static str>,
+                   lines: Vec<(&'static str, &'static str)>,
                    cx: &mut Context<Gallery>| {
             let body = cx.new(|_| DocView { theme, lines });
             TabHandle::new(cx.new(|_| DocTab {
@@ -349,7 +374,7 @@ impl PanelsDemo {
                 TabIcon::Kind(Icon::Snippet),
                 None,
                 true,
-                vec![
+                [
                     "fn main() {",
                     "    Application::new()",
                     "        .with_assets(mk_icons::Assets)",
@@ -358,7 +383,9 @@ impl PanelsDemo {
                     "            mk_gallery::open(cx);",
                     "        });",
                     "}",
-                ],
+                ]
+                .map(|l| (l, l))
+                .to_vec(),
                 cx,
             ),
             doc(
@@ -367,10 +394,16 @@ impl PanelsDemo {
                 Some(RowStatus::Done),
                 false,
                 vec![
-                    "# motion-kit-gpui",
-                    "",
-                    "Zonas separadas por tono, no por líneas.",
-                    "Tarjetas que flotan. Pixel art como detalle.",
+                    ("# motion-kit-gpui", "# motion-kit-gpui"),
+                    ("", ""),
+                    (
+                        "Zonas separadas por tono, no por líneas.",
+                        "Zones separated by tone, not by lines.",
+                    ),
+                    (
+                        "Tarjetas que flotan. Pixel art como detalle.",
+                        "Cards that float. Pixel art as a detail.",
+                    ),
                 ],
                 cx,
             ),
@@ -380,9 +413,18 @@ impl PanelsDemo {
                 Some(RowStatus::Waiting),
                 false,
                 vec![
-                    "// TabModel: la pestaña es dueña de sus recursos.",
-                    "// Al cerrarla, el shell suelta la entidad y",
-                    "// todo lo que posee se libera con ella.",
+                    (
+                        "// TabModel: la pestaña es dueña de sus recursos.",
+                        "// TabModel: the tab owns its resources.",
+                    ),
+                    (
+                        "// Al cerrarla, el shell suelta la entidad y",
+                        "// When it is closed, the shell drops the entity and",
+                    ),
+                    (
+                        "// todo lo que posee se libera con ella.",
+                        "// everything it owns is released with it.",
+                    ),
                 ],
                 cx,
             ),
@@ -630,6 +672,7 @@ impl Gallery {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        set_lang(p.l);
         let t = p.t;
         let c = t.colors;
         let stacked = p.width < 760.0;

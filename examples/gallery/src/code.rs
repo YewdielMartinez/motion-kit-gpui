@@ -1,26 +1,29 @@
-//! Code snippets: extraction from `snippets.rs` and a tiny Rust highlighter.
+//! Code snippets: extraction from the `snippets/` modules and a tiny Rust highlighter.
 
 use std::ops::Range;
 
-/// The source of the compiled snippets (see [`crate::snippets`]).
-const SOURCE: &str = include_str!("snippets.rs");
-
-/// The text of snippet `key`: the lines between `// [key]` and the next `// [/]`, dedented.
-/// An unknown key returns an empty string (a test checks every key the pages use).
+/// The text of snippet `key`: the lines between `// [key]` and the next `// [/]`, dedented, taken
+/// from the first snippet module that has it (see [`crate::snippets::SOURCES`]). An unknown key
+/// returns an empty string (a test checks every key the pages use).
 pub fn snippet(key: &str) -> String {
     let open = format!("// [{key}]");
     let mut lines = Vec::new();
-    let mut inside = false;
-    for line in SOURCE.lines() {
-        let trimmed = line.trim();
-        if !inside {
-            inside = trimmed == open;
-            continue;
+    for source in crate::snippets::SOURCES {
+        let mut inside = false;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if !inside {
+                inside = trimmed == open;
+                continue;
+            }
+            if trimmed == "// [/]" {
+                break;
+            }
+            lines.push(line.trim_end());
         }
-        if trimmed == "// [/]" {
+        if inside {
             break;
         }
-        lines.push(line.trim_end());
     }
     let indent = lines
         .iter()
@@ -109,11 +112,48 @@ pub fn highlight(line: &str) -> Vec<(Range<usize>, Tok)> {
 mod tests {
     use super::*;
 
-    /// Every snippet key the pages use exists and is not empty.
+    /// Every snippet key the registry lists exists and is not empty.
     #[test]
     fn every_used_key_has_a_snippet() {
-        for key in crate::pages::SNIPPET_KEYS {
-            assert!(!snippet(key).trim().is_empty(), "missing snippet {key}");
+        for def in crate::pages::registry::REGISTRY {
+            for key in def.snippets {
+                assert!(
+                    !snippet(key).trim().is_empty(),
+                    "page `{}`: missing snippet `{key}`",
+                    def.id
+                );
+            }
+        }
+    }
+
+    /// A key is defined once across all modules, and every defined key is listed by some page.
+    #[test]
+    fn snippet_keys_are_unique_and_all_used() {
+        let mut defined = Vec::new();
+        for source in crate::snippets::SOURCES {
+            for line in source.lines() {
+                let t = line.trim();
+                if let Some(key) = t.strip_prefix("// [").and_then(|r| r.strip_suffix(']'))
+                    && key != "/"
+                {
+                    defined.push(key);
+                }
+            }
+        }
+        let mut sorted = defined.clone();
+        sorted.sort_unstable();
+        let total = sorted.len();
+        sorted.dedup();
+        assert_eq!(sorted.len(), total, "a snippet key is defined twice");
+        let used: Vec<_> = crate::pages::registry::REGISTRY
+            .iter()
+            .flat_map(|d| d.snippets.iter().copied())
+            .collect();
+        for key in defined {
+            assert!(
+                used.contains(&key),
+                "snippet `{key}` is not used by any page"
+            );
         }
     }
 
