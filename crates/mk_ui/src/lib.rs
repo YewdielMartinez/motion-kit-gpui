@@ -26,8 +26,24 @@
 //! | Text | [`SelectableText`] + [`SelectionGroup`] (drag, word and paragraph selection, `Ctrl+C`, `Ctrl+A`, links) |
 //! | Lists | [`VirtualList`], [`ListRow`], [`RadioRow`], [`FocusCard`], [`EmptyState`], [`DropZone`] |
 //! | Layout | [`SectionLabel`], [`Card`], [`MeasuredWidth`] + [`WidthClass`] |
-//! | Motion | [`motion`]: [`motion::Tween`], [`motion::SpringValue`], [`motion::stagger`], [`state_layer`], [`DISABLED_OPACITY`], [`elevation`], [`reduced_motion`] |
+//! | Motion | [`motion`] (all of it; the main items are also at the crate root): values [`Tween`], [`SpringValue`], [`Stagger`]; element effects [`press_squash`], [`shake`], [`ring_pulse`], [`enter`] / [`exit`] ([`Enter`], [`Exit`]), [`collapse`]; text [`RollingText`], [`TweenNumber`], [`NumberFormat`]; origin [`SlideIndicator`] ([`IndicatorMotion`]), [`Morph`]; canvas [`Burst`], [`DrawPath`], [`Confetti`]; plus [`state_layer`], [`DISABLED_OPACITY`], [`elevation`], [`reduced_motion`] / [`set_motion_preference`] |
 //! | Tests | [`testing`], [`layout_audit`] (feature `test-support`) |
+//!
+//! # Motion
+//!
+//! The motion layer ([`motion`]) follows the web kit's curves and durations and always lets the
+//! control act first (the animation only decorates the change). Every primitive animates only
+//! while something runs (0 frames asked at rest), reaches its final state at once under reduced
+//! motion ([`set_motion_preference`] / the Windows "Show animations" setting) and takes its time
+//! from [`motion::now`], so tests can freeze it (`motion::testing`, feature `test-support`).
+//!
+//! ```
+//! use mk_ui::{Tween, motion::{duration, ease}};
+//!
+//! let mut thumb = Tween::new(0.0_f32);
+//! thumb.to(16.0, duration::BASE, ease::SWATCH); // retargets from wherever it is painted now
+//! # let _ = thumb.target();
+//! ```
 //!
 //! # Keyboard
 //!
@@ -82,8 +98,10 @@ pub use measure::{MeasuredWidth, WidthClass, WindowClass, is_narrow};
 pub use meter::DitherMeter;
 pub use mk_icons::{self, Icon, RotatedIcon, Rotation, icon, icon_at, icon_rotated};
 pub use motion::{
-    DISABLED_OPACITY, Interaction, MotionPreference, elevation, reduced_motion,
-    set_motion_preference, set_reduced_motion, state_layer,
+    Burst, Confetti, DISABLED_OPACITY, DrawPath, Enter, Exit, IndicatorMotion, Interaction, Morph,
+    MotionPreference, NumberFormat, RollingText, SlideIndicator, SpringValue, Stagger, Tween,
+    TweenNumber, collapse, elevation, enter, exit, press_squash, reduced_motion, ring_pulse,
+    set_motion_preference, set_reduced_motion, shake, state_layer,
 };
 pub use pill::{Pill, PillSize};
 pub use popover::{Cancel as PopoverCancel, Placement, Popover, SHEET_BELOW_WIDTH};

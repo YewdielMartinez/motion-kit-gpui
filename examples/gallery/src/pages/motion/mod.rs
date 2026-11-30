@@ -1,20 +1,19 @@
-//! Movimiento: the frame counter, the curves and springs of `mk_theme`, and one section per
-//! group of motion primitives of `mk_ui::motion`.
+//! Movimiento: the frame counter (with the reduced-motion switch), the curves and springs of
+//! `mk_theme`, and one live section per group of motion primitives of `mk_ui::motion`.
 //!
 //! Every primitive group has its own file with a `blocks` function that returns the examples of
-//! that group, so the agents that build them touch only their file:
+//! that group and a `Demo` struct with its state (kept in [`State`]):
 //!
-//! | file | group | lote |
-//! |---|---|---|
-//! | `basics.rs` | `Tween`, `SpringValue`, `stagger`, `state_layer` | 1a |
-//! | `elements.rs` | `press_squash`, `shake`, `ring_pulse`, `enter` / `exit`, `collapse` | 1b |
-//! | `text.rs` | `RollingText`, `TweenNumber` | 1c |
-//! | `indicator.rs` | `SlideIndicator`, `morph_rect` | 1d |
-//! | `canvas.rs` | `Burst`, `DrawPath`, `Confetti` | 1e |
+//! | file | group |
+//! |---|---|
+//! | `basics.rs` | `Tween`, `SpringValue`, `Stagger`, `state_layer`, `DISABLED_OPACITY`, `elevation` |
+//! | `elements.rs` | `press_squash`, `shake`, `ring_pulse`, `enter` / `exit`, `collapse` |
+//! | `text.rs` | `RollingText`, `TweenNumber` |
+//! | `indicator.rs` | `SlideIndicator` (`SWATCH` and `DOCK_PILL`), `Morph` |
+//! | `canvas.rs` | `Burst`, `DrawPath`, `Confetti` |
 //!
-//! Replace the `pending` placeholder of a primitive with its live example (use [`State::play`] in
-//! the handlers that start an animation so the frame counter measures it). Do not use an API that
-//! is not in `main` yet.
+//! Handlers that start an animation go through [`play`] so the frame counter measures it. Each
+//! example shows a compile-checked snippet from `snippets/motion.rs` (keys in [`SNIPPETS`]).
 
 mod basics;
 mod canvas;
@@ -26,15 +25,37 @@ mod springs;
 mod text;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, IntoElement, Window, div,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, IntoElement, SharedString,
+    Window, div, prelude::*, px,
 };
+use mk_ui::{Button, Icon};
 
 use super::P;
 use crate::app::Gallery;
 
 /// Snippet keys of this page (declared in `snippets/motion.rs`).
-pub const SNIPPETS: &[&str] = &["motion", "motion-web-curves", "motion-springs"];
+pub const SNIPPETS: &[&str] = &[
+    "motion",
+    "motion-web-curves",
+    "motion-springs",
+    "motion-reduced",
+    "motion-tween",
+    "motion-spring-value",
+    "motion-stagger",
+    "motion-state-layer",
+    "motion-press",
+    "motion-shake",
+    "motion-ring",
+    "motion-enter-exit",
+    "motion-collapse",
+    "motion-rolling-text",
+    "motion-tween-number",
+    "motion-slide-indicator",
+    "motion-morph",
+    "motion-burst",
+    "motion-draw-path",
+    "motion-confetti",
+];
 
 /// State of the page (kept in `Gallery::state`).
 pub struct State {
@@ -49,6 +70,11 @@ pub struct State {
     web_speed: usize,
     web_runs: [usize; 29],
     spring_runs: [usize; 9],
+    basics: basics::Demo,
+    elements: elements::Demo,
+    text: text::Demo,
+    indicator: indicator::Demo,
+    canvas: canvas::Demo,
 }
 
 impl Default for State {
@@ -62,6 +88,11 @@ impl Default for State {
             web_speed: 1,
             web_runs: [0; 29],
             spring_runs: [0; 9],
+            basics: basics::Demo::default(),
+            elements: elements::Demo::default(),
+            text: text::Demo::default(),
+            indicator: indicator::Demo::default(),
+            canvas: canvas::Demo::default(),
         }
     }
 }
@@ -135,40 +166,51 @@ fn heading(p: &P, es: &'static str, en: &'static str, lote: &'static str) -> Any
         .into_any_element()
 }
 
-/// Placeholder of a primitive that has not landed yet: the card keeps its place on the page and
-/// the agent that implements it replaces this call with the live example.
-fn pending(
+/// A button that starts a demo: marks the playback for the frame counter, then runs `f` on the
+/// page state.
+pub(super) fn play(
     p: &P,
-    name: &'static str,
-    lote: &'static str,
-    es: &'static str,
-    en: &'static str,
-) -> AnyElement {
-    let c = p.t.colors;
-    let stage = div()
+    id: impl Into<SharedString>,
+    label: &'static str,
+    f: impl Fn(&mut State) + 'static,
+) -> Button {
+    Button::tonal(id, &p.t, label)
+        .icon(Icon::Send)
+        .on_click(on_click(&p.this, move |s| {
+            s.play();
+            f(s);
+        }))
+}
+
+/// A quiet button for secondary actions (reset, step back); it does not start a playback.
+pub(super) fn quiet(
+    p: &P,
+    id: impl Into<SharedString>,
+    label: &'static str,
+    f: impl Fn(&mut State) + 'static,
+) -> Button {
+    Button::ghost(id, &p.t, label).on_click(on_click(&p.this, f))
+}
+
+/// The recessed area where a demo plays.
+pub(super) fn well(p: &P) -> Div {
+    div()
+        .p(px(16.0))
+        .rounded(px(12.0))
+        .bg(p.t.colors.surface_0)
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+}
+
+/// A wrapping row of controls.
+pub(super) fn controls(gap: f32) -> Div {
+    div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(12.0))
-        .child(
-            div()
-                .h(px(24.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .rounded(px(8.0))
-                .bg(c.surface_2)
-                .font_family(p.t.typography.mono_family)
-                .text_size(px(12.0))
-                .text_color(c.muted)
-                .child(
-                    p.tr("Disponible en el lote ", "Available in batch ")
-                        .to_owned()
-                        + lote,
-                ),
-        );
-    p.example(name, Some(p.tr(es, en)), stage, None)
+        .gap(px(gap))
 }
 
 /// The cell of a wrapping grid of cards.
@@ -187,13 +229,34 @@ fn card(p: &P, w: f32) -> Div {
 pub fn render(
     g: &mut Gallery,
     p: &P,
-    _window: &mut Window,
+    window: &mut Window,
     _cx: &mut Context<Gallery>,
 ) -> AnyElement {
     // The render itself is the frame being counted.
     g.state::<State>().frames += 1;
 
     let mut blocks = vec![frames::block(g, p)];
+    blocks.push(heading(p, "Núcleo", "Core", "mk_ui::motion"));
+    blocks.extend(basics::blocks(g, p, window));
+    blocks.push(heading(p, "Elementos", "Elements", "mk_ui::motion"));
+    blocks.extend(elements::blocks(g, p));
+    blocks.push(heading(
+        p,
+        "Cifras y texto",
+        "Numbers and text",
+        "mk_ui::motion",
+    ));
+    blocks.extend(text::blocks(g, p, window));
+    blocks.push(heading(
+        p,
+        "Indicador y morph",
+        "Indicator and morph",
+        "mk_ui::motion",
+    ));
+    blocks.extend(indicator::blocks(g, p, window));
+    blocks.push(heading(p, "Canvas", "Canvas", "mk_ui::motion"));
+    blocks.extend(canvas::blocks(g, p));
+
     blocks.push(heading(
         p,
         "Curvas y resortes",
@@ -202,31 +265,10 @@ pub fn render(
     ));
     blocks.extend(curves::blocks(g, p));
     blocks.extend(springs::blocks(g, p));
-    blocks.push(heading(p, "Núcleo", "Core", "mk_ui::motion · 1a"));
-    blocks.extend(basics::blocks(g, p));
-    blocks.push(heading(p, "Elementos", "Elements", "mk_ui::motion · 1b"));
-    blocks.extend(elements::blocks(g, p));
-    blocks.push(heading(
-        p,
-        "Cifras y texto",
-        "Numbers and text",
-        "mk_ui::motion · 1c",
-    ));
-    blocks.extend(text::blocks(g, p));
-    blocks.push(heading(
-        p,
-        "Indicador y morph",
-        "Indicator and morph",
-        "mk_ui::motion · 1d",
-    ));
-    blocks.extend(indicator::blocks(g, p));
-    blocks.push(heading(p, "Canvas", "Canvas", "mk_ui::motion · 1e"));
-    blocks.extend(canvas::blocks(g, p));
-
     p.section_page(
         p.tr(
-            "Movimiento solo como respuesta (hover, pulsación, apertura), nunca en reposo. Cada demo es una animación de una sola vez: al terminar no queda ningún frame programado.",
-            "Motion only as a response (hover, press, opening), never at rest. Each demo is a one-shot animation: once it ends no frame stays scheduled.",
+            "Movimiento solo como respuesta (hover, pulsación, apertura), nunca en reposo. Cada primitiva de mk_ui::motion tiene aquí su demo en vivo; al terminar la animación no queda ningún frame programado (míralo en el contador).",
+            "Motion only as a response (hover, press, opening), never at rest. Every primitive of mk_ui::motion has its live demo here; once an animation ends no frame stays scheduled (watch the counter).",
         ),
         blocks,
     )

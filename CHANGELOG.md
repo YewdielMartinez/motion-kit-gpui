@@ -6,6 +6,12 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). E
 ## [Sin publicar]
 
 ### Añadido
+- `mk_ui::motion` (lote 1, capa de movimiento): `Tween`, `SpringValue`, `Stagger`, `press_squash`, `shake`, `ring_pulse`,
+  `enter` / `exit`, `collapse`, `RollingText`, `TweenNumber`, `SlideIndicator` (`SWATCH` y `DOCK_PILL`), `Morph`, `Burst`,
+  `DrawPath` y `Confetti`, con movimiento reducido (`set_motion_preference`) y 0 frames en reposo. La API pública es una
+  lista cerrada (`pub use` uno a uno; ayudantes en `motion/internal.rs`) y los elementos principales se reexportan en
+  la raíz de `mk_ui`. La página Movimiento de la galería tiene una demo en vivo de cada primitiva, un interruptor de
+  movimiento reducido y fragmentos que compilan.
 - `mk-gallery` (`examples/gallery`): la galería pasa a ser una app de exploración tipo storybook. Barra lateral
   con Fundamentos (colores copiables, tipografía, espaciado, radios, movimiento con demos de las curvas),
   Iconos (búsqueda, clic para copiar `Icon::Nombre`), una página por componente con todas sus variantes y

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::{Div, IntoElement, ParentElement, Pixels, Styled, div, px};
 
+use super::internal::{drive_frames, power2_in, run_progress};
 use super::now;
-use super::press::{drive_frames, power2_in, run_progress};
 use super::progress;
 
 /// Length of the fold (250 ms, `--mk-dur-fast`).

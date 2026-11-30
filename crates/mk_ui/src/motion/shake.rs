@@ -3,7 +3,7 @@
 //! [`SHAKE_FIELD_DURATION`]).
 //!
 //! GSAP keyframes: the tween's `ease` (`SHAKE`) maps the whole run, and `easeEach`
-//! (`power1.inOut`) eases each of the four legs. [`keyframes`] reproduces that so the same numbers
+//! (`power1.inOut`) eases each of the four legs. `internal::keyframes` reproduces that so the same numbers
 //! come out here.
 
 use std::time::{Duration, Instant};
@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
 use mk_theme::motion::ease;
 
+use super::internal::{drive_frames, keyframes, run_progress};
 use super::now;
-use super::press::{drive_frames, power1_in_out, run_progress};
 
 /// Distance of the web `shake()` (px).
 pub const SHAKE_AMPLITUDE: f32 = 4.0;
@@ -22,22 +22,6 @@ pub const SHAKE_DURATION: Duration = Duration::from_millis(500);
 pub const SHAKE_FIELD_AMPLITUDE: f32 = 5.0;
 /// Length of the shake of an invalid form field (300 ms).
 pub const SHAKE_FIELD_DURATION: Duration = Duration::from_millis(300);
-
-/// GSAP `keyframes: [v0, v1, ..]` at overall progress `p` (`0..=1`): the values are evenly spaced
-/// in time and each leg eases with `power1.inOut`.
-pub(crate) fn keyframes(values: &[f32], p: f32) -> f32 {
-    let legs = values.len().saturating_sub(1);
-    let Some(&last) = values.last() else {
-        return 0.0;
-    };
-    if legs == 0 || p >= 1.0 {
-        return last;
-    }
-    let pos = p.clamp(0.0, 1.0) * legs as f32;
-    let i = (pos.floor() as usize).min(legs - 1);
-    let local = power1_in_out(pos - i as f32);
-    values[i] + (values[i + 1] - values[i]) * local
-}
 
 /// Horizontal offset (px) of a shake of `amplitude` and `duration` that started at `started`, at
 /// `at`: `0` before it, after it, and under reduced motion.

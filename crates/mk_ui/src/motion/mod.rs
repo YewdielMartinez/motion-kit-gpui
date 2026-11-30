@@ -2,7 +2,7 @@
 //! layer, elevation, the reduced-motion switch and the frame accounting behind the "0 frames at
 //! rest" promise. Design: `docs/teoria-de-diseno.md` §8 (§8.6 for this module).
 //!
-//! # Building blocks (lote 1a)
+//! # Building blocks
 //!
 //! | Item | What it is |
 //! |---|---|
@@ -46,31 +46,51 @@
 //!    animation only decorates the change.
 //! 5. **One animation per container**, the items derive their own progress with [`stagger`].
 //!
-//! # Extension points (lotes 1b–1e)
+//! # Element and canvas primitives (lotes 1b-1e)
 //!
-//! The remaining primitives each live in their own file, already declared below and re-exported
-//! with a glob (`pub use press::*;` ...), so **adding them never touches this file**: fill the file,
-//! keep its items `pub`, and they appear as `mk_ui::motion::<Item>`. Keep the tests in the same file
-//! (`#[cfg(test)] mod tests`). Avoid item names already used here (see the table above).
+//! | Item | What it is |
+//! |---|---|
+//! | [`press_squash`] | The web `press()`: squash to .95 x .90 in 100 ms, spring back in 500 ms (a size change, so it takes the control's `size`). |
+//! | [`shake`] / [`shake_with`] | The error shake (`x: [0, -4, 4, -4, 0]`, 500 ms; fields use [`SHAKE_FIELD_AMPLITUDE`]). |
+//! | [`ring_pulse`] | The focus / success ring pulse (a growing and fading outline, 1 s). |
+//! | [`enter`] / [`enter_sized`] / [`enter_with`] + [`Enter`] | Entrance (`Rise`, `Pop`, `Soft`) staggered by item index. |
+//! | [`exit`] + [`Exit`] | Exit (`Up`, `Left`, `Down`); [`exit_done`] says when to remove the item. |
+//! | [`collapse`] | Height fold in 250 ms (`power2.in`); [`collapse_done`] says when to remove the item. |
+//! | [`RollingText`] / [`RollAlign`] / [`RollDirection`] | Digits that roll only where they changed (`rollDigits`) and the slot-text variant. |
+//! | [`TweenNumber`] / [`NumberFormat`] | A counter that counts to its target (`countTo`) with locale-aware formatting. |
+//! | [`SlideIndicator`] / [`IndicatorMotion`] | The sliding selection pill of segmented controls and tabs (`IndicatorMotion::SWATCH` tween or `DOCK_PILL` spring). |
+//! | [`Morph`] / [`morph_rect`] | A surface that grows from its trigger's rectangle (popover, dialog). |
+//! | [`Burst`] | Radial dots + ring (like, check, copy). |
+//! | [`DrawPath`] / [`DrawMode`] | A path that draws itself (check marks, lines, branches). |
+//! | [`Confetti`] | Falling pieces for celebrations. |
 //!
-//! | Lote | File(s) | Expected items |
-//! |---|---|---|
-//! | 1b | `press.rs`, `shake.rs`, `ring.rs`, `enter_exit.rs`, `collapse.rs` | `press_squash`, `shake`, `ring_pulse`, `enter(Enter::{Rise, Pop, Soft}, index)`, `exit(Exit::{Up, Left, Down})`, `collapse` |
-//! | 1c | `rolling_text.rs` | `RollingText` (rollDigits, slot-text), `TweenNumber` (countTo) |
-//! | 1d | `indicator.rs`, `morph.rs` | `SlideIndicator`, `morph_rect` |
-//! | 1e | `burst.rs`, `draw_path.rs`, `confetti.rs` | `Burst`, `DrawPath`, `Confetti` |
+//! The pure parts (`*_at`, `*_pose`, `roll_diff`, ...) take the instant explicitly so they can be
+//! tested without a window.
 //!
-//! What they build on:
+//! The helpers the primitives share (GSAP easings by name, the frame driver, the scaled box) are
+//! private (`internal`): they are not importable from outside this module.
+//!
+//! ```compile_fail
+//! use mk_ui::motion::power2_out; // internal helper: not public API
+//! ```
+//!
+//! ```compile_fail
+//! use mk_ui::motion::run_progress; // internal helper: not public API
+//! ```
+//!
+//! ```compile_fail
+//! use mk_ui::motion::keyframes; // internal helper: not public API
+//! ```
+//!
+//! # Writing a new primitive
 //!
 //! - **Time-boxed effect started by an event** (press, shake, ring, collapse, burst): store
 //!   `Option<Instant>` from [`now`] in the caller's state, compute `t = progress(start, dur, now())`,
 //!   map it with the curve (`ease.solve(t)`, which may overshoot) and call [`request_frame`] while
 //!   `t < 1.0`.
-//! - **Interruptible state value** (indicator rect, thumb, counter): a [`Tween<T>`] (`T: Lerp`, e.g.
-//!   `Bounds<Pixels>` for `SlideIndicator` with `duration::BASE` + `ease::SWATCH`) or a
-//!   [`SpringValue`] per channel (`spring::DOCK_PILL`).
+//! - **Interruptible state value** (indicator rect, thumb, counter): a [`Tween<T>`] (`T: Lerp`) or a
+//!   [`SpringValue`] per channel.
 //! - **Lists / entrances**: [`Stagger`] presets (`Stagger::MENU`, `FLOW`...) over one start instant.
-//! - **Geometry**: `Lerp for Bounds<Pixels>` is `morph_rect`'s core.
 //! - **Tests**: [`testing::FrameProbe`] / [`testing::assert_idle`] for "0 frames at rest",
 //!   [`testing::reduced_motion_override`] for the reduced path (per thread, no races between tests),
 //!   [`testing::freeze_clock`] + [`testing::advance`] to step time.
@@ -82,6 +102,7 @@ use std::time::{Duration, Instant};
 use gpui::Window;
 pub use mk_theme::motion::{CubicBezier, Ease, LinearEase, Spring, ease, spring};
 
+mod internal;
 mod lerp;
 mod spring_value;
 mod stagger;
@@ -96,7 +117,8 @@ pub use state::{
 };
 pub use tween::Tween;
 
-// Lotes 1b–1e: one file each, re-exported by glob (see "Extension points" above).
+// Lotes 1b-1e: one file each, re-exported item by item so the public API is exactly this list
+// (the helpers they share live in the private `internal` module).
 mod burst;
 mod collapse;
 mod confetti;
@@ -108,10 +130,32 @@ mod press;
 mod ring;
 mod rolling_text;
 mod shake;
-#[allow(unused_imports)]
-pub use {
-    burst::*, collapse::*, confetti::*, draw_path::*, enter_exit::*, indicator::*, morph::*,
-    press::*, ring::*, rolling_text::*, shake::*,
+
+pub use burst::{Burst, BurstDot, BurstRing};
+pub use collapse::{
+    COLLAPSE_DURATION, collapse, collapse_amount_at, collapse_done, collapse_done_at,
+    collapse_height_at,
+};
+pub use confetti::{Confetti, ConfettiPiece};
+pub use draw_path::{DrawMode, DrawPath, PathPoint, polyline_length, trim_polyline};
+pub use enter_exit::{
+    EXIT_DURATION, Enter, Exit, Pose, enter, enter_pose, enter_sized, enter_with, exit, exit_done,
+    exit_done_at, exit_pose,
+};
+pub use indicator::{IndicatorMotion, SlideIndicator};
+pub use morph::{FALLBACK_SCALE, Morph, MorphFrame, morph_rect};
+pub use press::{
+    PRESS_DOWN, PRESS_SQUASH_X, PRESS_SQUASH_Y, PRESS_TOTAL, PRESS_UP, Squash, press_squash,
+    squash_at, squash_running,
+};
+pub use ring::{RING_PULSE_DURATION, RING_PULSE_WIDTH, ring_pulse, ring_pulse_width_at};
+pub use rolling_text::{
+    NumberFormat, RollAlign, RollCell, RollDirection, RollFrame, RollingText, TweenNumber,
+    roll_diff,
+};
+pub use shake::{
+    SHAKE_AMPLITUDE, SHAKE_DURATION, SHAKE_FIELD_AMPLITUDE, SHAKE_FIELD_DURATION, shake,
+    shake_offset_at, shake_with,
 };
 
 #[cfg(any(test, feature = "test-support"))]

@@ -1,9 +1,9 @@
 # Plan de port por lotes: motion-kit web → motion-kit-gpui
 
 Entradas: `docs/teoria-de-diseno.md` (reglas y tokens), `docs/inventario-componentes.md` (qué se porta y
-con qué API). El lote 0 (este) está hecho: los tokens web se generan en `mk_theme::tokens`
+con qué API). El lote 0 está hecho: los tokens web se generan en `mk_theme::tokens`
 (`scripts/gen-themes.mjs`), y están `Theme::from_palette`, `MkRoles`, `TypeStyle`, `motion::{Ease,
-LinearEase, Spring, ease, spring, duration::web}` y estos documentos.
+LinearEase, Spring, ease, spring, duration::web}` y estos documentos. El lote 1 (capa de movimiento) también está hecho (ver su sección).
 
 ## Reglas para trabajar en paralelo sin conflictos
 
@@ -13,10 +13,16 @@ LinearEase, Spring, ease, spring, duration::web}` y estos documentos.
    la navegación de la galería (`nav.rs`, `pages/mod.rs`), `snippets.rs`, `i18n.rs`, `mk_icons/src/icon.rs`
    y `README.md`/`CHANGELOG.md`. Los agentes dejan en su informe las líneas que hay que añadir. Un
    **integrador** las aplica al cerrar el lote, en un solo commit.
-3. **Requisito previo de la galería (lote 1, tarea G):** hoy todos los componentes viven en
-   `pages/components.rs` y en un `enum Page` central. Se pasa a un archivo por página con un registro
-   (`pages::REGISTRY: &[PageDef { id, section, title, render }]`) para que añadir una página sea añadir
-   un archivo y una línea. Es terreno del agente de la galería: coordinarlo con él.
+3. **Páginas de la galería (hecho en el lote 1):** una página es un archivo y una entrada en el registro
+   `examples/gallery/src/pages/registry.rs` (`REGISTRY: &[PageDef]`). `PageDef::new(id, section, title,
+   render)` con `title: (es, en)` (`same("Nombre")` si es igual en los dos idiomas) y `render: fn(&mut
+   Gallery, &P, &mut Window, &mut Context<Gallery>) -> AnyElement` (acaba en `p.section_page(lead,
+   blocks)`); builders `.snippets(&["clave"])`, `.aliases(&["alias"])` y `.on_open(fn)` (para `--open`).
+   Pasos: (1) `pages/components/<nombre>.rs` con la función `render`; (2) `pub mod <nombre>;` en
+   `pages/components/mod.rs`; (3) una línea en `REGISTRY` dentro del grupo "Componentes"; (4) si
+   muestra código, `snippets/<nombre>.rs` (fragmentos que compilan, entre `// [clave]` y `// [/]`) y su
+   nombre en `snippets/mod.rs`. El estado propio de una página va en `Gallery::state::<T>()`. El
+   integrador aplica los pasos 2–4 al cerrar el lote.
 4. **Dependencias:** nadie usa una primitiva de movimiento que no esté en `main`. El lote 1 va primero y
    los demás dependen de él. Dentro de un lote, los componentes no dependen entre sí salvo donde se
    indica (→).
@@ -63,6 +69,42 @@ Diseño en la teoría §8.6. Cinco agentes en paralelo después de 1a:
 | 1d Indicador y origen físico | `motion/{indicator,morph}.rs` | `SlideIndicator` (medición en prepaint, `SWATCH` 450 ms o `spring::DOCK_PILL`), `morph_rect` | M |
 | 1e Canvas | `motion/{burst,draw_path,confetti}.rs` | `Burst`, `DrawPath` (progreso sobre un path, para check, líneas y ramas), `Confetti` | M |
 | G Galería | `examples/gallery/...` (agente de la galería) | Registro de páginas por archivo (regla 3) + página "Movimiento" con cada primitiva, las 29 curvas (`ease::ALL`) y los resortes, y un contador de frames | M |
+
+**Estado: hecho** (integrado en el commit «Integración del lote 1»). Commits de las tareas: 1a `baba07a`,
+1b `4efa038`, 1c `6be4339`, 1d `287b9c0`, 1e `0cdd535`, G (registro de páginas) `3a91a20`; la página
+Movimiento con una demo en vivo por primitiva y fragmentos que compilan, la API pública y los
+`pub use` de la raíz, en el commit de integración.
+
+**API pública de `mk_ui::motion`** (lista cerrada: los `pub use` de `motion/mod.rs` son uno a uno, sin
+globs, y los ayudantes compartidos —easings GSAP, `run_progress`, `drive_frames`, `scaled_box`,
+`keyframes`— viven en el módulo privado `motion/internal.rs`; el test `crates/mk_ui/tests/motion_api.rs`
+usa cada elemento y los `compile_fail` de la doc de `motion` comprueban que no se filtran). En la raíz
+de `mk_ui` están además `Tween`, `SpringValue`, `Stagger`, `SlideIndicator`, `IndicatorMotion`, `Morph`,
+`RollingText`, `TweenNumber`, `NumberFormat`, `Burst`, `DrawPath`, `Confetti`, `Enter`, `Exit` y las
+funciones `enter`, `exit`, `press_squash`, `shake`, `ring_pulse`, `collapse`.
+
+**Diferencias de API respecto al plan** (informadas por 1b y la integración):
+
+- `press_squash(el, size, pressed_at)` y `collapse(el, height, started)` reciben el **tamaño** del
+  elemento: gpui no tiene transformaciones, así que la escala es un cambio de tamaño dentro de una caja
+  fija. Lo mismo `enter_sized` para `Pop` y `Soft` (`enter` solo mueve y funde).
+- `enter` / `exit` / `shake` / `ring_pulse` / `collapse` / `press_squash` toman un `Option<Instant>` que
+  guarda quien los usa (`None` = sin efecto: visible y en su sitio); no hay estado oculto. Cada fila del
+  escalonado deduce su progreso de un único instante del contenedor.
+- **Sin desenfoque** (`blur`): gpui no tiene filtros; `enter` / `exit` y `RollingText` compensan con
+  opacidad (y desplazamiento), como indica la teoría §8.3. `slot-text` tampoco inclina las letras.
+- Extremos redondos de `DrawPath`: son dos puntos en los extremos, no un `LineCap` real.
+
+**Pendientes derivados del lote 1:**
+
+- **Tamaño medido** (estado de elemento de gpui): que `press_squash`, `collapse` y `enter_sized` midan
+  el elemento en prepaint y no pidan `size` / `height` explícitos.
+- **Extremos redondos de verdad** en `DrawPath` (y trazos con esquinas redondeadas): necesitan `lyon` /
+  `LineCap` (la opción de `StrokeOptions` no es alcanzable desde `mk_ui`).
+- **Reiniciar `press_squash` a mitad de gesto salta** (vuelve a bajar desde 1,0 en vez de desde la
+  escala actual; como mucho 5 % / 10 % durante 100 ms).
+- El contador de frames de la galería cuenta también los 2–4 renders del arranque (foco, ventana)
+  antes de quedarse quieto; para una prueba estricta de «0 frames» usar `motion::testing::assert_idle`.
 
 Aceptación propia: tests de retarget sin salto, de que el resorte converge y se detiene, de `stagger`, de
 que `RollingText` solo rueda los dígitos que cambian, de movimiento reducido y de 0 frames en reposo.
@@ -163,3 +205,11 @@ la crate `material-colors`, para que `with_accent` dé los 37 roles como en el w
    igualarlos al web.
 4. **Estilo de los ~35 iconos nuevos** antes del lote 4.
 5. **Duraciones:** adoptar 450 ms para las transiciones de estado de los controles (teoría §8.2).
+
+## Decisiones del usuario (2026-11-30) — sustituyen a las propuestas de arriba
+
+1. **Selección activa:** `accent_soft`, como en el motion-kit web, en todos los componentes (navegación, pestañas, filas, segmentados, chips).
+2. **Anillo de foco:** `accent_strong` (`#005EEB`) en modo claro; `#00AAFF` en oscuro y OLED.
+3. **Duraciones:** la escala web (250 / 450 / 700 ms) para las transiciones de estado de los controles.
+4. **OLED:** colores del web (texto `#FFFFFF`, muted `#A1A1A1`, outline `#6E6E6E`, surface_1 `#0C0C0C`).
+5. **Iconos:** se mantienen **los dos estilos**: los iconos de trazo del web (SVG de `icons.ts` y Material Symbols) y el set pixel-art 16×16. `mk_icons` ofrece ambos (p. ej. `IconSet::Stroke` / `IconSet::Pixel`, elegible por tema o por llamada) y los ~35 nuevos se hacen en los dos estilos.

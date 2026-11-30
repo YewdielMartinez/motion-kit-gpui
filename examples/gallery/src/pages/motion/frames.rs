@@ -5,7 +5,7 @@
 //! frames it needed: it must climb while an animation plays and stay still afterwards.
 
 use gpui::{AnyElement, IntoElement, div, prelude::*, px};
-use mk_ui::{Button, Icon};
+use mk_ui::{Button, Icon, MotionPreference, Toggle, motion, set_motion_preference};
 
 use super::{State, on_click};
 use crate::app::Gallery;
@@ -43,6 +43,58 @@ pub fn block(g: &mut Gallery, p: &P) -> AnyElement {
             s.frames = 0;
             s.play();
         }));
+    let reduced = motion::reduced_motion();
+    let pref = match motion::motion_preference() {
+        MotionPreference::System => p.tr("sigue al sistema", "follows the system"),
+        MotionPreference::Reduce => p.tr("reducido por la app", "reduced by the app"),
+        MotionPreference::Full => p.tr("completo por la app", "full, set by the app"),
+    };
+    let system = if motion::system_prefers_reduced() {
+        p.tr("desactivadas", "off")
+    } else {
+        p.tr("activadas", "on")
+    };
+    let switch = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            Toggle::new("motion-reduced", &t)
+                .on(reduced)
+                .on_change(|on, _, cx| {
+                    set_motion_preference(if on {
+                        MotionPreference::Reduce
+                    } else {
+                        MotionPreference::Full
+                    });
+                    cx.refresh_windows();
+                }),
+        )
+        .child(
+            div()
+                .whitespace_nowrap()
+                .text_size(px(14.0))
+                .child(p.tr("Movimiento reducido", "Reduced motion")),
+        )
+        .child(
+            Button::ghost(
+                "motion-follow-system",
+                &t,
+                p.tr("Seguir al sistema", "Follow the system"),
+            )
+            .on_click(|_, _, cx| {
+                set_motion_preference(MotionPreference::System);
+                cx.refresh_windows();
+            }),
+        )
+        .child(p.caption(format!(
+            "{} · {} {}",
+            pref,
+            p.tr("animaciones de Windows", "Windows animations"),
+            system
+        )));
     let stage = div()
         .flex()
         .flex_col()
@@ -62,9 +114,10 @@ pub fn block(g: &mut Gallery, p: &P) -> AnyElement {
                 ))
                 .child(reset),
         )
+        .child(switch)
         .child(p.caption(p.tr(
-            "Pulsa «Reproducir» en cualquier demo de abajo: el segundo número sube mientras dura la animación y se detiene en cuanto termina. Sin tocar nada, ninguno de los dos cambia (el hover de un botón también cuenta: es una respuesta).",
-            "Press “Play” on any demo below: the second number climbs while the animation lasts and stops as soon as it ends. Without touching anything neither changes (hovering a button counts too: it is a response).",
+            "Con «Movimiento reducido» cada demo llega a su estado final al instante (sin desplazamiento ni partículas) y los callbacks se siguen disparando. Pulsa «Reproducir» en cualquier demo de abajo: el segundo número sube mientras dura la animación y se detiene en cuanto termina. Sin tocar nada, ninguno de los dos cambia (el hover de un botón también cuenta: es una respuesta).",
+            "With “Reduced motion” every demo jumps to its final state (no displacement, no particles) and callbacks still fire. Press “Play” on any demo below: the second number climbs while the animation lasts and stops as soon as it ends. Without touching anything neither changes (hovering a button counts too: it is a response).",
         )));
     p.example(
         p.tr("Contador de frames", "Frame counter"),
@@ -73,6 +126,6 @@ pub fn block(g: &mut Gallery, p: &P) -> AnyElement {
             "Every render of the page is a frame that was requested. At rest there must be 0.",
         )),
         stage,
-        None,
+        Some("motion-reduced"),
     )
 }

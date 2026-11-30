@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{Div, Hsla, ParentElement, Styled, div, px};
 
+use super::internal::{drive_frames, keyframes, power1_in_out, run_progress};
 use super::now;
-use super::press::{drive_frames, power1_in_out, run_progress};
-use super::shake::keyframes;
 
 /// Peak width of the ring (px).
 pub const RING_PULSE_WIDTH: f32 = 4.0;

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, Div, IntoElement, ParentElement, Pixels, Size, Styled, div, px};
 use mk_theme::motion::ease;
 
-use super::press::{drive_frames, power2_out, scaled_box};
+use super::internal::{drive_frames, power2_out, scaled_box};
 use super::{Stagger, now, progress};
 
 /// Which entrance (`blurIn(from)`).

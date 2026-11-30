@@ -7,15 +7,15 @@
 //! `dy = h * (1 - sy) / 2` (`docs/teoria-de-diseno.md` §8.3). Text and icons stay centred in the
 //! shrinking box (they are not scaled; at -5 % it is not visible).
 //!
-//! Also home of the small helpers the other lote 1b files share (`pub(crate)`): the GSAP easings
-//! the web uses by name, [`run_progress`], [`drive_frames`] and [`scaled_box`].
+//! The small helpers the lote 1b files share (GSAP easings by name, `run_progress`, `drive_frames`,
+//! `scaled_box`) live in the private `internal` module.
 
 use std::time::{Duration, Instant};
 
-use gpui::{Div, IntoElement, ParentElement, Pixels, Size, Styled, canvas, div, px};
+use gpui::{Div, IntoElement, ParentElement, Pixels, Size};
 use mk_theme::motion::ease;
 
-use super::{progress, request_frame};
+use super::internal::{drive_frames, power2_out, run_progress, scaled_box};
 
 /// Scale on x at the bottom of the press (`scaleX: .95`).
 pub const PRESS_SQUASH_X: f32 = 0.95;
@@ -27,68 +27,6 @@ pub const PRESS_DOWN: Duration = Duration::from_millis(100);
 pub const PRESS_UP: Duration = Duration::from_millis(500);
 /// The whole gesture: [`PRESS_DOWN`] + [`PRESS_UP`] (600 ms).
 pub const PRESS_TOTAL: Duration = Duration::from_millis(600);
-
-/// GSAP `power2.out` (a cubic ease-out): `1 - (1 - t)^3`.
-pub(crate) fn power2_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
-/// GSAP `power2.in` (a cubic ease-in): `t^3`.
-pub(crate) fn power2_in(t: f32) -> f32 {
-    t.clamp(0.0, 1.0).powi(3)
-}
-
-/// GSAP `power1.inOut` (a quadratic ease-in-out).
-pub(crate) fn power1_in_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        2.0 * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
-    }
-}
-
-/// Linear progress of an event-started effect that is **still running** at `at`: `None` when it
-/// was never started, has finished, or reduced motion is on (final state at once).
-pub(crate) fn run_progress(start: Option<Instant>, total: Duration, at: Instant) -> Option<f32> {
-    let p = progress(start?, total, at);
-    (p < 1.0).then_some(p)
-}
-
-/// A zero-size child that asks for the next frame while it is painted: add it to an element only
-/// while its effect runs, so a view at rest asks for nothing.
-pub(crate) fn drive_frames(running: bool) -> Option<impl IntoElement> {
-    running.then(|| {
-        canvas(|_, _, _| (), |_, (), window, _| request_frame(window))
-            .absolute()
-            .w(px(0.0))
-            .h(px(0.0))
-    })
-}
-
-/// A box of fixed `size` whose content is shrunk (or grown, for an overshoot) to `sx` / `sy` of it,
-/// centred: the inner box is inset by `size * (1 - s) / 2`. `el` must fill its box
-/// (`size_full()`), or it keeps its own size and only the box around it changes.
-pub(crate) fn scaled_box(el: impl IntoElement, size: Size<Pixels>, sx: f32, sy: f32) -> Div {
-    let dx = size.width * ((1.0 - sx) / 2.0);
-    let dy = size.height * ((1.0 - sy) / 2.0);
-    div()
-        .relative()
-        .flex_none()
-        .w(size.width)
-        .h(size.height)
-        .child(
-            div()
-                .absolute()
-                .left(dx)
-                .right(dx)
-                .top(dy)
-                .bottom(dy)
-                .flex()
-                .child(el),
-        )
-}
 
 /// How much a control is squashed: `1.0` is its normal size. `x` and `y` can pass `1.0` briefly
 /// while it springs back (the `CLICK` overshoot).
