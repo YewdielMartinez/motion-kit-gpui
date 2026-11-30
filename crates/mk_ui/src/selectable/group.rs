@@ -736,7 +736,7 @@ impl SelectionGroup {
                 self.0.focus.clone(),
                 id.to_string(),
                 Radius::SM,
-                theme.colors.accent,
+                theme.focus_ring(),
             ))
     }
 }

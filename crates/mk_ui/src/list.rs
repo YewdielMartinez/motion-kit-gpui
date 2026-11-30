@@ -456,7 +456,7 @@ impl RenderOnce for ListRow {
         if let Some(f) = self.on_click {
             el = el.cursor_pointer().on_click(move |e, w, cx| f(e, w, cx));
         }
-        focus::wire(el, focus, &id, Radius::PILL, c.accent)
+        focus::wire(el, focus, &id, Radius::PILL, self.theme.focus_ring())
     }
 }
 

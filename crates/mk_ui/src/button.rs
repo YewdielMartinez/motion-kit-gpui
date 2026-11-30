@@ -194,7 +194,7 @@ impl RenderOnce for IconButton {
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        focus::wire(el, focus, &id, Radius::PILL, c.accent)
+        focus::wire(el, focus, &id, Radius::PILL, self.theme.focus_ring())
     }
 }
 
@@ -404,6 +404,6 @@ impl RenderOnce for Button {
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        focus::wire(el, focus, &id, ring_radius, c.accent)
+        focus::wire(el, focus, &id, ring_radius, self.theme.focus_ring())
     }
 }

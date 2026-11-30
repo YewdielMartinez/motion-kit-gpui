@@ -196,7 +196,7 @@ impl RenderOnce for SegmentedControl {
                             f(ix, window, cx);
                         }
                     });
-                focus::wire(el, focus, &seg_id, 9.0, c.accent)
+                focus::wire(el, focus, &seg_id, 9.0, self.theme.focus_ring())
             })
             .collect();
         let root = div()
@@ -305,7 +305,7 @@ impl RenderOnce for Toggle {
         if let Some(f) = self.on_change {
             el = el.on_click(move |_, w, cx| f(!on, w, cx));
         }
-        focus::wire(el, focus, &id, 10.0, c.accent)
+        focus::wire(el, focus, &id, 10.0, self.theme.focus_ring())
     }
 }
 
@@ -634,7 +634,7 @@ impl RenderOnce for Slider {
                     );
                 }
             });
-        focus::wire(el, focus, &el_id, 10.0, c.accent)
+        focus::wire(el, focus, &el_id, 10.0, self.theme.focus_ring())
     }
 }
 
@@ -775,7 +775,7 @@ impl RenderOnce for SwatchRow {
                             f(ix, window, cx);
                         }
                     });
-                focus::wire(el, focus, &sw_id, 12.0, c.accent)
+                focus::wire(el, focus, &sw_id, 12.0, self.theme.focus_ring())
             })
             .collect();
         div()

@@ -647,7 +647,7 @@ impl Render for Select {
                 handle,
                 trigger_id.to_string(),
                 Radius::PILL,
-                c.accent,
+                theme.focus_ring(),
             ));
         let trigger = crate::layout_probe::mark(
             trigger,

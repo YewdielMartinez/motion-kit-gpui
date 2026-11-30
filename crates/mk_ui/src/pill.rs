@@ -207,6 +207,6 @@ impl RenderOnce for Pill {
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        focus::wire(el, focus, &id, radius, c.accent)
+        focus::wire(el, focus, &id, radius, self.theme.focus_ring())
     }
 }

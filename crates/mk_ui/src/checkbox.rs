@@ -121,7 +121,7 @@ impl RenderOnce for Checkbox {
         }
         // Size to the box + label even inside a stretching column (the ring hugs the row).
         el.style().align_self = Some(gpui::AlignSelf::FlexStart);
-        focus::wire(el, focus, &id, Radius::CONTROL, c.accent)
+        focus::wire(el, focus, &id, Radius::CONTROL, self.theme.focus_ring())
     }
 }
 
@@ -243,7 +243,7 @@ impl RenderOnce for RadioGroup {
                             }
                         })
                     });
-                focus::wire(el, focus, &row_id, Radius::CONTROL, c.accent)
+                focus::wire(el, focus, &row_id, Radius::CONTROL, self.theme.focus_ring())
             })
             .collect();
         div()

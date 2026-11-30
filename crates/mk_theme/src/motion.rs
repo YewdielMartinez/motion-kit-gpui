@@ -249,7 +249,9 @@ pub const SHEET: CubicBezier = CubicBezier::new(0.16, 1.0, 0.3, 1.0);
 pub const WIPE: CubicBezier = CubicBezier::new(0.38, 0.49, 0.0, 1.0);
 pub const SHAKE: CubicBezier = CubicBezier::new(0.6, 0.6, 0.12, 1.26);
 
-/// Desktop durations used by `mk_ui` (shorter than the web kit's; see [`duration::web`]).
+/// Desktop durations (shorter than the web kit's; see [`duration::web`]): hover delays, tooltips and
+/// plain fades. Control state transitions use the web scale (`mk_ui::motion::duration`, 250 / 450 /
+/// 700 ms, user decision 2026-11-30).
 pub mod duration {
     use std::time::Duration;
 

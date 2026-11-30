@@ -26,6 +26,7 @@
 //! | Text | [`SelectableText`] + [`SelectionGroup`] (drag, word and paragraph selection, `Ctrl+C`, `Ctrl+A`, links) |
 //! | Lists | [`VirtualList`], [`ListRow`], [`RadioRow`], [`FocusCard`], [`EmptyState`], [`DropZone`] |
 //! | Layout | [`SectionLabel`], [`Card`], [`MeasuredWidth`] + [`WidthClass`] |
+//! | Motion | [`motion`]: [`motion::Tween`], [`motion::SpringValue`], [`motion::stagger`], [`state_layer`], [`DISABLED_OPACITY`], [`elevation`], [`reduced_motion`] |
 //! | Tests | [`testing`], [`layout_audit`] (feature `test-support`) |
 //!
 //! # Keyboard
@@ -49,7 +50,7 @@ pub mod layout_probe;
 mod list;
 mod measure;
 mod meter;
-mod motion;
+pub mod motion;
 mod pill;
 mod popover;
 mod rows;
@@ -80,7 +81,10 @@ pub use list::{ListRow, RowStatus, Spinner, StatusGlyph, UniformListScrollHandle
 pub use measure::{MeasuredWidth, WidthClass, WindowClass, is_narrow};
 pub use meter::DitherMeter;
 pub use mk_icons::{self, Icon, RotatedIcon, Rotation, icon, icon_at, icon_rotated};
-pub use motion::{reduced_motion, set_reduced_motion};
+pub use motion::{
+    DISABLED_OPACITY, Interaction, MotionPreference, elevation, reduced_motion,
+    set_motion_preference, set_reduced_motion, state_layer,
+};
 pub use pill::{Pill, PillSize};
 pub use popover::{Cancel as PopoverCancel, Placement, Popover, SHEET_BELOW_WIDTH};
 pub use rows::{FocusCard, RADIO_CONTEXT, RADIO_ROLE, RadioNext, RadioPrev, RadioRow};

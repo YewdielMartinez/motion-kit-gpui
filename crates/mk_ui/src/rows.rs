@@ -162,7 +162,7 @@ impl RenderOnce for FocusCard {
         if let Some(f) = self.on_click {
             el = el.on_click(move |e, w, cx| f(e, w, cx));
         }
-        focus::wire(el, focus, &id, self.radius, self.theme.colors.accent)
+        focus::wire(el, focus, &id, self.radius, self.theme.focus_ring())
     }
 }
 
@@ -346,6 +346,6 @@ impl RenderOnce for RadioRow {
                     }
                 });
         }
-        focus::wire(el, focus, &id, Radius::SM, c.accent)
+        focus::wire(el, focus, &id, Radius::SM, self.theme.focus_ring())
     }
 }

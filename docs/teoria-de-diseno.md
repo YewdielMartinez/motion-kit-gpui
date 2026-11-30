@@ -151,20 +151,20 @@ acciones rellenas usan `accent_strong` + `on_accent_strong`, que siempre leen.
 
 ### 2.6 Diferencias entre los temas por defecto y el web (no se cambian)
 
-El encargo era no cambiar el aspecto de Selachi. **Ningún valor de `Theme::dark/light/oled` ha cambiado.**
+El encargo era no cambiar el aspecto de Selachi. `Theme::dark/light` no han cambiado; `Theme::oled()` adopta los
+colores web del OLED por decisión del usuario (2026-11-30, ver la fila).
 Estas son las diferencias con la paleta web de la que descienden. El test `builtin_themes_vs_web_palettes`
 las fija.
 
 | Tema mk | Paleta web más cercana | Coincide | Difiere |
 |---|---|---|---|
 | `Theme::dark()` | `black` (oscuro) | `bg #131316`, las 5 superficies, `text #E4E2E5`, `muted #C5C6CE`, `outline #8E9098`, `outline_soft #44474E`, `error #FFB4AB` | `accent` `#00AAFF` frente a `#B4C7ED`; `on_accent` `#001E2E` frente a `#1E304F` |
-| `Theme::light()` | `black` (claro) | `bg #FBF9FC`, superficies, `text #1B1B1E`, `muted #44474E`, `outline #75777E`, `outline_soft #C5C6CE`, `error #BA1A1A` | `accent` `#00AAFF` frente a `#000000`. El ring de foco cian sobre blanco tiene 2,6:1; la landing usa `#005EEB` en claro, **pendiente de decidir** (§7). |
-| `Theme::oled()` | `oled` (oscuro) | `bg #000`, `surface_0 #050505`, `surface_2 #121212`, `surface_3 #1A1A1A`, `surface_4 #222222`, `outline_soft #242424`, `error #FFB4AB` | `surface_1 #0B0B0B` frente a `#0C0C0C`; `text #E4E2E5` frente a `#FFFFFF`; `muted #C5C6CE` frente a `#A1A1A1`; `outline #8E9098` frente a `#6E6E6E`; `accent #00AAFF` frente a `#FFFFFF`; `on_accent #001E2E` frente a `#000000`. Es decir, superficies OLED con los textos de la paleta `black`. |
+| `Theme::light()` | `black` (claro) | `bg #FBF9FC`, superficies, `text #1B1B1E`, `muted #44474E`, `outline #75777E`, `outline_soft #C5C6CE`, `error #BA1A1A` | `accent` `#00AAFF` frente a `#000000`. El ring de foco cian sobre blanco tiene 2,6:1, así que el anillo usa `accent_strong` `#005EEB` en claro (`Theme::focus_ring`, decisión 2026-11-30, §7). |
+| `Theme::oled()` | `oled` (oscuro) | `bg #000`, las 5 superficies (`surface_1 #0C0C0C`), `text #FFFFFF`, `muted #A1A1A1`, `outline #6E6E6E`, `outline_soft #242424`, `error #FFB4AB` (decisión 2026-11-30: colores del web) | `accent #00AAFF` frente a `#FFFFFF`; `on_accent #001E2E` frente a `#000000`. |
 
 La landing de Selachi usa `oled` con `--mk-accent: #00AAFF` en oscuro y `#005EEB` en claro, el mismo
-criterio que `Theme::oled()`. Por eso las diferencias de acento son intencionadas. Las de texto
-(`E4E2E5`/`C5C6CE` frente a `FFFFFF`/`A1A1A1`) vienen de la historia de Selachi. **Recomendación:** dejarlas
-y ofrecer `Theme::from_palette(Oled, Dark).with_accent(0x00AAFF)` a quien quiera el OLED web exacto.
+criterio que `Theme::oled()`. Por eso las diferencias de acento son intencionadas. Los textos y contornos
+del OLED (antes `E4E2E5`/`C5C6CE`/`8E9098`, de la historia de Selachi) son ya los del web.
 
 ---
 
@@ -313,8 +313,8 @@ en OLED nada. Ahí la elevación la dan el tono (`surface_2`/`3`) y el borde `ou
 | Hover | **Capa de estado Material**: el color del texto al **8 %** sobre el relleno (`::before`). Inmediato. | `hover(\|s\| s.bg(blend(fg, bg, 0.08)))`, sin transición. El lote 1 lo centraliza en `mk_ui::state_layer(fg, bg, State)`. Hoy cada control elige su propio `surface_N`. |
 | Foco + press | Capa al **10 %** | Igual (`active(..)` + foco) |
 | Press | `scale(.97)` mientras se mantiene + squash `scaleX .95 / scaleY .90` en 100 ms y vuelta en 500 ms con `CLICK` (o el resorte `press` 400/10, 1,346 s) | gpui no tiene `transform` en `div`. Se emula con tamaño animado: el contenedor reserva el tamaño y el hijo se encoge con márgenes (`inset`) → squash anisótropo real. Ver `press_squash` (§8.4). La aproximación de hoy de `ActionButton` (sombra que desaparece y etiqueta que baja 1 px) se sustituye. |
-| Foco (teclado) | `outline: 2px solid accent; outline-offset: 2px`. Solo `:focus-visible`; el foco por puntero no bota. | `mk_ui::focus::wire`: anillo de 2 px en `accent` a 2 px de distancia, solo con teclado. **Ya coincide.** Los campos usan anillo interior de 2 px, sin offset (`field.css`). |
-| Seleccionado | Píldora o marcador `accent`/`accent-soft`; el cambio viaja con `SWATCH` en 450 ms | Ver §2.3 (gris en navegación, `accent_soft` en segmentados y chips de filtro); el indicador viaja con `SWATCH` |
+| Foco (teclado) | `outline: 2px solid accent; outline-offset: 2px`. Solo `:focus-visible`; el foco por puntero no bota. | `mk_ui::focus::wire`: anillo de 2 px en `theme.focus_ring()` (`accent_strong` en claro, `accent` `#00AAFF` en oscuro y OLED) a 2 px de distancia, solo con teclado. Los campos usan anillo interior de 2 px, sin offset (`field.css`). |
+| Seleccionado | Píldora o marcador `accent`/`accent-soft`; el cambio viaja con `SWATCH` en 450 ms | `accent_soft` en todos los componentes (decisión 2026-11-30): `theme.selected_fill()` / `theme.on_selected()`; los componentes lo adoptan en el lote 2. El indicador viaja con `SWATCH` |
 | Deshabilitado | **0,38** en los controles CSS (`button.css`, `switch.css`, `field.css`); `DESIGN.md` dice **0,45**; sin eventos ni animaciones | `opacity(0.38)` (la cifra del CSS, que es lo que se ve), sin `on_click` ni foco. Hoy mk_ui usa 0,4 y 0,5 (en `select`); se unifica con la constante `mk_ui::DISABLED_OPACITY`. |
 | Inválido | Campo con `error-container` + texto `on-error-container`, ayuda en `error`; vibración ±5 px en 300 ms (campo) o `shake` ±4 px en 500 ms con `SHAKE` + `ringPulse` | Igual: fondo `error_soft`, ayuda en `error`, `shake` con un desplazamiento horizontal animado (`left(px(..))` en un contenedor relativo). Se dispara solo al pasar a inválido. |
 | Cargando | `loading-button` (cambia de ancho, spinner, éxito o error), `skeleton` (pulso o brillo), `async-state` (fundido de 300 ms + altura deslizante) | `Spinner` (ya existe), `Skeleton` (lote 2), `LoadingButton` (lote 3) |
@@ -331,8 +331,8 @@ en OLED nada. Ahí la elevación la dan el tono (`surface_2`/`3`) y el borde `ou
 - Contraste: §2.4.
 - Movimiento reducido: §8.5.
 - Acento de foco en claro: `#00AAFF` sobre `#FBF9FC` da 2,6:1 (< 3:1, el mínimo para un indicador de
-  foco). La landing usa `#005EEB` en claro. **Pendiente de que decida el usuario:** usar `accent_strong`
-  como color del anillo en `Mode::Light`. No se ha cambiado.
+  foco). Decidido (2026-11-30): el anillo usa `accent_strong` (`#005EEB`) en `Mode::Light`, como la landing
+  (`Theme::focus_ring`).
 
 ---
 
@@ -478,9 +478,11 @@ Web: `prefers-reduced-motion: reduce` → `reduced()`. **Nunca desactiva funcion
 estado final al instante, sin desplazamiento ni partículas. Los cambios de color y opacidad pueden quedarse
 (por ejemplo, en el botón con texto que rueda solo cambia el color).
 
-GPUI: `mk_ui::set_reduced_motion(bool)` / `reduced_motion()` (ya existe). En Windows se lee
-`SPI_GETCLIENTAREAANIMATION`, que corresponde a "Mostrar animaciones en Windows" (lo hace la app, o un
-helper `mk_ui::motion::system_prefers_reduced()` en el lote 1). Todas las primitivas de la capa de
+GPUI: `mk_ui::reduced_motion()` resuelve, por orden, la anulación de test por hilo, la preferencia de la
+app (`set_motion_preference(MotionPreference::{System, Reduce, Full})`; `set_reduced_motion(bool)` es
+`Reduce`/`Full`) y, por defecto, el sistema: en Windows `SPI_GETCLIENTAREAANIMATION` ("Mostrar animaciones
+en Windows"), leído una vez por `mk_ui::motion::system_prefers_reduced()` y releído con
+`refresh_system_motion()`. Todas las primitivas de la capa de
 movimiento consultan ese interruptor y, si está activo, devuelven el valor final (`t = 1`). Se pueden
 mantener fundidos de opacidad de ≤ 150 ms. Las partículas, el confeti y los rebotes se omiten.
 

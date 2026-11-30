@@ -186,6 +186,6 @@ impl RenderOnce for ActionButton {
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        focus::wire(el, focus, &id, ring_radius, c.accent)
+        focus::wire(el, focus, &id, ring_radius, self.theme.focus_ring())
     }
 }

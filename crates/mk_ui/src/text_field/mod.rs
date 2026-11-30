@@ -227,7 +227,7 @@ impl Focusable for TextField {
 }
 
 impl TextField {
-    /// A single-line field (32 px box, `surface_2`, accent border while focused).
+    /// A single-line field (32 px box, `surface_2`, focus-ring border while focused: `Theme::focus_ring`).
     pub fn new(theme: Theme, cx: &mut Context<Self>) -> Self {
         Self {
             theme,
@@ -831,6 +831,7 @@ impl Render for TextField {
             }));
         }
         let c = self.theme.colors;
+        let ring = self.theme.focus_ring();
         let ty = self.theme.typography;
         let focused = self.focus.is_focused(window);
         let theme = self.theme;
@@ -980,7 +981,7 @@ impl Render for TextField {
                         .border_color(if invalid {
                             c.error
                         } else if focused {
-                            c.accent
+                            ring
                         } else {
                             c.surface_2
                         })
@@ -1002,7 +1003,7 @@ impl Render for TextField {
                         .border_color(if invalid {
                             c.error
                         } else if focused {
-                            c.accent
+                            ring
                         } else {
                             c.surface_2
                         })

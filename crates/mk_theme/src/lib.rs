@@ -410,13 +410,13 @@ impl Theme {
             colors: Colors {
                 bg: rgb(0x000000),
                 surface_0: rgb(0x050505),
-                surface_1: rgb(0x0B0B0B),
+                surface_1: rgb(0x0C0C0C),
                 surface_2: rgb(0x121212),
                 surface_3: rgb(0x1A1A1A),
                 surface_4: rgb(0x222222),
-                text: rgb(0xE4E2E5),
-                muted: rgb(0xC5C6CE),
-                outline: rgb(0x8E9098),
+                text: rgb(0xFFFFFF),
+                muted: rgb(0xA1A1A1),
+                outline: rgb(0x6E6E6E),
                 outline_soft: rgb(0x242424),
                 accent: rgb(ACCENT),
                 on_accent: rgb(ON_ACCENT),
@@ -442,7 +442,7 @@ impl Theme {
             },
             terminal: TerminalColors {
                 ansi: ANSI_DARK,
-                foreground: 0xE4E2E5,
+                foreground: 0xFFFFFF,
                 background: 0x050505, // = surface_0
                 cursor: ACCENT,
                 selection: 0x002B40, // accent at 25% over bg
@@ -457,6 +457,41 @@ impl Theme {
             Mode::Light => Self::light(),
             Mode::Oled => Self::oled(),
         }
+    }
+
+    /// Colour of the keyboard focus ring (the 2 px outline of `mk_ui::focus` and the inner ring of
+    /// the fields). `accent_strong` in light mode (`#005EEB`: the cyan accent only reaches 2.6:1 on
+    /// `#FBF9FC`, below the 3:1 a focus indicator needs), the accent (`#00AAFF` by default) in dark
+    /// and OLED. A custom accent ([`Theme::with_accent`]) follows the same rule.
+    ///
+    /// ```
+    /// use mk_theme::Theme;
+    /// assert_eq!(Theme::light().focus_ring(), Theme::light().colors.accent_strong);
+    /// assert_eq!(Theme::oled().focus_ring(), mk_theme::rgb(0x00AAFF));
+    /// ```
+    pub fn focus_ring(&self) -> Rgba {
+        match self.mode {
+            Mode::Light => self.colors.accent_strong,
+            Mode::Dark | Mode::Oled => self.colors.accent,
+        }
+    }
+
+    /// Fill of the active selection (selected nav item, tab, row, segment, filter chip): the web
+    /// kit's `--mk-accent-soft` ([`MkRoles::accent_soft`]), in every mode. Pair it with
+    /// [`Theme::on_selected`] for the label.
+    ///
+    /// ```
+    /// use mk_theme::Theme;
+    /// let t = Theme::dark();
+    /// assert_eq!(t.selected_fill(), mk_theme::rgb(t.mk_roles().accent_soft));
+    /// ```
+    pub fn selected_fill(&self) -> Rgba {
+        rgb(self.mk_roles().accent_soft)
+    }
+
+    /// Label / icon colour on [`Theme::selected_fill`] (`--mk-on-accent-soft`).
+    pub fn on_selected(&self) -> Rgba {
+        rgb(self.mk_roles().on_accent_soft)
     }
 }
 
@@ -1236,22 +1271,65 @@ mod tests {
         assert_eq!(hex_of(l.surface_4), black.light.surface_container_highest);
         assert_eq!(hex_of(l.text), black.light.on_surface);
         assert_eq!(hex_of(l.outline_soft), black.light.outline_variant);
-        // Theme::oled(): the `oled` palette's black surfaces with the `black` palette's text tones.
+        // Theme::oled() is the web `oled` palette (dark), user decision 2026-11-30: surfaces, text,
+        // muted and outlines are the web values; only the accent stays #00AAFF (Selachi's landing).
         let oled = PaletteId::Oled.palette();
         let o = Theme::oled().colors;
-        assert_eq!(hex_of(o.bg), oled.dark.background);
-        assert_eq!(hex_of(o.surface_0), oled.dark.surface_container_lowest);
-        assert_eq!(hex_of(o.outline_soft), oled.dark.outline_variant);
-        assert_ne!(
-            hex_of(o.text),
-            oled.dark.on_surface,
-            "E4E2E5 vs FFFFFF (documented)"
+        for (ours, web) in [
+            (o.bg, oled.dark.background),
+            (o.surface_0, oled.dark.surface_container_lowest),
+            (o.surface_1, oled.dark.surface_container_low),
+            (o.surface_2, oled.dark.surface_container),
+            (o.surface_3, oled.dark.surface_container_high),
+            (o.surface_4, oled.dark.surface_container_highest),
+            (o.text, oled.dark.on_surface),
+            (o.muted, oled.dark.on_surface_variant),
+            (o.outline, oled.dark.outline),
+            (o.outline_soft, oled.dark.outline_variant),
+            (o.error, oled.dark.error),
+        ] {
+            assert_eq!(hex_of(ours), web);
+        }
+        assert_eq!(
+            (
+                hex_of(o.text),
+                hex_of(o.muted),
+                hex_of(o.outline),
+                hex_of(o.surface_1)
+            ),
+            (0xFFFFFF, 0xA1A1A1, 0x6E6E6E, 0x0C0C0C)
         );
         assert_ne!(
-            hex_of(o.surface_1),
-            oled.dark.surface_container_low,
-            "0B0B0B vs 0C0C0C"
+            hex_of(o.accent),
+            oled.dark.primary,
+            "#00AAFF vs #FFFFFF (documented)"
         );
+    }
+
+    /// User decision 2026-11-30: the focus ring is `accent_strong` in light (the cyan accent is
+    /// 2.6:1 on the light background), the accent (#00AAFF) in dark and OLED; the selection fill is
+    /// the web `accent-soft` everywhere.
+    #[test]
+    fn focus_ring_and_selection_roles() {
+        assert_eq!(hex_of(Theme::light().focus_ring()), 0x005EEB);
+        assert_eq!(hex_of(Theme::dark().focus_ring()), 0x00AAFF);
+        assert_eq!(hex_of(Theme::oled().focus_ring()), 0x00AAFF);
+        for t in all() {
+            let ring = hex_of(t.focus_ring());
+            assert!(
+                contrast(ring, hex_of(t.colors.bg)) >= 3.0,
+                "{:?} ring",
+                t.mode
+            );
+            assert_eq!(hex_of(t.selected_fill()), t.mk_roles().accent_soft);
+            assert!(
+                contrast(hex_of(t.on_selected()), hex_of(t.selected_fill())) >= 4.5,
+                "{:?} label on the selection",
+                t.mode
+            );
+        }
+        let green = Theme::light().with_accent(0x7FCB8F);
+        assert_eq!(green.focus_ring(), green.colors.accent_strong);
     }
 
     #[test]
