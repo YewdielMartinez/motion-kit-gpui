@@ -1,9 +1,40 @@
 //! motion-kit-gpui design tokens: colors (dark / light / OLED), typography, spacing,
 //! radii, motion and embedded fonts.
+//!
+//! The values of the web motion-kit (`@yewdiel21/motion-kit`) are generated into [`tokens`] by
+//! `scripts/gen-themes.mjs`: its 19 palettes ([`palette`], [`Theme::from_palette`]), the Material 3
+//! type scale ([`TypeStyle`], [`tokens::type_scale`]), spacing, radii, curves, springs and shadows.
+//! The hand-tuned desktop themes ([`Theme::dark`], [`Theme::light`], [`Theme::oled`]) stay as they
+//! are; `docs/teoria-de-diseno.md` maps every token web -> GPUI and lists where they differ.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod fonts;
 pub mod motion;
+pub mod palette;
+pub mod tokens;
+
+pub use palette::{MkRoles, Palette, PaletteId};
+
+/// One step of the Material 3 type scale (px; `weight` is the CSS weight 100..=900).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TypeStyle {
+    pub size: f32,
+    pub line_height: f32,
+    pub weight: f32,
+    pub tracking: f32,
+}
+
+impl TypeStyle {
+    /// Line height as a multiple of the size (what gpui's `line_height(relative(..))` takes).
+    pub fn relative_line_height(&self) -> f32 {
+        self.line_height / self.size
+    }
+
+    /// The weight as a gpui [`gpui::FontWeight`].
+    pub fn font_weight(&self) -> gpui::FontWeight {
+        gpui::FontWeight(self.weight)
+    }
+}
 
 pub use gpui::Rgba;
 
@@ -169,6 +200,14 @@ impl Spacing {
     pub const S10: f32 = 40.0;
     pub const S12: f32 = 48.0;
     pub const S16: f32 = 64.0;
+    /// The rest of the web scale (`--mk-space-5`, `-7`, `-9`, `-11`, `-13`..`-15`).
+    pub const S5: f32 = tokens::space::S5;
+    pub const S7: f32 = tokens::space::S7;
+    pub const S9: f32 = tokens::space::S9;
+    pub const S11: f32 = tokens::space::S11;
+    pub const S13: f32 = tokens::space::S13;
+    pub const S14: f32 = tokens::space::S14;
+    pub const S15: f32 = tokens::space::S15;
 }
 
 /// Corner radii. `R4XL` (also exported as `XXXXL`) is the floating-island radius.
@@ -191,6 +230,17 @@ impl Radius {
     pub const XL: f32 = 32.0;
     pub const R4XL: f32 = 64.0;
     pub const XXXXL: f32 = Self::R4XL;
+    /// `--mk-radius-2xl` (dialogs).
+    pub const R2XL: f32 = tokens::radius::R2XL;
+    /// `--mk-radius-3xl` (chat windows).
+    pub const R3XL: f32 = tokens::radius::R3XL;
+    /// `--mk-radius-full`: capsule. gpui clamps a radius to half the shorter side, so 999 is a pill.
+    pub const FULL: f32 = tokens::radius::FULL;
+    /// `--mk-radius-bubble` / `-dialog` / `-chat` / `-dock` aliases.
+    pub const BUBBLE: f32 = tokens::radius::BUBBLE;
+    pub const DIALOG: f32 = tokens::radius::DIALOG;
+    pub const CHAT: f32 = tokens::radius::CHAT;
+    pub const DOCK: f32 = tokens::radius::DOCK;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -569,7 +619,12 @@ impl Theme {
     /// background, the formula the base themes use). The action colours (`accent_strong` and its
     /// hover / press / gradient / label) are derived from it ("custom accent" rule in the README); the default accent keeps the design values exactly. The cursor keeps the mode's own colour when the accent would not be
     /// visible on the terminal background (contrast < 3, such as `#ECEEF2` on white).
-    pub fn with_accent(mut self, hex: u32) -> Self {
+    pub fn with_accent(self, hex: u32) -> Self {
+        self.apply_accent(hex, false)
+    }
+
+    /// [`Theme::with_accent`]; `always_derive` also derives the action colours for the default accent.
+    fn apply_accent(mut self, hex: u32, always_derive: bool) -> Self {
         let hex = hex & 0xFF_FFFF;
         self.colors.accent = rgb(hex);
         self.colors.on_accent = rgb(on_accent_for(hex));
@@ -577,7 +632,7 @@ impl Theme {
             self.terminal.cursor = hex;
         }
         self.terminal.selection = blend(hex, hex_of(self.colors.bg), 0.25);
-        if hex != ACCENT {
+        if always_derive || hex != ACCENT {
             let (rest, hover, press, label) = strong_for(
                 hex,
                 self.mode,
@@ -1095,6 +1150,108 @@ mod tests {
         for bg in [CLOSE_HOVER, CLOSE_PRESS] {
             assert!(contrast(ON_CLOSE, bg) >= 4.5, "{bg:06X}");
         }
+    }
+
+    #[test]
+    fn spacing_and_radii_match_the_web_tokens() {
+        use tokens::{radius, space};
+        let pairs = [
+            (Spacing::S1, space::S1),
+            (Spacing::S2, space::S2),
+            (Spacing::S3, space::S3),
+            (Spacing::S4, space::S4),
+            (Spacing::S6, space::S6),
+            (Spacing::S8, space::S8),
+            (Spacing::S10, space::S10),
+            (Spacing::S12, space::S12),
+            (Spacing::S16, space::S16),
+            (Radius::XS, radius::XS),
+            (Radius::SM, radius::SM),
+            (Radius::MD, radius::MD),
+            (Radius::LG, radius::LG),
+            (Radius::XL, radius::XL),
+            (Radius::R4XL, radius::R4XL),
+        ];
+        for (i, (ours, web)) in pairs.into_iter().enumerate() {
+            assert_eq!(ours, web, "token #{i}");
+        }
+        assert_eq!(space::BREAKPOINT, 680.0);
+        assert_eq!(radius::CARD, 16.0);
+    }
+
+    #[test]
+    fn web_type_scale_is_material_3() {
+        use tokens::type_scale as ts;
+        assert_eq!(ts::ALL.len(), 15);
+        assert_eq!(
+            ts::BODY_MEDIUM,
+            TypeStyle {
+                size: 14.0,
+                line_height: 20.0,
+                weight: 400.0,
+                tracking: 0.25
+            }
+        );
+        assert_eq!(ts::LABEL_SMALL.size, 11.0);
+        assert!((ts::TITLE_MEDIUM.relative_line_height() - 1.5).abs() < 1e-6);
+        assert_eq!(ts::LABEL_LARGE.font_weight(), gpui::FontWeight(500.0));
+        // The desktop steps are all on the web scale except 13 and 15 (denser desktop text).
+        let ty = Typography::new();
+        for s in [
+            ty.ui_size_xs,
+            ty.ui_size_sm,
+            ty.ui_size_body,
+            ty.ui_size_display,
+        ] {
+            assert!(ts::ALL.iter().any(|(_, t)| t.size == s), "{s}");
+        }
+    }
+
+    /// The default themes are Selachi's and stay put; these are the documented differences with the
+    /// web palettes they descend from (see docs/teoria-de-diseno.md, "Diferencias"). If a value here
+    /// changes, update the doc.
+    #[test]
+    fn builtin_themes_vs_web_palettes() {
+        let black = PaletteId::Black.palette();
+        let d = Theme::dark().colors;
+        // Theme::dark() is the web `black` palette (dark) with Selachi's #00AAFF accent.
+        for (ours, web) in [
+            (d.bg, black.dark.background),
+            (d.surface_0, black.dark.surface_container_lowest),
+            (d.surface_1, black.dark.surface_container_low),
+            (d.surface_2, black.dark.surface_container),
+            (d.surface_3, black.dark.surface_container_high),
+            (d.surface_4, black.dark.surface_container_highest),
+            (d.text, black.dark.on_surface),
+            (d.muted, black.dark.on_surface_variant),
+            (d.outline, black.dark.outline),
+            (d.outline_soft, black.dark.outline_variant),
+            (d.error, black.dark.error),
+        ] {
+            assert_eq!(hex_of(ours), web);
+        }
+        let l = Theme::light().colors;
+        assert_eq!(hex_of(l.bg), black.light.background);
+        assert_eq!(hex_of(l.surface_0), black.light.surface_container_lowest);
+        assert_eq!(hex_of(l.surface_4), black.light.surface_container_highest);
+        assert_eq!(hex_of(l.text), black.light.on_surface);
+        assert_eq!(hex_of(l.outline_soft), black.light.outline_variant);
+        // Theme::oled(): the `oled` palette's black surfaces with the `black` palette's text tones.
+        let oled = PaletteId::Oled.palette();
+        let o = Theme::oled().colors;
+        assert_eq!(hex_of(o.bg), oled.dark.background);
+        assert_eq!(hex_of(o.surface_0), oled.dark.surface_container_lowest);
+        assert_eq!(hex_of(o.outline_soft), oled.dark.outline_variant);
+        assert_ne!(
+            hex_of(o.text),
+            oled.dark.on_surface,
+            "E4E2E5 vs FFFFFF (documented)"
+        );
+        assert_ne!(
+            hex_of(o.surface_1),
+            oled.dark.surface_container_low,
+            "0B0B0B vs 0C0C0C"
+        );
     }
 
     #[test]

@@ -1,4 +1,11 @@
 //! Motion tokens: cubic-bezier easings and durations.
+//!
+//! Two sets live here:
+//! - the desktop constants (`CLICK`, `POP`, `SHEET`, `WIPE`, `SHAKE` and [`duration`]), what `mk_ui`
+//!   uses today (shorter durations for a dense desktop UI);
+//! - the full motion vocabulary of the web kit, generated from `tokens.css` / `TIMING` into
+//!   [`ease`] (every `--mk-ease-*` curve plus the GSAP-only ones), [`spring`] (`TIMING.springs`) and
+//!   [`duration::web`]. See `docs/teoria-de-diseno.md` for which one to use where.
 
 /// CSS-style cubic bezier with implicit endpoints (0,0) and (1,1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,14 +92,169 @@ impl CubicBezier {
     }
 }
 
+/// A CSS `linear()` easing: straight segments through `(progress, value)` points, `progress`
+/// ascending from 0 to 1 (the generator resolves the CSS positions).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearEase {
+    pub points: &'static [(f32, f32)],
+}
+
+impl LinearEase {
+    pub const fn new(points: &'static [(f32, f32)]) -> Self {
+        Self { points }
+    }
+
+    /// Value at progress `t` (clamped to 0..=1); may leave 0..=1 for overshooting curves.
+    pub fn solve(&self, t: f32) -> f32 {
+        let p = self.points;
+        let (Some(first), Some(last)) = (p.first(), p.last()) else {
+            return t.clamp(0.0, 1.0);
+        };
+        if t <= first.0 {
+            return first.1;
+        }
+        if t >= last.0 {
+            return last.1;
+        }
+        let i = p.partition_point(|&(x, _)| x <= t).clamp(1, p.len() - 1);
+        let ((x0, y0), (x1, y1)) = (p[i - 1], p[i]);
+        if x1 - x0 < 1e-9 {
+            y1
+        } else {
+            y0 + (y1 - y0) * (t - x0) / (x1 - x0)
+        }
+    }
+}
+
+/// A Motion/Framer physical spring (mass 1 unless set): released from rest at 0 toward 1.
+/// Same model as the web kit's `motionSpring(stiffness, damping)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring {
+    pub stiffness: f32,
+    pub damping: f32,
+    pub mass: f32,
+}
+
+impl Spring {
+    pub const fn new(stiffness: f32, damping: f32) -> Self {
+        Self {
+            stiffness,
+            damping,
+            mass: 1.0,
+        }
+    }
+
+    /// Position after `secs` seconds (overshoots 1 when under-damped).
+    pub fn position(&self, secs: f32) -> f32 {
+        let (k, c, m) = (
+            f64::from(self.stiffness.max(1e-6)),
+            f64::from(self.damping.max(0.0)),
+            f64::from(self.mass.max(1e-6)),
+        );
+        let t = f64::from(secs.max(0.0));
+        let w0 = (k / m).sqrt();
+        let zeta = c / (2.0 * (k * m).sqrt());
+        let x = if zeta < 1.0 {
+            let wd = w0 * (1.0 - zeta * zeta).sqrt();
+            1.0 - (-zeta * w0 * t).exp() * ((wd * t).cos() + (zeta * w0 / wd) * (wd * t).sin())
+        } else if (zeta - 1.0).abs() < 1e-12 {
+            1.0 - (-w0 * t).exp() * (1.0 + w0 * t)
+        } else {
+            let root = (zeta * zeta - 1.0).sqrt();
+            let (r1, r2) = (-w0 * (zeta - root), -w0 * (zeta + root));
+            1.0 - (r2 * (r1 * t).exp() - r1 * (r2 * t).exp()) / (r2 - r1)
+        };
+        x as f32
+    }
+
+    /// Seconds until it stays within 0.1 % of the target (the web kit's `springDuration`,
+    /// sampled at 240 Hz, capped at 10 s).
+    pub fn settle_secs(&self) -> f32 {
+        const STEPS: u32 = 2400;
+        let mut settled = 0.0_f64;
+        for i in 0..=STEPS {
+            let t = f64::from(i) / 240.0;
+            if (self.position(t as f32) - 1.0).abs() > 0.001 {
+                settled = f64::from(i + 1) / 240.0;
+            }
+        }
+        ((settled.min(10.0) * 1000.0).round() / 1000.0) as f32
+    }
+
+    /// [`Spring::settle_secs`] as a [`std::time::Duration`] (pair it with [`Spring::solve`]).
+    pub fn duration(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f32(self.settle_secs())
+    }
+
+    /// Progress 0..=1 over [`Spring::duration`] to position (the web kit's spring ease).
+    pub fn solve(&self, t: f32) -> f32 {
+        if t <= 0.0 {
+            0.0
+        } else if t >= 1.0 {
+            1.0
+        } else {
+            self.position(t * self.settle_secs())
+        }
+    }
+}
+
+/// The web kit's `springPath(ratio)`: a damped spring normalised to progress 0..=1 (ratio < 1
+/// overshoots and settles). Used by `EASE.layoutReflow` (0.52) and `EASE.sortableLand` (0.62).
+pub fn ratio_spring(ratio: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let damping = f64::from(ratio).clamp(0.05, 0.999);
+    let stiffness = 5.6;
+    let frequency = (stiffness / damping) * (1.0 - damping * damping).sqrt();
+    let phase = -stiffness / frequency;
+    let t = f64::from(t);
+    (1.0 + (-stiffness * t).exp() * (-(frequency * t).cos() + phase * (frequency * t).sin())) as f32
+}
+
+/// Any of the kit's easings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ease {
+    Cubic(CubicBezier),
+    Linear(LinearEase),
+    /// `springPath(ratio)`, see [`ratio_spring`].
+    Ratio(f32),
+}
+
+impl Ease {
+    /// Eased value at progress `t` (0..=1); may overshoot.
+    pub fn solve(&self, t: f32) -> f32 {
+        match self {
+            Ease::Cubic(c) => c.solve(t),
+            Ease::Linear(l) => l.solve(t),
+            Ease::Ratio(r) => ratio_spring(*r, t),
+        }
+    }
+
+    /// Closure for gpui animations. gpui wants 0..=1, so overshooting curves are clamped here;
+    /// apply the overshoot yourself (for example to a scale) with [`Ease::solve`] when you need it.
+    pub fn easing_clamped(self) -> impl Fn(f32) -> f32 + Clone + 'static {
+        move |t| self.solve(t).clamp(0.0, 1.0)
+    }
+}
+
+pub use crate::tokens::{ease, spring};
+
 pub const CLICK: CubicBezier = CubicBezier::new(0.37, 1.42, 0.37, 1.0);
 pub const POP: CubicBezier = CubicBezier::new(0.1, 0.8, 0.0, 1.1);
 pub const SHEET: CubicBezier = CubicBezier::new(0.16, 1.0, 0.3, 1.0);
 pub const WIPE: CubicBezier = CubicBezier::new(0.38, 0.49, 0.0, 1.0);
 pub const SHAKE: CubicBezier = CubicBezier::new(0.6, 0.6, 0.12, 1.26);
 
+/// Desktop durations used by `mk_ui` (shorter than the web kit's; see [`duration::web`]).
 pub mod duration {
     use std::time::Duration;
+
+    /// The web kit's `--mk-dur-*` (fast 250 ms, base 450 ms, slow 700 ms, press / success springs).
+    pub use crate::tokens::duration as web;
 
     pub const FAST: Duration = Duration::from_millis(120);
     pub const BASE: Duration = Duration::from_millis(200);
@@ -182,6 +344,80 @@ mod tests {
         let g = f.clone();
         assert_eq!(f(0.0), 0.0);
         assert_eq!(g(1.0), 1.0);
+    }
+
+    #[test]
+    fn desktop_curves_match_the_web_tokens() {
+        assert_eq!(Ease::Cubic(CLICK), ease::CLICK);
+        assert_eq!(Ease::Cubic(POP), ease::POP);
+        assert_eq!(Ease::Cubic(SHEET), ease::SHEET);
+        assert_eq!(Ease::Cubic(WIPE), ease::WIPE);
+        assert_eq!(Ease::Cubic(SHAKE), ease::SHAKE);
+    }
+
+    #[test]
+    fn every_web_ease_starts_at_0_and_ends_at_1() {
+        for (name, e) in ease::ALL {
+            assert!(e.solve(0.0).abs() < 1e-3, "{name} at 0");
+            assert!((e.solve(1.0) - 1.0).abs() < 1e-3, "{name} at 1");
+            let f = e.easing_clamped();
+            for i in 0..=50 {
+                let t = i as f32 / 50.0;
+                let v = e.solve(t);
+                assert!(v.is_finite() && (-0.5..=2.5).contains(&v), "{name} {v}");
+                assert!((0.0..=1.0).contains(&f(t)), "{name} clamped");
+            }
+        }
+    }
+
+    #[test]
+    fn linear_ease_interpolates_between_points() {
+        static P: [(f32, f32); 3] = [(0.0, 0.0), (0.2, 0.5), (1.0, 1.0)];
+        let l = LinearEase::new(&P);
+        assert!((l.solve(0.1) - 0.25).abs() < 1e-6);
+        assert!((l.solve(0.6) - 0.75).abs() < 1e-6);
+        assert_eq!(l.solve(-1.0), 0.0);
+        assert_eq!(l.solve(2.0), 1.0);
+    }
+
+    /// `--mk-ease-press` / `--mk-dur-press` (and success) are `springLinear(k, c)` sampled by the
+    /// web kit: the Rust spring must give the same curve and the same settle time.
+    #[test]
+    fn springs_match_the_css_samples_and_durations() {
+        for (s, e, dur) in [
+            (spring::PRESS, ease::PRESS, duration::web::PRESS),
+            (spring::SUCCESS, ease::SUCCESS, duration::web::SUCCESS),
+        ] {
+            let Ease::Linear(css) = e else {
+                panic!("press / success must be linear() curves");
+            };
+            let secs = s.settle_secs();
+            assert!(
+                (secs - dur.as_secs_f32()).abs() < 0.005,
+                "{s:?}: {secs} vs {dur:?}"
+            );
+            for &(x, y) in css.points {
+                assert!((s.solve(x) - y).abs() < 2e-3, "{s:?} at {x}: {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn ratio_springs_overshoot_and_settle() {
+        for r in [0.52_f32, 0.62] {
+            let max = (0..=100)
+                .map(|i| ratio_spring(r, i as f32 / 100.0))
+                .fold(f32::MIN, f32::max);
+            assert!(max > 1.0, "ratio {r}");
+            assert!((ratio_spring(r, 0.99) - 1.0).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn web_durations() {
+        assert_eq!(duration::web::FAST.as_millis(), 250);
+        assert_eq!(duration::web::BASE.as_millis(), 450);
+        assert_eq!(duration::web::SLOW.as_millis(), 700);
     }
 
     #[test]
