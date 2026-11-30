@@ -1,7 +1,7 @@
 //! Snippets of the `action_button` page (compile-checked; see `snippets/mod.rs`).
 
-use gpui::{div, px, prelude::*};
-use mk_theme::{Theme};
+use gpui::{div, prelude::*, px};
+use mk_theme::Theme;
 use mk_ui::{ActionSize, Button};
 
 fn action_button(theme: &Theme) -> impl IntoElement {

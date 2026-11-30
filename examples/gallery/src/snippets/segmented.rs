@@ -1,7 +1,7 @@
 //! Snippets of the `segmented` page (compile-checked; see `snippets/mod.rs`).
 
 use gpui::{Entity, prelude::*};
-use mk_theme::{Theme};
+use mk_theme::Theme;
 use mk_ui::{Icon, Segment, SegmentedControl};
 
 use super::Settings;
@@ -31,5 +31,6 @@ fn segmented_icons(theme: &Theme) -> impl IntoElement {
     )
     .compact(true)
     .track(theme.colors.surface_2)
+    .disabled(false)
     // [/]
 }

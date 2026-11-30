@@ -24,7 +24,6 @@ pub fn render(
             p.tr("Claro", "Light"),
         ],
     )
-    .track(t.colors.surface_2)
     .selected(d.seg)
     .on_change(upd(&p.this, |d, ix| d.seg = ix));
     let icons = SegmentedControl::new(
@@ -37,7 +36,6 @@ pub fn render(
         ],
     )
     .compact(true)
-    .track(t.colors.surface_2)
     .selected(d.seg_view)
     .on_change(upd(&p.this, |d, ix| d.seg_view = ix));
     let states = p
@@ -46,7 +44,6 @@ pub fn render(
             p.cell(
                 p.tr("Reposo", "Rest"),
                 SegmentedControl::new("seg-rest", t, ["A", "B", "C"])
-                    .track(t.colors.surface_2)
                     .selected(0)
                     .on_change(|_, _, _| {}),
             ),
@@ -55,7 +52,6 @@ pub fn render(
             p.cell(
                 p.tr("Foco de teclado (segmento 2)", "Keyboard focus (segment 2)"),
                 SegmentedControl::new("seg-focus", t, ["A", "B", "C"])
-                    .track(t.colors.surface_2)
                     .selected(0)
                     .on_change(|_, _, _| {}),
             ),
@@ -64,16 +60,24 @@ pub fn render(
             p.cell(
                 "compact(true)",
                 SegmentedControl::new("seg-compact", t, ["A", "B", "C"])
-                    .track(t.colors.surface_2)
                     .compact(true)
                     .selected(2)
+                    .on_change(|_, _, _| {}),
+            ),
+        )
+        .child(
+            p.cell(
+                p.tr("Deshabilitado", "Disabled"),
+                SegmentedControl::new("seg-disabled", t, ["A", "B", "C"])
+                    .selected(0)
+                    .disabled(true)
                     .on_change(|_, _, _| {}),
             ),
         );
     p.section_page(
         p.tr(
-            "Elección exclusiva entre pocas opciones. El segmento elegido es una píldora sobre la pista; las flechas mueven la selección.",
-            "Exclusive choice between a few options. The chosen segment is a pill on the track; arrow keys move the selection.",
+            "Elección exclusiva entre pocas opciones en una pista cápsula (surface_2). El indicador (selected_fill / on_selected) se desliza con SWATCH en 450 ms; Tab y las flechas mueven el foco y la selección.",
+            "Exclusive choice between a few options on a capsule track (surface_2). The indicator (selected_fill / on_selected) slides with SWATCH in 450 ms; Tab and arrow keys move focus and selection.",
         ),
         vec![
             p.example(p.tr("Básico", "Basic"), None, div().flex().child(basic), Some("segmented")),

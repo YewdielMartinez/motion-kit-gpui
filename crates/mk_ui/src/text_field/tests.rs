@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
     ClipboardItem, Context, Entity, EntityInputHandler, IntoElement, Render, Subscription,
@@ -11,6 +12,12 @@ use gpui::{
 use mk_theme::Theme;
 
 use super::*;
+use crate::field::Field;
+use crate::layout_audit::{audit_scene, check_texts, measure};
+use crate::layout_probe::{BoxKind, mark};
+use crate::motion::testing::{
+    FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame, settle,
+};
 use crate::testing::{self, press, type_text};
 
 type Events = Rc<RefCell<Vec<TextFieldEvent>>>;
@@ -426,4 +433,264 @@ fn set_invalid_paints_the_error_without_a_message(cx: &mut TestAppContext) {
     assert!(f.read_with(vcx, |f, _| f.is_invalid()));
     f.update(vcx, |f, cx| f.set_invalid(false, cx));
     assert!(!f.read_with(vcx, |f, _| f.is_invalid()));
+}
+
+#[gpui::test]
+fn undo_redo_shortcuts_and_time_coalescing(cx: &mut TestAppContext) {
+    let _clock = freeze_clock();
+    let (f, vcx, ev) = single(cx);
+
+    type_text(vcx, "hola");
+    advance(Duration::from_millis(400));
+    type_text(vcx, " mundo");
+    assert_eq!(text(&f, vcx), "hola mundo");
+    assert!(f.read_with(vcx, |f, _| f.can_undo() && !f.can_redo()));
+
+    press(vcx, "ctrl-z");
+    assert_eq!(text(&f, vcx), "hola");
+    assert!(f.read_with(vcx, |f, _| f.can_undo() && f.can_redo()));
+    assert_eq!(ev.borrow().last(), Some(&TextFieldEvent::Changed));
+
+    press(vcx, "ctrl-y");
+    assert_eq!(text(&f, vcx), "hola mundo");
+
+    press(vcx, "ctrl-z");
+    assert_eq!(text(&f, vcx), "hola");
+
+    press(vcx, "ctrl-shift-z");
+    assert_eq!(text(&f, vcx), "hola mundo");
+
+    press(vcx, "ctrl-z ctrl-z");
+    assert_eq!(text(&f, vcx), "");
+    assert!(f.read_with(vcx, |f, _| !f.can_undo() && f.can_redo()));
+}
+
+#[gpui::test]
+fn undo_coalescing_breaks_on_intent_change_and_newline(cx: &mut TestAppContext) {
+    let _clock = freeze_clock();
+    let (f, vcx, _) = area(cx, EnterMode::Newline);
+
+    type_text(vcx, "ab");
+    press(vcx, "backspace backspace");
+    assert_eq!(text(&f, vcx), "");
+
+    press(vcx, "ctrl-z");
+    assert_eq!(
+        text(&f, vcx),
+        "ab",
+        "backspace group reverts without undoing typing"
+    );
+    press(vcx, "ctrl-z");
+    assert_eq!(text(&f, vcx), "");
+
+    // DeleteForward coalescing and set_text clearing history.
+    f.update(vcx, |f, cx| f.set_text("abcd", cx));
+    assert!(!f.read_with(vcx, |f, _| f.can_undo()));
+    press(vcx, "home delete delete");
+    assert_eq!(text(&f, vcx), "cd");
+    press(vcx, "ctrl-z");
+    assert_eq!(text(&f, vcx), "abcd");
+
+    // Newline breaks typing coalescing.
+    f.update(vcx, |f, cx| {
+        assert_eq!(f.take_text(cx), "abcd");
+        assert!(!f.can_undo());
+    });
+    type_text(vcx, "uno");
+    press(vcx, "enter");
+    type_text(vcx, "dos");
+    assert_eq!(text(&f, vcx), "uno\ndos");
+    press(vcx, "ctrl-z");
+    assert_eq!(text(&f, vcx), "uno\n");
+    press(vcx, "ctrl-z");
+    assert_eq!(text(&f, vcx), "uno");
+    press(vcx, "ctrl-z");
+    assert_eq!(text(&f, vcx), "");
+}
+
+#[gpui::test]
+fn ime_composition_is_one_atomic_undo_transaction(cx: &mut TestAppContext) {
+    let _clock = freeze_clock();
+    let (f, vcx, _) = single(cx);
+
+    type_text(vcx, "ab");
+    advance(Duration::from_millis(400));
+
+    f.update_in(vcx, |f, window, cx| {
+        f.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx)
+    });
+    f.update_in(vcx, |f, window, cx| {
+        f.replace_and_mark_text_in_range(None, "nih", Some(3..3), window, cx)
+    });
+    f.update_in(vcx, |f, window, cx| {
+        f.replace_text_in_range(None, "你好", window, cx)
+    });
+    assert_eq!(text(&f, vcx), "ab你好");
+
+    press(vcx, "ctrl-z");
+    assert_eq!(text(&f, vcx), "ab", "entire IME commit reverts in one undo");
+    press(vcx, "ctrl-y");
+    assert_eq!(text(&f, vcx), "ab你好");
+
+    // Cancelled composition leaves no extra undo entry.
+    f.update_in(vcx, |f, window, cx| {
+        f.replace_and_mark_text_in_range(None, "tmp", Some(3..3), window, cx)
+    });
+    f.update_in(vcx, |f, window, cx| {
+        f.replace_and_mark_text_in_range(None, "", None, window, cx)
+    });
+    assert_eq!(text(&f, vcx), "ab你好");
+    press(vcx, "ctrl-z");
+    assert_eq!(text(&f, vcx), "ab");
+}
+
+#[gpui::test]
+fn error_shake_animates_then_settles_to_idle(cx: &mut TestAppContext) {
+    let _r = reduced_motion_override(false);
+    let _clock = freeze_clock();
+    let (f, vcx, _) = single(cx);
+    assert_idle(vcx);
+
+    f.update(vcx, |f, cx| f.set_error(Some("Required"), cx));
+    let probe = FrameProbe::start();
+    render_frame(vcx);
+    assert!(
+        probe.requested() > 0,
+        "shake should request frames while active"
+    );
+
+    settle(vcx);
+    assert_idle(vcx);
+
+    // Explicit trigger_shake re-shakes even when already invalid, then settles.
+    f.update(vcx, |f, cx| f.trigger_shake(cx));
+    let probe = FrameProbe::start();
+    render_frame(vcx);
+    assert!(probe.requested() > 0);
+    settle(vcx);
+    assert_idle(vcx);
+}
+
+#[gpui::test]
+fn error_shake_under_reduced_motion_is_idle(cx: &mut TestAppContext) {
+    let _r = reduced_motion_override(true);
+    let _clock = freeze_clock();
+    let (f, vcx, _) = single(cx);
+
+    f.update(vcx, |f, cx| f.set_invalid(true, cx));
+    assert_idle(vcx);
+    f.update(vcx, |f, cx| f.trigger_shake(cx));
+    assert_idle(vcx);
+}
+
+#[gpui::test]
+fn disabled_field_skips_tab_and_ignores_input_paste_cut_mouse(cx: &mut TestAppContext) {
+    let (fields, vcx, _) = host(
+        cx,
+        vec![
+            Box::new(|cx| TextField::new(Theme::dark(), cx).with_text("a")),
+            Box::new(|cx| {
+                TextField::new(Theme::dark(), cx)
+                    .with_text("keep")
+                    .disabled(true)
+            }),
+            Box::new(|cx| TextField::new(Theme::dark(), cx).with_text("b")),
+        ],
+    );
+    let (a, mid, b) = (&fields[0], &fields[1], &fields[2]);
+    let (fa, fm, fb) = (
+        a.read_with(vcx, |f, _| f.focus.clone()),
+        mid.read_with(vcx, |f, _| f.focus.clone()),
+        b.read_with(vcx, |f, _| f.focus.clone()),
+    );
+
+    assert!(mid.read_with(vcx, |f, _| f.is_disabled()));
+    assert!(testing::is_focused(vcx, &fa));
+    testing::focus_next(vcx);
+    assert!(!testing::is_focused(vcx, &fm));
+    assert!(testing::is_focused(vcx, &fb), "tab skips disabled field");
+
+    // Clicking on disabled field does not focus it.
+    if let Some(bounds) = mid.read_with(vcx, |f, _| f.last_bounds) {
+        testing::click_at(vcx, bounds.center());
+        vcx.run_until_parked();
+    }
+    assert!(!testing::is_focused(vcx, &fm));
+
+    // Direct edits, paste, cut, undo are ignored while disabled.
+    vcx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("pasted".into())));
+    mid.update(vcx, |f, cx| {
+        f.insert("x", cx);
+        assert!(!f.undo(cx));
+    });
+    assert_eq!(text(mid, vcx), "keep");
+
+    // Re-enabling restores interaction.
+    mid.update(vcx, |f, cx| f.set_disabled(false, cx));
+    mid.update(vcx, |f, cx| f.insert("!", cx));
+    assert_eq!(text(mid, vcx), "keep!");
+}
+
+struct FieldLayoutHost {
+    single_lg: Entity<TextField>,
+    area_lg: Entity<TextField>,
+}
+
+impl Render for FieldLayoutHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::dark();
+        let root = div()
+            .w(px(320.0))
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                Field::new("fl-single", &t, self.single_lg.clone())
+                    .label("API Key")
+                    .hint("Stored encrypted on disk for future sessions.")
+                    .required(true),
+            )
+            .child(
+                Field::new("fl-area", &t, self.area_lg.clone())
+                    .label("Release notes")
+                    .error(Some("Must contain at least one summary line.")),
+            );
+        mark(root, BoxKind::Region, "field-lg-host", false)
+    }
+}
+
+#[gpui::test]
+fn field_size_lg_and_field_wrapper_pass_layout_audit(cx: &mut TestAppContext) {
+    let (view, vcx) = testing::open_window(cx, |_, cx| {
+        let single_lg = cx.new(|cx| {
+            TextField::new(Theme::dark(), cx)
+                .size(FieldSize::Lg)
+                .placeholder("sk-...")
+        });
+        let area_lg = cx.new(|cx| {
+            TextField::area(Theme::dark(), cx)
+                .size(FieldSize::Lg)
+                .lines(2, 4)
+        });
+        area_lg.update(cx, |f, cx| f.set_invalid(true, cx));
+        FieldLayoutHost { single_lg, area_lg }
+    });
+
+    let frame = measure(vcx, 420.0, 460.0);
+    let mut bad = Vec::new();
+    let at = |what: &str| what.to_string();
+    check_texts(&at, &frame.texts, true, &mut bad);
+    audit_scene(&at, &frame, "field-lg-host", &["field-lg-host"], &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+
+    let selector = view.read_with(vcx, |h, _| {
+        format!("text-field-{}", h.single_lg.entity_id().as_u64())
+    });
+    let outer = testing::bounds_of(vcx, &selector).expect("outer bounds of FieldSize::Lg");
+    let h = f32::from(outer.size.height);
+    assert!(
+        (h - 44.0).abs() <= 0.5,
+        "FieldSize::Lg outer height expected 44 px, got {h}"
+    );
 }

@@ -121,9 +121,9 @@ Haz claro, oscuro y OLED, **míralas** y corrige antes de entregar. Compara con 
 playground web y anota en el informe lo que difiere a propósito.
 
 Entrega: `cargo fmt -p mk_ui -p mk-gallery`, `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`, commit local en español con la línea
-`Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, sin push, e informe con códigos de salida
-reales y lo que **no** verificaste.
+`cargo test --workspace`, **sin commit ni push** (los commits los hace el usuario; deja los cambios sin
+commitear y propón un mensaje), e informe con la lista de archivos, los códigos de salida reales y lo
+que **no** verificaste.
 
 ## 8. Lista de control
 
@@ -137,3 +137,4 @@ reales y lo que **no** verificaste.
 - [ ] Página de galería con variantes, estados y snippets
 - [ ] Capturas en los tres temas revisadas
 - [ ] fmt, clippy y tests en verde
+- [ ] Sin commit: cambios sin commitear y mensaje de commit propuesto en el informe

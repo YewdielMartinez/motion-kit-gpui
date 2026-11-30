@@ -96,7 +96,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\shot.ps1 -Exe ta
 - **Prohibido**: entrada sintética a ventanas (SendKeys, mover el ratón), commits con datos privados,
   push (lo hace el usuario), `git reset/stash/checkout` sobre trabajo ajeno. Una denegación de
   permiso es definitiva.
-- **Commits**: en español; terminan con `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- **Commits: NUNCA.** Los agentes no hacen commits (ni locales) ni push en este repo: el usuario hace
+  todos los commits él mismo para que no aparezca ningún asistente como coautor. Deja los cambios sin
+  commitear (sin `git add` tampoco) y en tu informe lista los archivos tocados y propón un mensaje de
+  commit en español para que el usuario lo use si quiere.
 - **Verificación antes de entregar**: fmt, clippy `-D warnings`, tests, capturas mirada; informa con
   los códigos de salida reales y lo que **no** verificaste.
 

@@ -6,6 +6,21 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). E
 ## [Sin publicar]
 
 ### Añadido
+- **Lote 2 (controles base, selección, foco e infraestructura de gpui-kit)**:
+  - `Button`: variantes `Secondary` (`accent_soft`), `Outlined` y `Text`, tamaños `ButtonSize::{Sm, Md, Lg}` (28 / 32 / 40 px; `Sm` con radio 12, `Md`/`Lg` en cápsula), `Button::roll()` (texto que rueda e inversión de color en 800 ms con `QUINT`), capa de estado `state_layer` (8 % hover, 10 % press) y `press_squash` en `Button`, `IconButton` y `ActionButton`.
+  - `Toggle` (en `toggle.rs`): 40×24 px en cápsula, pista `surface_4` con borde `outline` en reposo y `accent` activo, pulgar animado con `Tween` (12 → 16 → 20 px al pulsar) y `.disabled()`.
+  - `Checkbox`, `RadioGroup` y `RadioCards` (`RadioCard`): casilla de 18×18 px con check trazado (`DrawPath::check`) + `.indeterminate()`, radios de 18×18 px con punto animado, y tarjetas de radio con `SlideIndicator` (`SWATCH` 450 ms) y `selected_fill()`.
+  - `SegmentedControl` (en `segmented.rs`), `Tabs` (`TabItem`, `TabsVariant::{Pill, Underline}`) y `Pill`: cápsula con `SlideIndicator` (`SWATCH` 450 ms) y navegación por flechas (`Left`/`Right`).
+  - `TextField`/`TextArea`, `Field` y `UndoHistory` (`undo_history.rs`): deshacer/rehacer (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`) con coalescencia por intención (`EditIntent`) y transacciones IME atómicas, `FieldSize::{Md, Lg}`, fondo `surface_3`, estado inválido con `error_soft` y sacudida (`shake_with` ±5 px / 300 ms), y envoltorio `Field` (etiqueta, ayuda, error).
+  - `Slider` y `RangeSlider` (en `slider.rs`): pista en cápsula de 6 px, pulgar de 18 px con sombra y núcleo de foco, doble clic para `default_value`, y burbuja en cristal inverso con `RollingText`.
+  - `Chip` (`ChipKind::{Assist, Filter, Input}`), `Positioned` (`positioner.rs`, volteo y recorte al viewport adaptado de `longbridge/gpui-kit`) y `ToastManager` (`toast_manager.rs`, máquina de estados de notificaciones con pausa por hover).
+  - División de `controls.rs` en `segmented.rs`, `toggle.rs`, `slider.rs` y `swatch.rs`.
+  - Páginas nuevas `Chip` y `Tabs` en `mk-gallery`, y actualización de las páginas y snippets de todos los controles del lote 2.
+
+### Cambiado
+- Selección activa unificada a `Theme::selected_fill()` (`accent_soft`) y `Theme::on_selected()` (`on_accent_soft`) en `Button::secondary`, `IconButton`, `Pill`, `SegmentedControl`, `Tabs`, `RadioCards`, `Chip`, `ListRow`, `FocusCard` y `RadioRow`.
+- Anillo de foco unificado con `Theme::focus_ring()` (`accent_strong` `#005EEB` en claro, `accent` `#00AAFF` en oscuro y OLED).
+- Opacidad de deshabilitado unificada a `DISABLED_OPACITY` (`0.38`) en botones, `Toggle`, `Checkbox`, `RadioGroup`, `SegmentedControl`, `Pill`, `Select`, `TextField`, `Slider` y `Chip`.
 - `mk_ui::motion` (lote 1, capa de movimiento): `Tween`, `SpringValue`, `Stagger`, `press_squash`, `shake`, `ring_pulse`,
   `enter` / `exit`, `collapse`, `RollingText`, `TweenNumber`, `SlideIndicator` (`SWATCH` y `DOCK_PILL`), `Morph`, `Burst`,
   `DrawPath` y `Confetti`, con movimiento reducido (`set_motion_preference`) y 0 frames en reposo. La API pública es una

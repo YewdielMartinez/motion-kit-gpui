@@ -92,6 +92,16 @@ pub fn render(
                     .on_click(noop),
             ),
         )
+        .child(
+            p.cell(
+                p.tr("Deshabilitada", "Disabled"),
+                Pill::new("pill-disabled", t)
+                    .icon(Icon::Files)
+                    .label("docs")
+                    .disabled(true)
+                    .on_click(noop),
+            ),
+        )
         .child(p.cell(
             p.tr("Sin clic (etiqueta)", "No click (label)"),
             Pill::new("pill-static", t).label("v0.1.0"),
@@ -125,8 +135,8 @@ pub fn render(
         }));
     p.section_page(
         p.tr(
-            "La píldora es pestaña, chip de barra de estado y fila de navegación. El estado activo es una píldora gris (surface_3), nunca una línea de color.",
-            "The pill is a tab, a status-bar chip and a navigation row. The active state is a grey pill (surface_3), never a colored line.",
+            "La píldora es pestaña, chip de barra de estado y fila de navegación, en cápsula (rounded_full). El estado activo usa selected_fill / on_selected y el hover/press usa state_layer.",
+            "The pill is a tab, a status-bar chip and a navigation row, shaped as a capsule (rounded_full). Active state uses selected_fill / on_selected and hover/press uses state_layer.",
         ),
         vec![
             p.example(

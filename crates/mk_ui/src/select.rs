@@ -490,7 +490,7 @@ fn option_row(
         .text_size(px(ty.ui_size_md))
         .text_color(if enabled { c.text } else { c.muted })
         .when(highlighted && enabled, |d| d.bg(c.surface_3))
-        .when(!enabled, |d| d.opacity(0.5))
+        .when(!enabled, |d| d.opacity(crate::DISABLED_OPACITY))
         .when(enabled, |d| {
             d.cursor_pointer()
                 .on_hover(move |hovered, _, cx| {
@@ -606,7 +606,7 @@ impl Render for Select {
                     }
                 }),
             )
-            .when(self.disabled, |d| d.opacity(0.4))
+            .when(self.disabled, |d| d.opacity(crate::DISABLED_OPACITY))
             .when(!self.disabled, |d| d.cursor_pointer())
             .h(px(32.0))
             .when_some(self.width, |d, w| d.w(px(w)))

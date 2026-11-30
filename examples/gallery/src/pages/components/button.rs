@@ -1,7 +1,7 @@
 //! button page.
 
 use gpui::{AnyElement, Context, Window, prelude::*};
-use mk_ui::{Button, GhostButton, Icon};
+use mk_ui::{Button, ButtonSize, GhostButton, Icon};
 
 use super::noop;
 use crate::app::Gallery;
@@ -20,6 +20,10 @@ pub fn render(
             "primary",
             Button::primary("btn-p", t, p.tr("Guardar", "Save")).on_click(noop),
         ))
+        .child(p.cell(
+            "secondary",
+            Button::secondary("btn-s", t, p.tr("Aplicar", "Apply")).on_click(noop),
+        ))
         .child(
             p.cell(
                 "tonal",
@@ -29,22 +33,57 @@ pub fn render(
             ),
         )
         .child(p.cell(
+            "outlined",
+            Button::outlined("btn-o", t, p.tr("Editar", "Edit")).on_click(noop),
+        ))
+        .child(p.cell(
+            "text",
+            Button::text("btn-x", t, p.tr("Ver más", "See more")).on_click(noop),
+        ))
+        .child(p.cell(
             "ghost",
             Button::ghost("btn-g", t, p.tr("Cancelar", "Cancel")).on_click(noop),
         ))
         .child(
             p.cell(
-                "primary + icon",
-                Button::primary("btn-pi", t, p.tr("Nuevo hilo", "New thread"))
-                    .icon(Icon::Plus)
+                "GhostButton",
+                GhostButton::new("btn-gb", t, p.tr("Limpiar", "Clear"))
+                    .icon(Icon::Close)
                     .on_click(noop),
             ),
         )
         .child(
             p.cell(
-                "GhostButton",
-                GhostButton::new("btn-gb", t, p.tr("Limpiar", "Clear"))
-                    .icon(Icon::Close)
+                "roll + icon",
+                Button::roll("btn-roll", t, p.tr("Explorar", "Explore"))
+                    .icon(Icon::ArrowUpRight)
+                    .on_click(noop),
+            ),
+        );
+    let sizes = p
+        .row(24.0)
+        .child(
+            p.cell(
+                "Sm · 28 px (r 12)",
+                Button::primary("btn-sm", t, p.tr("Compacto", "Compact"))
+                    .size(ButtonSize::Sm)
+                    .on_click(noop),
+            ),
+        )
+        .child(
+            p.cell(
+                "Md · 32 px (capsule)",
+                Button::primary("btn-md", t, p.tr("Estándar", "Standard"))
+                    .size(ButtonSize::Md)
+                    .on_click(noop),
+            ),
+        )
+        .child(
+            p.cell(
+                "Lg · 40 px (capsule)",
+                Button::primary("btn-lg", t, p.tr("Grande", "Large"))
+                    .size(ButtonSize::Lg)
+                    .icon(Icon::Plus)
                     .on_click(noop),
             ),
         );
@@ -84,16 +123,25 @@ pub fn render(
         );
     p.section_page(
         p.tr(
-            "Botón de texto en tres pesos. Sin estado propio: quien lo usa guarda el valor y vuelve a pintar desde on_click. Cada botón es una parada de Tab con anillo de foco solo para teclado.",
-            "Text button in three weights. Stateless: the caller keeps the value and re-renders from on_click. Every button is a Tab stop with a keyboard-only focus ring.",
+            "Botón en seis pesos más la variante roll, en tres tamaños (28 / 32 / 40 px) con capa de estado Material y press_squash al pulsar. Cada botón es una parada de Tab con anillo de foco solo para teclado.",
+            "Button in six weights plus the roll variant, in three sizes (28 / 32 / 40 px) with Material state layers and press_squash on press. Every button is a Tab stop with a keyboard-only focus ring.",
         ),
         vec![
             p.example(p.tr("Variantes", "Variants"), None, variants, Some("button-variants")),
             p.example(
+                p.tr("Tamaños", "Sizes"),
+                Some(p.tr(
+                    "Sm usa radio 12 px (también en GhostButton); Md y Lg son cápsulas.",
+                    "Sm uses a 12 px radius (also used by GhostButton); Md and Lg are capsules.",
+                )),
+                sizes,
+                None,
+            ),
+            p.example(
                 p.tr("Estados", "States"),
                 Some(p.tr(
-                    "El anillo aparece solo tras usar el teclado (aquí está forzado). No hay estado de carga: pon un StatusGlyph o un Spinner al lado.",
-                    "The ring only shows after keyboard use (forced here). There is no loading state: put a StatusGlyph or Spinner next to it.",
+                    "El anillo aparece solo tras usar el teclado (aquí está forzado). Deshabilitado usa opacidad 0.38.",
+                    "The ring only shows after keyboard use (forced here). Disabled uses 0.38 opacity.",
                 )),
                 states,
                 Some("button-states"),

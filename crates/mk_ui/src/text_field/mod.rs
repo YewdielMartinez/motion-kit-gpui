@@ -36,6 +36,7 @@ mod element;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, EntityInputHandler, EventEmitter,
@@ -43,10 +44,12 @@ use gpui::{
     Pixels, Point, Render, ScrollWheelEvent, SharedString, Subscription, UTF16Selection, Window,
     div, prelude::*, px,
 };
-use mk_theme::{Radius, Theme};
+use mk_theme::{Radius, Theme, tokens::type_scale};
 
 pub use buf::{TextBuf, clean, middle_ellipsis};
 pub(crate) use element::{Laid, SingleLayout};
+
+use crate::undo_history::{EditIntent, UndoHistory};
 
 /// The mask drawn for each char of a password field.
 pub(crate) const MASK: char = '\u{2022}';
@@ -93,6 +96,8 @@ pub mod act {
             Cancel,
             TabKey,
             BackTab,
+            Undo,
+            Redo,
         ]
     );
 }
@@ -135,6 +140,9 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Cancel, c),
         KeyBinding::new("tab", TabKey, c),
         KeyBinding::new("shift-tab", BackTab, c),
+        KeyBinding::new("ctrl-z", Undo, c),
+        KeyBinding::new("ctrl-y", Redo, c),
+        KeyBinding::new("ctrl-shift-z", Redo, c),
     ]);
 }
 
@@ -186,6 +194,43 @@ pub enum EnterMode {
     Newline,
 }
 
+/// Size preset of a [`TextField`] / [`TextArea`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldSize {
+    /// Dense desktop size: 32 px height (single line), `Radius::SM` (12 px).
+    #[default]
+    Md,
+    /// Large / dialog size matching the web kit: 44 px height (single line), `Radius::MD` (16 px).
+    Lg,
+}
+
+/// A single reversible edit stored in [`TextField`]'s undo history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextChange {
+    pub range: Range<usize>,
+    pub old_text: String,
+    pub new_text: String,
+    pub sel_before: Range<usize>,
+    pub reversed_before: bool,
+    pub sel_after: Range<usize>,
+    pub reversed_after: bool,
+    pub intent: EditIntent,
+}
+
+#[derive(Clone, Debug)]
+struct LastEdit {
+    intent: EditIntent,
+    range_start: usize,
+    caret_after: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ImeSnapshot {
+    text: String,
+    sel: Range<usize>,
+    reversed: bool,
+}
+
 /// The multi-line variant: the same entity built with [`TextField::area`].
 pub type TextArea = TextField;
 
@@ -197,7 +242,9 @@ pub struct TextField {
     placeholder: SharedString,
     multiline: bool,
     enter: EnterMode,
+    size: FieldSize,
     read_only: bool,
+    disabled: bool,
     password: bool,
     error: Option<SharedString>,
     invalid: bool,
@@ -207,6 +254,11 @@ pub struct TextField {
     min_lines: usize,
     max_lines: usize,
     capture_nav: bool,
+    history: UndoHistory<TextChange>,
+    last_edit: Option<LastEdit>,
+    ime_snapshot: Option<ImeSnapshot>,
+    shook_at: Option<Instant>,
+    painted: bool,
     // Layout of the last frame (single line).
     single: Option<SingleLayout>,
     // Layout of the last frame (area).
@@ -227,7 +279,7 @@ impl Focusable for TextField {
 }
 
 impl TextField {
-    /// A single-line field (32 px box, `surface_2`, focus-ring border while focused: `Theme::focus_ring`).
+    /// A single-line field (32 px box by default, `surface_3`, focus-ring border while focused: `Theme::focus_ring`).
     pub fn new(theme: Theme, cx: &mut Context<Self>) -> Self {
         Self {
             theme,
@@ -236,7 +288,9 @@ impl TextField {
             placeholder: SharedString::default(),
             multiline: false,
             enter: EnterMode::Submit,
+            size: FieldSize::Md,
             read_only: false,
+            disabled: false,
             password: false,
             error: None,
             invalid: false,
@@ -246,6 +300,11 @@ impl TextField {
             min_lines: 1,
             max_lines: 1,
             capture_nav: false,
+            history: UndoHistory::new(),
+            last_edit: None,
+            ime_snapshot: None,
+            shook_at: None,
+            painted: false,
             single: None,
             laid: Rc::new(RefCell::new(None)),
             scroll: Rc::new(Cell::new(px(0.0))),
@@ -279,6 +338,19 @@ impl TextField {
     /// Selectable and copyable, not editable.
     pub fn read_only(mut self, on: bool) -> Self {
         self.read_only = on;
+        self
+    }
+
+    /// Dimmed at [`DISABLED_OPACITY`](crate::DISABLED_OPACITY), removed from tab order, and ignores all input.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self.focus = self.focus.clone().tab_stop(!disabled);
+        self
+    }
+
+    /// Size preset (`Md` 32 px / `Radius::SM`, `Lg` 44 px / `Radius::MD`).
+    pub fn size(mut self, size: FieldSize) -> Self {
+        self.size = size;
         self
     }
 
@@ -353,6 +425,14 @@ impl TextField {
         self.read_only
     }
 
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub fn field_size(&self) -> FieldSize {
+        self.size
+    }
+
     pub fn error(&self) -> Option<&SharedString> {
         self.error.as_ref()
     }
@@ -362,8 +442,81 @@ impl TextField {
         self.invalid || self.error.is_some()
     }
 
-    /// Replaces the text from outside (hot reload); caret at the end. Does not emit `Changed`.
+    /// Returns `true` if there is at least one undoable transaction.
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    /// Returns `true` if there is at least one redoable transaction.
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// Clears all undo and redo history.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.last_edit = None;
+        self.ime_snapshot = None;
+    }
+
+    /// Reverts the last undo transaction; returns `true` if the buffer changed.
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.read_only || self.disabled {
+            return false;
+        }
+        self.commit_ime_snapshot();
+        let Some(changes) = self.history.undo() else {
+            return false;
+        };
+        self.history.set_ignoring(true);
+        for change in changes {
+            let new_end = (change.range.start + change.new_text.len()).min(self.buf.text.len());
+            let start = change.range.start.min(new_end);
+            self.buf
+                .text
+                .replace_range(start..new_end, &change.old_text);
+            let len = self.buf.text.len();
+            self.buf.sel = change.sel_before.start.min(len)..change.sel_before.end.min(len);
+            self.buf.reversed = change.reversed_before;
+            self.buf.marked = None;
+        }
+        self.history.set_ignoring(false);
+        self.last_edit = None;
+        cx.emit(TextFieldEvent::Changed);
+        cx.notify();
+        true
+    }
+
+    /// Replays the last undone transaction; returns `true` if the buffer changed.
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.read_only || self.disabled {
+            return false;
+        }
+        self.commit_ime_snapshot();
+        let Some(changes) = self.history.redo() else {
+            return false;
+        };
+        self.history.set_ignoring(true);
+        for change in changes {
+            let end = change.range.end.min(self.buf.text.len());
+            let start = change.range.start.min(end);
+            self.buf.text.replace_range(start..end, &change.new_text);
+            let len = self.buf.text.len();
+            self.buf.sel = change.sel_after.start.min(len)..change.sel_after.end.min(len);
+            self.buf.reversed = change.reversed_after;
+            self.buf.marked = None;
+        }
+        self.history.set_ignoring(false);
+        self.last_edit = None;
+        cx.emit(TextFieldEvent::Changed);
+        cx.notify();
+        true
+    }
+
+    /// Replaces the text from outside (hot reload); caret at the end. Does not emit `Changed` and
+    /// clears undo history.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.clear_history();
         let text = clean(text, self.multiline);
         if self.buf.text != text {
             self.buf = TextBuf::with_text(&text);
@@ -372,8 +525,9 @@ impl TextField {
         }
     }
 
-    /// The text, leaving the field empty (no event).
+    /// The text, leaving the field empty (no event) and clearing undo history.
     pub fn take_text(&mut self, cx: &mut Context<Self>) -> String {
+        self.clear_history();
         let t = std::mem::take(&mut self.buf.text);
         self.buf = TextBuf::default();
         self.scroll.set(px(0.0));
@@ -384,7 +538,7 @@ impl TextField {
     /// Types `text` at the caret (emits `Changed`).
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         let t = clean(text, self.multiline);
-        self.edit(cx, |b| {
+        self.edit_atomic(cx, |b| {
             b.replace(None, &t);
             true
         });
@@ -393,7 +547,7 @@ impl TextField {
     /// Replaces `range` with `with`, caret after it (emits `Changed`).
     pub fn replace_range(&mut self, range: Range<usize>, with: &str, cx: &mut Context<Self>) {
         let t = clean(with, self.multiline);
-        self.edit(cx, |b| {
+        self.edit_atomic(cx, |b| {
             b.replace(Some(range), &t);
             true
         });
@@ -402,6 +556,8 @@ impl TextField {
     /// Selects everything.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.buf.select_all();
+        self.history.break_group();
+        self.last_edit = None;
         cx.notify();
     }
 
@@ -417,20 +573,56 @@ impl TextField {
         }
     }
 
+    pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        if self.disabled != disabled {
+            self.disabled = disabled;
+            self.focus = self.focus.clone().tab_stop(!disabled);
+            if disabled {
+                self.selecting = false;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_size(&mut self, size: FieldSize, cx: &mut Context<Self>) {
+        if self.size != size {
+            self.size = size;
+            cx.notify();
+        }
+    }
+
+    /// Triggers the field's error shake (±5 px, 300 ms).
+    pub fn trigger_shake(&mut self, cx: &mut Context<Self>) {
+        self.shook_at = Some(crate::motion::now());
+        cx.notify();
+    }
+
     /// Shows `message` under the field and paints the border in `error`; `None` clears it.
+    /// Transitions from valid to invalid after the first frame automatically trigger the error shake.
     pub fn set_error(&mut self, message: Option<impl Into<SharedString>>, cx: &mut Context<Self>) {
         let message = message.map(Into::into);
         if self.error != message {
+            let was_invalid = self.is_invalid();
             self.error = message;
+            let now_invalid = self.is_invalid();
+            if !was_invalid && now_invalid && self.painted {
+                self.shook_at = Some(crate::motion::now());
+            }
             cx.notify();
         }
     }
 
     /// Paints the error border without a message line (the host explains the problem elsewhere).
     /// Independent of [`TextField::set_error`]: either one makes the field invalid.
+    /// Transitions from valid to invalid after the first frame automatically trigger the error shake.
     pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
         if self.invalid != invalid {
+            let was_invalid = self.is_invalid();
             self.invalid = invalid;
+            let now_invalid = self.is_invalid();
+            if !was_invalid && now_invalid && self.painted {
+                self.shook_at = Some(crate::motion::now());
+            }
             cx.notify();
         }
     }
@@ -456,7 +648,9 @@ impl TextField {
     }
 
     pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+        if !self.disabled {
+            window.focus(&self.focus);
+        }
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -494,18 +688,170 @@ impl TextField {
         }
     }
 
-    fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut TextBuf) -> bool) {
-        if self.read_only {
+    fn record_change(&mut self, change: TextChange) {
+        let has_newline = change.old_text.contains('\n') || change.new_text.contains('\n');
+        let can_coalesce = !has_newline
+            && change.intent != EditIntent::Atomic
+            && self.last_edit.as_ref().is_some_and(|prev| {
+                if prev.intent != change.intent {
+                    return false;
+                }
+                match change.intent {
+                    EditIntent::Typing => {
+                        change.old_text.is_empty() && change.range.start == prev.caret_after
+                    }
+                    EditIntent::Backspace => {
+                        change.new_text.is_empty() && change.range.end == prev.range_start
+                    }
+                    EditIntent::DeleteForward => {
+                        change.new_text.is_empty() && change.range.start == prev.range_start
+                    }
+                    EditIntent::Atomic => false,
+                }
+            });
+
+        if !can_coalesce {
+            self.history.break_group();
+        }
+        let next_last = (!has_newline && change.intent != EditIntent::Atomic).then_some(LastEdit {
+            intent: change.intent,
+            range_start: change.range.start,
+            caret_after: change.sel_after.end,
+        });
+        self.history.push(change);
+        if has_newline {
+            self.history.break_group();
+        }
+        self.last_edit = next_last;
+    }
+
+    fn commit_ime_snapshot(&mut self) {
+        let Some(snap) = self.ime_snapshot.take() else {
+            return;
+        };
+        if snap.text == self.buf.text {
             return;
         }
+        let (range, old_text, new_text) = TextBuf::diff_range(&snap.text, &self.buf.text);
+        self.record_change(TextChange {
+            range,
+            old_text,
+            new_text,
+            sel_before: snap.sel,
+            reversed_before: snap.reversed,
+            sel_after: self.buf.sel.clone(),
+            reversed_after: self.buf.reversed,
+            intent: EditIntent::Atomic,
+        });
+    }
+
+    fn edit_atomic(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut TextBuf) -> bool) {
+        if self.read_only || self.disabled {
+            return;
+        }
+        self.commit_ime_snapshot();
+        let before_text = self.buf.text.clone();
+        let sel_before = self.buf.sel.clone();
+        let reversed_before = self.buf.reversed;
         if f(&mut self.buf) {
+            let (range, old_text, new_text) = TextBuf::diff_range(&before_text, &self.buf.text);
+            if !old_text.is_empty() || !new_text.is_empty() {
+                self.record_change(TextChange {
+                    range,
+                    old_text,
+                    new_text,
+                    sel_before,
+                    reversed_before,
+                    sel_after: self.buf.sel.clone(),
+                    reversed_after: self.buf.reversed,
+                    intent: EditIntent::Atomic,
+                });
+            }
             cx.emit(TextFieldEvent::Changed);
         }
         cx.notify();
     }
 
+    fn on_backspace(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || self.disabled {
+            return;
+        }
+        self.commit_ime_snapshot();
+        let sel_before = self.buf.sel.clone();
+        let reversed_before = self.buf.reversed;
+        let was_empty_sel = sel_before.is_empty();
+        let range = if was_empty_sel {
+            let caret = self.buf.cursor();
+            if caret == 0 {
+                return;
+            }
+            self.buf.prev_boundary(caret)..caret
+        } else {
+            sel_before.clone()
+        };
+        let old_text = self.buf.text[range.clone()].to_string();
+        self.buf.replace(Some(range.clone()), "");
+        let intent = if was_empty_sel {
+            EditIntent::Backspace
+        } else {
+            EditIntent::Atomic
+        };
+        self.record_change(TextChange {
+            range,
+            old_text,
+            new_text: String::new(),
+            sel_before,
+            reversed_before,
+            sel_after: self.buf.sel.clone(),
+            reversed_after: self.buf.reversed,
+            intent,
+        });
+        cx.emit(TextFieldEvent::Changed);
+        cx.notify();
+    }
+
+    fn on_delete(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || self.disabled {
+            return;
+        }
+        self.commit_ime_snapshot();
+        let sel_before = self.buf.sel.clone();
+        let reversed_before = self.buf.reversed;
+        let was_empty_sel = sel_before.is_empty();
+        let range = if was_empty_sel {
+            let caret = self.buf.cursor();
+            if caret == self.buf.text.len() {
+                return;
+            }
+            caret..self.buf.next_boundary(caret)
+        } else {
+            sel_before.clone()
+        };
+        let old_text = self.buf.text[range.clone()].to_string();
+        self.buf.replace(Some(range.clone()), "");
+        let intent = if was_empty_sel {
+            EditIntent::DeleteForward
+        } else {
+            EditIntent::Atomic
+        };
+        self.record_change(TextChange {
+            range,
+            old_text,
+            new_text: String::new(),
+            sel_before,
+            reversed_before,
+            sel_after: self.buf.sel.clone(),
+            reversed_after: self.buf.reversed,
+            intent,
+        });
+        cx.emit(TextFieldEvent::Changed);
+        cx.notify();
+    }
+
     fn motion(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut TextBuf)) {
         f(&mut self.buf);
+        self.history.break_group();
+        self.last_edit = None;
         cx.notify();
     }
 
@@ -554,7 +900,7 @@ impl TextField {
 
     fn newline(&mut self, cx: &mut Context<Self>) {
         if self.multiline {
-            self.edit(cx, |b| {
+            self.edit_atomic(cx, |b| {
                 b.replace(None, "\n");
                 true
             });
@@ -562,6 +908,9 @@ impl TextField {
     }
 
     fn on_enter(&mut self, _: &act::Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.multiline && self.enter == EnterMode::Newline {
             self.newline(cx);
         } else {
@@ -570,6 +919,9 @@ impl TextField {
     }
 
     fn on_shift_enter(&mut self, _: &act::ShiftEnter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.multiline {
             self.newline(cx);
         } else {
@@ -599,6 +951,9 @@ impl TextField {
     }
 
     fn on_copy(&mut self, _: &act::Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if !self.buf.sel.is_empty() && !self.password {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.buf.selected_text().to_string(),
@@ -607,11 +962,11 @@ impl TextField {
     }
 
     fn on_cut(&mut self, _: &act::Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.buf.sel.is_empty() && !self.password && !self.read_only {
+        if !self.buf.sel.is_empty() && !self.password && !self.read_only && !self.disabled {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.buf.selected_text().to_string(),
             ));
-            self.edit(cx, |b| {
+            self.edit_atomic(cx, |b| {
                 b.replace(None, "");
                 true
             });
@@ -619,13 +974,21 @@ impl TextField {
     }
 
     fn on_paste(&mut self, _: &act::Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only || self.disabled {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
             self.insert(&text, cx);
         }
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         window.focus(&self.focus);
+        self.history.break_group();
+        self.last_edit = None;
         self.selecting = true;
         let i = self.index_at(e.position);
         match e.click_count {
@@ -652,6 +1015,9 @@ impl TextField {
     }
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.selecting {
             let i = self.index_at(e.position);
             self.buf.select_to(i);
@@ -660,7 +1026,7 @@ impl TextField {
     }
 
     fn on_scroll(&mut self, e: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.multiline {
+        if self.disabled || !self.multiline {
             return;
         }
         let (Some(b), Some(laid)) = (self.last_bounds, self.laid.borrow().clone()) else {
@@ -709,8 +1075,10 @@ impl EntityInputHandler for TextField {
         self.buf.marked.as_ref().map(|r| self.buf.range_to_utf16(r))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.buf.marked = None;
+        self.commit_ime_snapshot();
+        cx.notify();
     }
 
     fn replace_text_in_range(
@@ -720,12 +1088,43 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only || self.disabled {
+            return;
+        }
         let r = range_utf16.map(|r| self.buf.range_from_utf16(&r));
         let t = clean(new_text, self.multiline);
-        self.edit(cx, |b| {
-            b.replace(r, &t);
-            true
-        });
+        if self.ime_snapshot.is_some() {
+            self.buf.replace(r, &t);
+            self.commit_ime_snapshot();
+            cx.emit(TextFieldEvent::Changed);
+            cx.notify();
+            return;
+        }
+
+        let before_text = self.buf.text.clone();
+        let sel_before = self.buf.sel.clone();
+        let reversed_before = self.buf.reversed;
+        let intent = if r.is_none() && !t.contains('\n') {
+            EditIntent::Typing
+        } else {
+            EditIntent::Atomic
+        };
+        self.buf.replace(r, &t);
+        let (range, old_text, new_text) = TextBuf::diff_range(&before_text, &self.buf.text);
+        if !old_text.is_empty() || !new_text.is_empty() {
+            self.record_change(TextChange {
+                range,
+                old_text,
+                new_text,
+                sel_before,
+                reversed_before,
+                sel_after: self.buf.sel.clone(),
+                reversed_after: self.buf.reversed,
+                intent,
+            });
+        }
+        cx.emit(TextFieldEvent::Changed);
+        cx.notify();
     }
 
     fn replace_and_mark_text_in_range(
@@ -736,23 +1135,35 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only || self.disabled {
+            return;
+        }
         let new_text = clean(new_text, self.multiline);
-        self.edit(cx, |buf| {
-            let range = range_utf16
-                .map(|r| buf.range_from_utf16(&r))
-                .or_else(|| buf.marked.clone())
-                .unwrap_or_else(|| buf.sel.clone());
-            let end = range.end.min(buf.text.len());
-            let range = range.start.min(end)..end;
-            buf.text.replace_range(range.clone(), &new_text);
-            buf.marked = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
-            buf.sel = new_selected_utf16
-                .map(|r| buf.range_from_utf16(&r))
-                .map(|r| r.start + range.start..r.end + range.start)
-                .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
-            buf.reversed = false;
-            true
-        });
+        if self.ime_snapshot.is_none() {
+            self.ime_snapshot = Some(ImeSnapshot {
+                text: self.buf.text.clone(),
+                sel: self.buf.sel.clone(),
+                reversed: self.buf.reversed,
+            });
+        }
+        let range = range_utf16
+            .map(|r| self.buf.range_from_utf16(&r))
+            .or_else(|| self.buf.marked.clone())
+            .unwrap_or_else(|| self.buf.sel.clone());
+        let end = range.end.min(self.buf.text.len());
+        let range = range.start.min(end)..end;
+        self.buf.text.replace_range(range.clone(), &new_text);
+        self.buf.marked = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        self.buf.sel = new_selected_utf16
+            .map(|r| self.buf.range_from_utf16(&r))
+            .map(|r| r.start + range.start..r.end + range.start)
+            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.buf.reversed = false;
+        if self.buf.marked.is_none() {
+            self.commit_ime_snapshot();
+        }
+        cx.emit(TextFieldEvent::Changed);
+        cx.notify();
     }
 
     fn bounds_for_range(
@@ -824,6 +1235,7 @@ impl EntityInputHandler for TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ensure_init(cx);
+        self.painted = true;
         if self._blur.is_none() {
             // Needs the window, which the constructor does not have: subscribe on the first frame.
             self._blur = Some(cx.on_blur(&self.focus, window, |_, _, cx| {
@@ -831,11 +1243,15 @@ impl Render for TextField {
             }));
         }
         let c = self.theme.colors;
+        let roles = self.theme.mk_roles();
         let ring = self.theme.focus_ring();
         let ty = self.theme.typography;
-        let focused = self.focus.is_focused(window);
+        let focused = self.focus.is_focused(window) && !self.disabled;
         let theme = self.theme;
         let multiline = self.multiline;
+        let is_lg = self.size == FieldSize::Lg;
+        let radius = if is_lg { Radius::MD } else { Radius::SM };
+        let pad_x = if is_lg { 16.0 } else { 12.0 };
         let overflowing = !multiline
             && !focused
             && !self.buf.text.is_empty()
@@ -844,6 +1260,23 @@ impl Render for TextField {
             (overflowing && !self.password).then(|| SharedString::from(self.buf.text.clone()));
         let id = ElementId::from(("ui-kit-text-field", cx.entity_id().as_u64() as usize));
         let invalid = self.is_invalid();
+        let bg = if invalid {
+            mk_theme::rgb(roles.error_soft)
+        } else {
+            c.surface_3
+        };
+        let text_color = if invalid {
+            mk_theme::rgb(roles.on_error_soft)
+        } else {
+            c.text
+        };
+        let border_color = if invalid {
+            c.error
+        } else if focused {
+            ring
+        } else {
+            bg
+        };
 
         let mut field = div()
             .id(id)
@@ -855,15 +1288,27 @@ impl Render for TextField {
                 d.tooltip(crate::Tooltip::text(&theme, text))
             })
             .key_context(CONTEXT)
-            .track_focus(&self.focus)
-            .cursor(CursorStyle::IBeam)
-            .on_action(cx.listener(|t, _: &act::Backspace, _, cx| t.edit(cx, TextBuf::backspace)))
-            .on_action(cx.listener(|t, _: &act::Delete, _, cx| t.edit(cx, TextBuf::delete)))
+            .when(!self.disabled, |d| d.track_focus(&self.focus))
+            .cursor(if self.disabled {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            })
+            .on_action(cx.listener(|t, _: &act::Backspace, _, cx| t.on_backspace(cx)))
+            .on_action(cx.listener(|t, _: &act::Delete, _, cx| t.on_delete(cx)))
             .on_action(
-                cx.listener(|t, _: &act::DeleteWord, _, cx| t.edit(cx, TextBuf::delete_word)),
+                cx.listener(|t, _: &act::DeleteWord, _, cx| {
+                    t.edit_atomic(cx, TextBuf::delete_word)
+                }),
             )
             .on_action(cx.listener(|t, _: &act::DeleteWordForward, _, cx| {
-                t.edit(cx, TextBuf::delete_word_forward)
+                t.edit_atomic(cx, TextBuf::delete_word_forward)
+            }))
+            .on_action(cx.listener(|t, _: &act::Undo, _, cx| {
+                t.undo(cx);
+            }))
+            .on_action(cx.listener(|t, _: &act::Redo, _, cx| {
+                t.redo(cx);
             }))
             .on_action(cx.listener(|t, _: &act::Left, _, cx| t.motion(cx, TextBuf::left)))
             .on_action(cx.listener(|t, _: &act::Right, _, cx| t.motion(cx, TextBuf::right)))
@@ -965,48 +1410,59 @@ impl Render for TextField {
             } else {
                 ty.ui_family
             })
-            .text_color(c.text);
+            .text_color(text_color);
 
         field = if multiline {
+            let default_font = if is_lg {
+                type_scale::BODY_LARGE.size
+            } else {
+                ty.ui_size_body
+            };
+            let fs = self.font_size.unwrap_or(default_font);
+            let lh = if is_lg && self.font_size.is_none() {
+                type_scale::BODY_LARGE.line_height
+            } else {
+                (fs * 1.5).round()
+            };
             field
                 .w_full()
-                .text_size(px(self.font_size.unwrap_or(ty.ui_size_body)))
-                .line_height(px((self.font_size.unwrap_or(ty.ui_size_body) * 1.5).round()))
+                .text_size(px(fs))
+                .line_height(px(lh))
                 .when(self.chrome, |d| {
-                    d.px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(Radius::SM))
-                        .bg(c.surface_2)
+                    d.px(px(pad_x))
+                        .py(px(if is_lg { 10.0 } else { 8.0 }))
+                        .rounded(px(radius))
+                        .bg(bg)
                         .border_2()
-                        .border_color(if invalid {
-                            c.error
-                        } else if focused {
-                            ring
-                        } else {
-                            c.surface_2
-                        })
+                        .border_color(border_color)
                 })
                 .child(element::AreaElement { input: cx.entity() })
         } else {
+            let h = if is_lg { 44.0 } else { 32.0 };
+            let default_font = if is_lg {
+                type_scale::BODY_LARGE.size
+            } else {
+                ty.ui_size_md
+            };
+            let fs = self.font_size.unwrap_or(default_font);
+            let lh = if is_lg && self.font_size.is_none() {
+                type_scale::BODY_LARGE.line_height
+            } else {
+                (fs * 1.38).round().max(18.0)
+            };
             field
                 .w_full()
-                .h(px(32.0))
+                .h(px(h))
                 .flex()
                 .items_center()
-                .text_size(px(self.font_size.unwrap_or(ty.ui_size_md)))
-                .line_height(px(18.0))
+                .text_size(px(fs))
+                .line_height(px(lh))
                 .when(self.chrome, |d| {
-                    d.px(px(12.0))
-                        .rounded(px(Radius::PILL))
-                        .bg(c.surface_2)
+                    d.px(px(pad_x))
+                        .rounded(px(radius))
+                        .bg(bg)
                         .border_2()
-                        .border_color(if invalid {
-                            c.error
-                        } else if focused {
-                            ring
-                        } else {
-                            c.surface_2
-                        })
+                        .border_color(border_color)
                 })
                 .child(
                     div()
@@ -1021,6 +1477,13 @@ impl Render for TextField {
             String::new(),
             false,
         );
+        let field = crate::motion::shake_with(
+            field,
+            self.shook_at,
+            crate::motion::SHAKE_FIELD_AMPLITUDE,
+            crate::motion::SHAKE_FIELD_DURATION,
+        )
+        .w_full();
         let error = self.chrome.then(|| self.error.clone()).flatten();
         div()
             .flex()
@@ -1028,6 +1491,7 @@ impl Render for TextField {
             .gap(px(4.0))
             .when(!multiline, |d| d.flex_1().min_w(px(0.0)))
             .when(multiline, |d| d.w_full())
+            .when(self.disabled, |d| d.opacity(crate::DISABLED_OPACITY))
             .child(field)
             .when_some(error, |d, msg| {
                 d.child(

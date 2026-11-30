@@ -1,7 +1,7 @@
 //! Snippets of the `pill` page (compile-checked; see `snippets/mod.rs`).
 
-use gpui::{Entity, div, px, prelude::*};
-use mk_theme::{Theme};
+use gpui::{Entity, div, prelude::*, px};
+use mk_theme::Theme;
 use mk_ui::{DitherMeter, Icon, Pill};
 
 use super::Settings;
@@ -22,6 +22,12 @@ fn pill_tabs(theme: &Theme) -> impl IntoElement {
                 .icon(Icon::Agents)
                 .label("agent")
                 .on_click(|_, _, _| {}),
+        )
+        .child(
+            Pill::new("t2", theme)
+                .icon(Icon::Files)
+                .label("docs")
+                .disabled(true),
         )
         .child(
             Pill::compact("branch", theme)

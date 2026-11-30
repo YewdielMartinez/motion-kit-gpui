@@ -376,10 +376,20 @@ impl RenderOnce for ListRow {
         let c = self.theme.colors;
         let ty = self.theme.typography;
         let theme = self.theme;
+        let fg_title = if self.selected && !self.glass {
+            theme.on_selected()
+        } else {
+            c.text
+        };
+        let fg_muted = if self.selected && !self.glass {
+            theme.on_selected()
+        } else {
+            c.muted
+        };
         let lead: Option<AnyElement> = match (self.status, self.brand, self.icon) {
             (Some(s), _, _) => Some(StatusGlyph::new(&theme, s).into_any_element()),
-            (None, Some(path), _) => Some(icon_at(path, 16.0, c.muted).into_any_element()),
-            (None, None, Some(i)) => Some(icon(i, 16.0, c.muted).into_any_element()),
+            (None, Some(path), _) => Some(icon_at(path, 16.0, fg_muted).into_any_element()),
+            (None, None, Some(i)) => Some(icon(i, 16.0, fg_muted).into_any_element()),
             (None, None, None) => None,
         };
         let focus = (self.focusable && self.on_click.is_some())
@@ -402,14 +412,14 @@ impl RenderOnce for ListRow {
                 d.bg(if self.glass {
                     crate::glass_selected(&theme)
                 } else {
-                    c.surface_3.into()
+                    theme.selected_fill().into()
                 })
             })
             .when(!self.selected, |d| {
                 let hover: gpui::Hsla = if self.glass {
                     crate::glass_hover(&theme)
                 } else {
-                    c.surface_2.into()
+                    crate::state_layer(c.text, c.surface_0, crate::Interaction::Hover).into()
                 };
                 d.hover(move |s| s.bg(hover))
             })
@@ -426,7 +436,7 @@ impl RenderOnce for ListRow {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_size(px(ty.ui_size_md))
-                            .text_color(c.text)
+                            .text_color(fg_title)
                             .child(self.title),
                     )
                     .when_some(self.subtitle, |d, s| {
@@ -436,7 +446,7 @@ impl RenderOnce for ListRow {
                                 .text_ellipsis()
                                 .whitespace_nowrap()
                                 .text_size(px(ty.ui_size_sm))
-                                .text_color(c.muted)
+                                .text_color(fg_muted)
                                 .child(s),
                         )
                     }),
@@ -446,7 +456,7 @@ impl RenderOnce for ListRow {
                     div()
                         .flex_none()
                         .text_size(px(ty.ui_size_sm))
-                        .text_color(c.muted)
+                        .text_color(fg_muted)
                         .child(m),
                 )
             });

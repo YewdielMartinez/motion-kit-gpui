@@ -12,7 +12,7 @@ LinearEase, Spring, ease, spring, duration::web}` y estos documentos. El lote 1 
 2. **Archivos compartidos con dueño único por lote**: `crates/mk_ui/src/lib.rs` (los `mod` y `pub use`),
    la navegación de la galería (`nav.rs`, `pages/mod.rs`), `snippets.rs`, `i18n.rs`, `mk_icons/src/icon.rs`
    y `README.md`/`CHANGELOG.md`. Los agentes dejan en su informe las líneas que hay que añadir. Un
-   **integrador** las aplica al cerrar el lote, en un solo commit.
+   **integrador** las aplica al cerrar el lote (sin commit: los commits los hace el usuario).
 3. **Páginas de la galería (hecho en el lote 1):** una página es un archivo y una entrada en el registro
    `examples/gallery/src/pages/registry.rs` (`REGISTRY: &[PageDef]`). `PageDef::new(id, section, title,
    render)` con `title: (es, en)` (`same("Nombre")` si es igual en los dos idiomas) y `render: fn(&mut
@@ -122,7 +122,7 @@ que `RollingText` solo rueda los dígitos que cambian, de movimiento reducido y 
 | `Chip` (filter, input) | `chip.rs` | `.mk-chip` | S |
 
 Conflicto previsto: `controls.rs` contiene `Toggle`, `Slider`, `SegmentedControl` y `SwatchRow`. **La
-tarea de `Toggle` divide primero `controls.rs` en archivos** (un commit mecánico, sin cambiar nada) y las
+tarea de `Toggle` divide primero `controls.rs` en archivos** (un cambio mecánico, sin cambiar comportamiento, que el usuario commitea antes) y las
 demás parten de ahí.
 
 ## Lote 3: superficies y overlays
@@ -213,3 +213,11 @@ la crate `material-colors`, para que `with_accent` dé los 37 roles como en el w
 3. **Duraciones:** la escala web (250 / 450 / 700 ms) para las transiciones de estado de los controles.
 4. **OLED:** colores del web (texto `#FFFFFF`, muted `#A1A1A1`, outline `#6E6E6E`, surface_1 `#0C0C0C`).
 5. **Iconos:** se mantienen **los dos estilos**: los iconos de trazo del web (SVG de `icons.ts` y Material Symbols) y el set pixel-art 16×16. `mk_icons` ofrece ambos (p. ej. `IconSet::Stroke` / `IconSet::Pixel`, elegible por tema o por llamada) y los ~35 nuevos se hacen en los dos estilos.
+
+## Regla de commits (usuario, 2026-11-30)
+
+Ningún agente hace commits ni push en este repo. El usuario hace todos los commits para que no aparezca
+ningún asistente como coautor. Cada agente deja sus cambios sin commitear, lista los archivos y propone
+un mensaje de commit en su informe. El trabajo en paralelo sigue siendo seguro porque cada agente tiene
+archivos propios (reglas de arriba); el integrador de cada lote revisa el conjunto antes de que el
+usuario lo commitee.

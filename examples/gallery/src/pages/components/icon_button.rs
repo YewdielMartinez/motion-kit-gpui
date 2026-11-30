@@ -62,6 +62,10 @@ pub fn render(
             p.tr("Foco de teclado", "Keyboard focus"),
             IconButton::new("ib-focus", t, Icon::Search).on_click(noop),
         ))
+        .child(p.cell(
+            p.tr("Deshabilitado", "Disabled"),
+            IconButton::new("ib-off", t, Icon::Search).disabled(true),
+        ))
         .child(
             p.cell(
                 "size(28) · emphasize",
@@ -93,8 +97,8 @@ pub fn render(
     );
     p.section_page(
         p.tr(
-            "Botón cuadrado de icono para rieles y barras de herramientas: 32 px, píldora gris cuando está activo y tooltip opcional.",
-            "Square icon button for rails and toolbars: 32 px, grey pill when active and an optional tooltip.",
+            "Botón circular de icono para rieles y barras de herramientas: 36 px por defecto, selección en accent_soft, capa de estado Material, press_squash y tooltip opcional.",
+            "Circular icon button for rails and toolbars: 36 px default, accent_soft active fill, Material state layers, press_squash, and an optional tooltip.",
         ),
         vec![
             p.example(p.tr("Riel", "Rail"), Some(p.tr("Haz clic para mover el activo.", "Click to move the active one.")), div().flex().child(rail), Some("icon-button")),

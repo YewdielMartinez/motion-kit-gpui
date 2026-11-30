@@ -19,6 +19,7 @@ use gpui::{
 use mk_theme::{Radius, Rgba, Theme};
 
 use crate::focus;
+use crate::motion::{Interaction, state_layer};
 use crate::surface::CardTone;
 
 type ClickFn = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -50,14 +51,19 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Tone a card rests on, the tone it hovers to and the tone it takes while active / selected.
+/// Tone a card rests on, its Material state-layer hover, and the active/selected fill (`accent_soft`).
 fn tones(theme: &Theme, tone: CardTone) -> (Rgba, Rgba, Rgba) {
     let c = theme.colors;
-    match tone {
-        CardTone::Base => (c.surface_0, c.surface_2, c.surface_3),
-        CardTone::Raised => (c.surface_1, c.surface_2, c.surface_3),
-        CardTone::High => (c.surface_2, c.surface_3, c.surface_4),
-    }
+    let rest = match tone {
+        CardTone::Base => c.surface_0,
+        CardTone::Raised => c.surface_1,
+        CardTone::High => c.surface_2,
+    };
+    (
+        rest,
+        state_layer(c.text, rest, Interaction::Hover),
+        theme.selected_fill(),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -112,7 +118,7 @@ impl FocusCard {
         self
     }
 
-    /// The selected card of a set: the active tone instead of the resting one.
+    /// The selected card of a set: `theme.selected_fill()` and `theme.on_selected()` instead of the resting surface.
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
         self
@@ -146,19 +152,29 @@ impl ParentElement for FocusCard {
 impl RenderOnce for FocusCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         crate::ensure_init(cx);
+        let c = self.theme.colors;
         let (rest, hover, active) = tones(&self.theme, self.tone);
+        let press = state_layer(c.text, rest, Interaction::Press);
         let id = ElementId::from(self.id.clone());
         let clickable = self.on_click.is_some();
         let focus = (clickable && self.focusable).then(|| focus::handle(window, cx, &id));
         let is_active = self.active;
+        let fg = if is_active {
+            self.theme.on_selected()
+        } else {
+            c.text
+        };
         let mut el = self
             .base
             .id(id.clone())
             .occlude()
             .rounded(px(self.radius))
+            .text_color(fg)
             .bg(if is_active { active } else { rest })
             .when(clickable, |d| d.cursor_pointer())
-            .when(clickable && !is_active, |d| d.hover(move |s| s.bg(hover)));
+            .when(clickable && !is_active, |d| {
+                d.hover(move |s| s.bg(hover)).active(move |s| s.bg(press))
+            });
         if let Some(f) = self.on_click {
             el = el.on_click(move |e, w, cx| f(e, w, cx));
         }
@@ -315,6 +331,15 @@ impl RenderOnce for RadioRow {
 
         let on_select = self.on_select;
         let select_on_arrow = self.select_on_arrow;
+        let rest_bg = c.surface_1;
+        let hover_bg = state_layer(c.text, rest_bg, Interaction::Hover);
+        let press_bg = state_layer(c.text, rest_bg, Interaction::Press);
+        let active_bg = self.theme.selected_fill();
+        let fg = if checked {
+            self.theme.on_selected()
+        } else {
+            c.text
+        };
         let mut el = self
             .base
             .id(id.clone())
@@ -323,11 +348,12 @@ impl RenderOnce for RadioRow {
             .rounded(px(Radius::SM))
             .font_family(ty.ui_family)
             .text_size(px(ty.ui_size_md))
-            .text_color(c.text)
-            .bg(if checked { c.surface_3 } else { c.surface_1 })
+            .text_color(fg)
+            .bg(if checked { active_bg } else { rest_bg })
             .when(interactive, |d| d.cursor_pointer())
             .when(interactive && !checked, |d| {
-                d.hover(move |s| s.bg(c.surface_2))
+                d.hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(press_bg))
             });
         if let Some(f) = on_select.clone() {
             el = el.on_click(move |_, w, cx| f(ix, w, cx));
@@ -347,5 +373,103 @@ impl RenderOnce for RadioRow {
                 });
         }
         focus::wire(el, focus, &id, Radius::SM, self.theme.focus_ring())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Context, Render, TestAppContext, Window, div, px};
+
+    use super::*;
+    use crate::testing::{click_id, open_window, press};
+
+    #[test]
+    fn focus_card_tones_use_state_layer_and_selected_fill() {
+        for theme in [Theme::dark(), Theme::light(), Theme::oled()] {
+            let c = theme.colors;
+            for (tone, expected_rest) in [
+                (CardTone::Base, c.surface_0),
+                (CardTone::Raised, c.surface_1),
+                (CardTone::High, c.surface_2),
+            ] {
+                let (rest, hover, active) = tones(&theme, tone);
+                assert_eq!(rest, expected_rest);
+                assert_eq!(
+                    hover,
+                    state_layer(c.text, expected_rest, Interaction::Hover)
+                );
+                assert_eq!(active, theme.selected_fill());
+            }
+        }
+    }
+
+    struct RowsHost {
+        theme: Theme,
+        active_card: usize,
+        radio_sel: Option<usize>,
+        clicks: Rc<Cell<u32>>,
+    }
+
+    impl Render for RowsHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            let clicks = self.clicks.clone();
+            div()
+                .w(px(360.0))
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    FocusCard::new("fc-0", &self.theme)
+                        .active(self.active_card == 0)
+                        .on_click(move |_, _, cx| {
+                            clicks.set(clicks.get() + 1);
+                            entity.update(cx, |this, cx| {
+                                this.active_card = 0;
+                                cx.notify();
+                            });
+                        })
+                        .child("Card zero"),
+                )
+                .children((0..2).map(|ix| {
+                    let entity = cx.entity();
+                    RadioRow::new("rr-test", ix, 2, &self.theme)
+                        .selected(self.radio_sel)
+                        .on_select(move |sel, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.radio_sel = Some(sel);
+                                cx.notify();
+                            });
+                        })
+                        .child(format!("Row {ix}"))
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn focus_card_and_radio_row_render_select_and_idle(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let (view, vcx) = open_window(cx, {
+            let clicks = clicks.clone();
+            move |_, _| RowsHost {
+                theme: Theme::dark(),
+                active_card: 1,
+                radio_sel: Some(0),
+                clicks,
+            }
+        });
+        crate::motion::testing::assert_idle(vcx);
+
+        click_id(vcx, "fc-0");
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(view.read_with(vcx, |v, _| v.active_card), 0);
+
+        press(vcx, "tab tab down space");
+        assert_eq!(view.read_with(vcx, |v, _| v.radio_sel), Some(1));
+        crate::motion::testing::assert_idle(vcx);
     }
 }

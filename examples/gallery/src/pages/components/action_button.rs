@@ -69,8 +69,8 @@ pub fn render(
         .child(chip("accent", c.accent));
     p.section_page(
         p.tr(
-            "La píldora de llamada a la acción en accent_strong (#005EEB), con degradado y sombra. Como máximo una por vista; su azul nunca se usa como color de texto sobre oscuro.",
-            "The call-to-action pill in accent_strong (#005EEB), with gradient and shadow. At most one per view; its blue is never a text color on dark.",
+            "La píldora de llamada a la acción en accent_strong (#005EEB), con degradado, sombra y press_squash al pulsar. Como máximo una por vista; su azul nunca se usa como color de texto sobre oscuro.",
+            "The call-to-action pill in accent_strong (#005EEB), with gradient, shadow, and press_squash on press. At most one per view; its blue is never a text color on dark.",
         ),
         vec![
             p.example(p.tr("Tamaños e icono", "Sizes and icon"), None, sizes, Some("action-button")),

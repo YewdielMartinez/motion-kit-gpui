@@ -278,6 +278,41 @@ impl TextBuf {
     pub fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(r.start)..self.offset_from_utf16(r.end)
     }
+
+    /// Minimal `(range_in_old, old_slice, new_slice)` diff between `old` and `new`, aligned to
+    /// UTF-8 char boundaries.
+    pub fn diff_range(old: &str, new: &str) -> (Range<usize>, String, String) {
+        let ob = old.as_bytes();
+        let nb = new.as_bytes();
+        let max_prefix = ob.len().min(nb.len());
+        let mut prefix = 0;
+        while prefix < max_prefix && ob[prefix] == nb[prefix] {
+            prefix += 1;
+        }
+        while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+            prefix -= 1;
+        }
+
+        let mut suffix = 0;
+        let max_suffix = (ob.len() - prefix).min(nb.len() - prefix);
+        while suffix < max_suffix && ob[ob.len() - 1 - suffix] == nb[nb.len() - 1 - suffix] {
+            suffix += 1;
+        }
+        while suffix > 0
+            && (!old.is_char_boundary(ob.len() - suffix)
+                || !new.is_char_boundary(nb.len() - suffix))
+        {
+            suffix -= 1;
+        }
+
+        let old_end = old.len() - suffix;
+        let new_end = new.len() - suffix;
+        (
+            prefix..old_end,
+            old[prefix..old_end].to_string(),
+            new[prefix..new_end].to_string(),
+        )
+    }
 }
 
 /// `\r\n` and `\r` to `\n`; with `multiline` off every newline becomes a space.
@@ -469,5 +504,25 @@ mod tests {
         // Fits: untouched. Zero room: just the ellipsis.
         assert_eq!(middle_ellipsis("corto", 300.0, &w), "corto");
         assert_eq!(middle_ellipsis(url, 5.0, &w), "\u{2026}");
+    }
+
+    #[test]
+    fn diff_range_respects_utf8_boundaries() {
+        assert_eq!(
+            TextBuf::diff_range("abc", "abc"),
+            (3..3, String::new(), String::new())
+        );
+        assert_eq!(
+            TextBuf::diff_range("ab", "ab你好"),
+            (2..2, String::new(), "你好".to_string())
+        );
+        assert_eq!(
+            TextBuf::diff_range("é", "á"),
+            (0..2, "é".to_string(), "á".to_string())
+        );
+        assert_eq!(
+            TextBuf::diff_range("a😀b", "a😃b"),
+            (1..5, "😀".to_string(), "😃".to_string())
+        );
     }
 }

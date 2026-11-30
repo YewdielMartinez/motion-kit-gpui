@@ -28,7 +28,25 @@ pub fn render(
         .child(p.cell(
             p.tr("Foco de teclado", "Keyboard focus"),
             Toggle::new("tg-focus", t).on(true).on_change(|_, _, _| {}),
-        ));
+        ))
+        .child(
+            p.cell(
+                p.tr("Deshabilitado (apagado)", "Disabled (off)"),
+                Toggle::new("tg-dis-off", t)
+                    .on(false)
+                    .disabled(true)
+                    .on_change(|_, _, _| {}),
+            ),
+        )
+        .child(
+            p.cell(
+                p.tr("Deshabilitado (encendido)", "Disabled (on)"),
+                Toggle::new("tg-dis-on", t)
+                    .on(true)
+                    .disabled(true)
+                    .on_change(|_, _, _| {}),
+            ),
+        );
     let labels = [
         (
             p.tr("Migas en la barra de título", "Breadcrumb in the titlebar"),
@@ -69,11 +87,19 @@ pub fn render(
         }));
     p.section_page(
         p.tr(
-            "Interruptor de encendido / apagado que aplica el cambio al instante. Espacio o Enter lo conmutan con el teclado.",
-            "On / off switch that applies the change at once. Space or Enter toggle it from the keyboard.",
+            "Interruptor de encendido / apagado que aplica el cambio al instante. Espacio o Enter lo conmutan con el teclado. Paridad: en escritorio mide 40 × 24 px (pulgar 12 → 16 → 20 px) frente a 52 × 32 px en el kit web.",
+            "On / off switch that applies the change at once. Space or Enter toggle it from the keyboard. Parity: desktop uses 40 × 24 px (thumb 12 → 16 → 20 px) vs 52 × 32 px in the web kit.",
         ),
         vec![
-            p.example(p.tr("Estados", "States"), None, states, Some("toggle")),
+            p.example(
+                p.tr("Estados", "States"),
+                Some(p.tr(
+                    "Pista 40 × 24 px con borde de 2 px en apagado, capa hover al 8 %, pulgar de 20 px al pulsar y transición SIGNATURE de 300 ms.",
+                    "40 × 24 px track with a 2 px border when off, 8 % hover state layer, 20 px thumb press expansion, and 300 ms SIGNATURE transition.",
+                )),
+                states,
+                Some("toggle"),
+            ),
             p.example(p.tr("En filas de ajustes", "In setting rows"), None, rows, None),
         ],
     )

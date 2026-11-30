@@ -4,23 +4,21 @@
 //! padding 0 18, `Plus` icon 16 px + DM Sans 14 semibold label in `on_accent_strong`, a very
 //! subtle vertical gradient (`accent_strong_gradient_top` -> `accent_strong`) and a soft blue
 //! shadow `0 6px 16px rgba(0,94,235,0.28)`. Hover = flat `accent_strong_hover`; press =
-//! `accent_strong_press`, no shadow and the content nudged 1 px down.
+//! `accent_strong_press`, no shadow, plus the [`press_squash`](crate::motion::press_squash)
+//! 95 % × 90 % squash + `CLICK` spring-back.
 //!
-//! gpui has no transform, so the 0.97 press scale is approximated by that sunken look (the
-//! shadow vanishes and the label drops 1 px) instead of a real scale.
-//!
-//! At most one per view; the secondary actions are `Button::tonal` / `ghost`.
+//! At most one per view; the secondary actions are [`Button::tonal`] / [`Button::ghost`].
 
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, IntoElement, RenderOnce, SharedString,
     Stateful, Window, div, linear_color_stop, linear_gradient, point, prelude::*, px,
 };
+use mk_icons::{Icon, icon};
 use mk_theme::Theme;
 
-use crate::button::{Button, ClickFn};
+use crate::button::{Button, ClickFn, finalize_button, is_squashing, press_state};
 use crate::focus;
 use crate::tooltip::Tooltip;
-use mk_icons::{Icon, icon};
 
 /// Height of an [`ActionButton`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -149,10 +147,16 @@ impl RenderOnce for ActionButton {
         let fg = if enabled { c.on_accent_strong } else { c.muted };
         let (hover, press) = (c.accent_strong_hover, c.accent_strong_press);
 
+        let ps_entity = press_state(window, cx, &id);
+        let ps_val = *ps_entity.read(cx);
+        let squashing = is_squashing(ps_val, enabled);
+
+        let probe_label = self.label.clone();
         let base: Stateful<Div> = div().id(id.clone());
-        let mut el = base
+        let el = base
             .occlude()
-            .h(px(self.size.height()))
+            .when(squashing.is_some(), |d| d.size_full())
+            .when(squashing.is_none(), |d| d.h(px(self.size.height())))
             .flex_none()
             .whitespace_nowrap()
             .px(px(18.0))
@@ -175,17 +179,144 @@ impl RenderOnce for ActionButton {
                 .shadow(action_shadow(c.accent_strong))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .active(move |s| s.bg(press).shadow_none().pt(px(2.0)))
+                .active(move |s| s.bg(press).shadow_none())
             })
             .when(!enabled, |d| d.bg(c.surface_3))
             .when_some(self.icon, |d, i| d.child(icon(i, 16.0, fg)))
             .child(self.label);
+        let mut el =
+            crate::layout_probe::mark(el, crate::layout_probe::BoxKind::Widget, probe_label, false);
         if enabled && let Some(f) = self.on_click {
             el = el.on_click(move |e, w, cx| f(e, w, cx));
         }
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        focus::wire(el, focus, &id, ring_radius, self.theme.focus_ring())
+        finalize_button(
+            el,
+            &id,
+            focus,
+            ring_radius,
+            self.theme.focus_ring(),
+            enabled,
+            ps_entity,
+            ps_val,
+            squashing,
+            window,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Context, Modifiers, MouseButton, Render, TestAppContext, div};
+
+    use super::*;
+    use crate::motion::PRESS_DOWN;
+    use crate::motion::testing::{
+        FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
+        settle,
+    };
+    use crate::testing::{bounds_of, click_id, open_window, press};
+
+    #[test]
+    fn action_size_heights_match_spec() {
+        assert_eq!(ActionSize::default(), ActionSize::Md);
+        assert_eq!(ActionSize::Md.height(), 36.0);
+        assert_eq!(ActionSize::Lg.height(), 40.0);
+    }
+
+    struct Host {
+        clicks: Rc<Cell<u32>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            let c1 = self.clicks.clone();
+            let c2 = self.clicks.clone();
+            div()
+                .w(px(400.0))
+                .p(px(16.0))
+                .flex()
+                .gap(px(12.0))
+                .child(
+                    Button::action("act-md", &t, "New chat").on_click(move |_, w, _| {
+                        c1.set(c1.get() + 1);
+                        w.refresh();
+                    }),
+                )
+                .child(
+                    Button::action("act-lg", &t, "Commit")
+                        .size(ActionSize::Lg)
+                        .no_icon()
+                        .on_click(move |_, w, _| {
+                            c2.set(c2.get() + 1);
+                            w.refresh();
+                        }),
+                )
+                .child(
+                    Button::action("act-off", &t, "Disabled")
+                        .disabled(true)
+                        .on_click(|_, _, _| panic!("disabled action button must not fire")),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn action_button_press_squash_runs_and_settles_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let clicks = Rc::new(Cell::new(0));
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            clicks: clicks.clone(),
+        });
+        assert_idle(vcx);
+
+        let rest = bounds_of(vcx, "act-md").unwrap().size;
+        assert!((f32::from(rest.height) - 36.0).abs() < 0.5);
+        assert!((f32::from(bounds_of(vcx, "act-lg").unwrap().size.height) - 40.0).abs() < 0.5);
+
+        let pos = bounds_of(vcx, "act-md").unwrap().center();
+        vcx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::none());
+        render_frame(vcx);
+
+        advance(PRESS_DOWN);
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0);
+        let squashed = bounds_of(vcx, "act-md").unwrap().size;
+        assert!(
+            f32::from(squashed.width) < f32::from(rest.width)
+                && f32::from(squashed.height) < f32::from(rest.height),
+            "expected squashed {squashed:?} < rest {rest:?}"
+        );
+
+        vcx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::none());
+        settle(vcx);
+        assert_idle(vcx);
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[gpui::test]
+    fn action_button_reduced_motion_and_keyboard(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let _clock = freeze_clock();
+        let clicks = Rc::new(Cell::new(0));
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            clicks: clicks.clone(),
+        });
+        assert_idle(vcx);
+
+        click_id(vcx, "act-md");
+        assert_eq!(clicks.get(), 1);
+        assert_idle(vcx);
+
+        press(vcx, "tab enter tab space");
+        assert_eq!(clicks.get(), 3);
+        assert_idle(vcx);
     }
 }

@@ -185,7 +185,8 @@ impl gpui::Element for LineElement {
         let c = input.theme.colors;
         let style = window.text_style();
         let empty = input.buf.text.is_empty();
-        let focused = input.focus.is_focused(window);
+        let focused = input.focus.is_focused(window) && !input.disabled;
+        let invalid = input.is_invalid();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let shown: SharedString = if empty {
             input.placeholder.clone()
@@ -200,7 +201,18 @@ impl gpui::Element for LineElement {
         } else {
             input.buf.text.clone().into()
         };
-        let color = if empty { c.outline } else { c.text };
+        let color = if invalid {
+            let mut fg = mk_theme::rgb(input.theme.mk_roles().on_error_soft);
+            if empty {
+                fg.a = 0.7;
+            }
+            fg
+        } else if empty {
+            c.outline
+        } else {
+            c.text
+        };
+        let accent = if invalid { c.error } else { c.accent };
         let base = base_run(&style, color);
         let marked = input
             .buf
@@ -270,11 +282,11 @@ impl gpui::Element for LineElement {
                     point(origin_x + x, bounds.top()),
                     size(px(1.5), bounds.size.height),
                 ),
-                c.accent,
+                accent,
             );
             (None, Some(quad))
         } else {
-            let mut sel_color = c.accent;
+            let mut sel_color = accent;
             sel_color.a = 0.3;
             let quad = fill(
                 Bounds::from_corners(
@@ -307,12 +319,17 @@ impl gpui::Element for LineElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus = self.input.read(cx).focus.clone();
-        window.handle_input(
-            &focus,
-            ElementInputHandler::new(bounds, self.input.clone()),
-            cx,
-        );
+        let (focus, disabled) = {
+            let i = self.input.read(cx);
+            (i.focus.clone(), i.disabled)
+        };
+        if !disabled {
+            window.handle_input(
+                &focus,
+                ElementInputHandler::new(bounds, self.input.clone()),
+                cx,
+            );
+        }
         let (scroll, line_h) = (pre.layout.scroll_x, window.line_height());
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(sel) = pre.selection.take() {
@@ -324,7 +341,8 @@ impl gpui::Element for LineElement {
                 window,
                 cx,
             );
-            if focus.is_focused(window)
+            if !disabled
+                && focus.is_focused(window)
                 && let Some(cursor) = pre.cursor.take()
             {
                 window.paint_quad(cursor);
@@ -381,12 +399,23 @@ impl gpui::Element for AreaElement {
         let c = input.theme.colors;
         let style = window.text_style();
         let empty = input.buf.text.is_empty();
+        let invalid = input.is_invalid();
         let shown: SharedString = if empty {
             input.placeholder.clone()
         } else {
             input.buf.text.clone().into()
         };
-        let color = if empty { c.muted } else { c.text };
+        let color = if invalid {
+            let mut fg = mk_theme::rgb(input.theme.mk_roles().on_error_soft);
+            if empty {
+                fg.a = 0.7;
+            }
+            fg
+        } else if empty {
+            c.muted
+        } else {
+            c.text
+        };
         let base = base_run(&style, color);
         let run_list = runs(
             shown.len(),
@@ -473,7 +502,7 @@ impl gpui::Element for AreaElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus, theme, sel, caret, laid_rc, scroll) = {
+        let (focus, theme, sel, caret, laid_rc, scroll, disabled, invalid) = {
             let i = self.input.read(cx);
             (
                 i.focus.clone(),
@@ -482,20 +511,25 @@ impl gpui::Element for AreaElement {
                 i.buf.cursor(),
                 i.laid.clone(),
                 i.scroll.get(),
+                i.disabled,
+                i.is_invalid(),
             )
         };
-        window.handle_input(
-            &focus,
-            ElementInputHandler::new(bounds, self.input.clone()),
-            cx,
-        );
+        if !disabled {
+            window.handle_input(
+                &focus,
+                ElementInputHandler::new(bounds, self.input.clone()),
+                cx,
+            );
+        }
         let c = theme.colors;
+        let accent = if invalid { c.error } else { c.accent };
         let laid = laid_rc.borrow().clone();
         if let Some(laid) = &laid {
             let top = bounds.top() - scroll;
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 if !sel.is_empty() && !laid.placeholder {
-                    let mut tint = c.accent;
+                    let mut tint = accent;
                     tint.a = 0.3;
                     let width = bounds.size.width;
                     for (i, line) in laid.lines.iter().enumerate() {
@@ -539,14 +573,14 @@ impl gpui::Element for AreaElement {
                     );
                     y += laid.height_of(i);
                 }
-                if sel.is_empty() && focus.is_focused(window) {
+                if !disabled && sel.is_empty() && focus.is_focused(window) {
                     let p = laid.position_for_index(caret);
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left() + p.x, top + p.y),
                             size(px(1.5), laid.line_h),
                         ),
-                        c.accent,
+                        accent,
                     ));
                 }
             });

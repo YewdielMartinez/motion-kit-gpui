@@ -1,27 +1,30 @@
-//! `Pill`: the tab / chip primitive. Active = grey pill, never a colored line (motion-kit rule).
+//! `Pill`: the tab / chip primitive. Capsule shape (`rounded_full()`) with active fill in
+//! [`Theme::selected_fill`] and [`Theme::on_selected`], Material hover/press [`state_layer`], and
+//! [`DISABLED_OPACITY`] when disabled.
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, IntoElement, ParentElement, RenderOnce, SharedString,
-    Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, ElementId, IntoElement, ParentElement, RenderOnce, Rgba,
+    SharedString, Window, div, prelude::*, px,
 };
-use mk_theme::{Radius, Theme};
+use mk_theme::Theme;
 
 use crate::button::ClickFn;
 use crate::focus;
+use crate::motion::{DISABLED_OPACITY, HOVER_LAYER, Interaction, PRESS_LAYER, state_layer};
 use crate::tooltip::Tooltip;
 use mk_icons::{Icon, icon, icon_at};
 
 /// Which pill metrics to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PillSize {
-    /// Titlebar tab: 28 px high, radius 10, padding 12, text 13. Inactive has no background.
+    /// Titlebar / nav tab: 28 px high, capsule, padding 12, text 13. Inactive has no background.
     #[default]
     Tab,
-    /// Status-bar chip: 20 px high, radius 8, padding 8, text 12, always on `surface_1`.
+    /// Status-bar chip: 20 px high, capsule, padding 8, text 12, resting on `surface_1`.
     Compact,
 }
 
-/// A rounded pill with an optional icon, a label and trailing children (a meter, a dot).
+/// A capsule pill with an optional icon, a label and trailing children (a meter, a dot).
 ///
 /// ```ignore
 /// Pill::new("tab-0", &theme)
@@ -39,6 +42,7 @@ pub struct Pill {
     brand: Option<SharedString>,
     label: Option<SharedString>,
     active: bool,
+    disabled: bool,
     full_width: bool,
     focusable: bool,
     tooltip: Option<SharedString>,
@@ -47,6 +51,7 @@ pub struct Pill {
 }
 
 impl Pill {
+    /// Creates a tab-sized capsule pill.
     pub fn new(id: impl Into<SharedString>, theme: &Theme) -> Self {
         Self {
             id: id.into(),
@@ -56,6 +61,7 @@ impl Pill {
             brand: None,
             label: None,
             active: false,
+            disabled: false,
             full_width: false,
             focusable: true,
             tooltip: None,
@@ -64,11 +70,12 @@ impl Pill {
         }
     }
 
-    /// Compact status-bar chip.
+    /// Compact status-bar chip (20 px tall capsule on `surface_1`).
     pub fn compact(id: impl Into<SharedString>, theme: &Theme) -> Self {
         Self::new(id, theme).size(PillSize::Compact)
     }
 
+    /// Chooses between [`PillSize::Tab`] (28 px) and [`PillSize::Compact`] (20 px).
     pub fn size(mut self, size: PillSize) -> Self {
         self.size = size;
         self
@@ -87,19 +94,27 @@ impl Pill {
         self
     }
 
+    /// Sets the pill label.
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
         self
     }
 
-    /// `surface_3` background and `text` foreground.
+    /// Active selection state: [`Theme::selected_fill`] background and [`Theme::on_selected`]
+    /// foreground (`accent_soft`).
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
         self
     }
 
+    /// Dimmed (`DISABLED_OPACITY` = 0.38), inert and not focusable.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
     /// Nav-list variant: the pill spans the width of its row (so the active one is a full-width
-    /// grey bar), the label takes the free space and is cut with an ellipsis, trailing children
+    /// capsule), the label takes the free space and is cut with an ellipsis, trailing children
     /// (a count, a dot) sit at the right edge.
     pub fn full_width(mut self, full_width: bool) -> Self {
         self.full_width = full_width;
@@ -107,7 +122,7 @@ impl Pill {
     }
 
     /// Keyboard focus (tab stop + ring) for a clickable pill; on by default. A pill without
-    /// `on_click` is a plain label and never focusable.
+    /// `on_click` (or disabled) is never focusable.
     pub fn focusable(mut self, focusable: bool) -> Self {
         self.focusable = focusable;
         self
@@ -119,7 +134,7 @@ impl Pill {
         self
     }
 
-    /// Makes the pill clickable (pointer cursor and hover tone).
+    /// Makes the pill clickable (pointer cursor and state-layer hover/press).
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(f));
         self
@@ -136,20 +151,43 @@ impl RenderOnce for Pill {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = self.theme.colors;
         let ty = self.theme.typography;
-        let clickable = self.on_click.is_some();
-        let (h, radius, px_x, gap, text_size) = match self.size {
-            PillSize::Tab => (28.0, Radius::PILL, 12.0, 8.0, ty.ui_size_md),
-            PillSize::Compact => (20.0, Radius::CONTROL, 8.0, 6.0, ty.ui_size_sm),
+        let enabled = !self.disabled;
+        let interactive = enabled && self.on_click.is_some();
+        let (h, px_x, gap, text_size) = match self.size {
+            PillSize::Tab => (28.0, 12.0, 8.0, ty.ui_size_md),
+            PillSize::Compact => (20.0, 8.0, 6.0, ty.ui_size_sm),
         };
+        let ring_radius = h / 2.0;
         let id = ElementId::from(self.id.clone());
-        let focus = (clickable && self.focusable).then(|| focus::handle(window, cx, &id));
-        let fg = if self.active { c.text } else { c.muted };
+        let focus = (interactive && self.focusable).then(|| focus::handle(window, cx, &id));
+
+        let fg = if self.active {
+            self.theme.on_selected()
+        } else {
+            c.muted
+        };
         let rest_bg = match (self.size, self.active) {
-            (_, true) => Some(c.surface_3),
+            (_, true) => Some(self.theme.selected_fill()),
             (PillSize::Compact, false) => Some(c.surface_1),
             (PillSize::Tab, false) => None,
         };
-        let hover_bg = c.surface_2;
+        let layer_fg = if self.active { fg } else { c.text };
+        let (hover_bg, press_bg) = match rest_bg {
+            Some(bg) => (
+                state_layer(layer_fg, bg, Interaction::Hover),
+                state_layer(layer_fg, bg, Interaction::Press),
+            ),
+            None => (
+                Rgba {
+                    a: HOVER_LAYER * layer_fg.a,
+                    ..layer_fg
+                },
+                Rgba {
+                    a: PRESS_LAYER * layer_fg.a,
+                    ..layer_fg
+                },
+            ),
+        };
 
         let el = div()
             .id(id.clone())
@@ -163,15 +201,17 @@ impl RenderOnce for Pill {
             .flex_row()
             .items_center()
             .gap(px(gap))
-            .rounded(px(radius))
+            .rounded_full()
             .font_family(ty.ui_family)
             .text_size(px(text_size))
             .text_color(fg)
             .when_some(rest_bg, |d, bg| d.bg(bg))
-            .when(clickable && !self.active, |d| {
-                d.hover(move |s| s.bg(hover_bg)).cursor_pointer()
+            .when(self.disabled, |d| d.opacity(DISABLED_OPACITY))
+            .when(interactive, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(press_bg))
             })
-            .when(clickable && self.active, |d| d.cursor_pointer())
             .when_some(self.brand.clone(), |d, path| {
                 d.child(icon_at(path, 16.0, fg))
             })
@@ -201,12 +241,118 @@ impl RenderOnce for Pill {
             self.id.to_string(),
             false,
         );
-        if let Some(f) = self.on_click {
+        if interactive && let Some(f) = self.on_click {
             el = el.on_click(move |e, w, cx| f(e, w, cx));
         }
-        if let Some(t) = self.tooltip {
+        if enabled && let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        focus::wire(el, focus, &id, radius, self.theme.focus_ring())
+        focus::wire(el, focus, &id, ring_radius, self.theme.focus_ring())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Context, Render, TestAppContext, Window, div, px};
+    use mk_theme::Theme;
+
+    use super::*;
+    use crate::layout_audit::{audit_scene, check_texts, measure};
+    use crate::layout_probe::{BoxKind, mark};
+    use crate::motion::testing::assert_idle;
+    use crate::testing::{self, press};
+
+    struct PillHost {
+        hits: Rc<Cell<u32>>,
+        disabled_hits: Rc<Cell<u32>>,
+    }
+
+    impl Render for PillHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            let h1 = self.hits.clone();
+            let h2 = self.disabled_hits.clone();
+            mark(
+                div()
+                    .w(px(360.0))
+                    .p(px(16.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Pill::new("p-disabled", &t)
+                            .icon(Icon::Files)
+                            .label("Disabled")
+                            .disabled(true)
+                            .on_click(move |_, _, _| h2.set(h2.get() + 1)),
+                    )
+                    .child(
+                        Pill::new("p-tab", &t)
+                            .icon(Icon::Terminal)
+                            .label("crates")
+                            .active(true)
+                            .on_click(move |_, _, _| h1.set(h1.get() + 1)),
+                    )
+                    .child(
+                        Pill::compact("p-compact", &t)
+                            .icon(Icon::GitBranch)
+                            .label("main"),
+                    ),
+                BoxKind::Region,
+                "stage",
+                false,
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn pill_heights_disabled_and_keyboard_activation(cx: &mut TestAppContext) {
+        let hits = Rc::new(Cell::new(0));
+        let dis_hits = Rc::new(Cell::new(0));
+        let (_view, vcx) = testing::open_window(cx, |_, _| PillHost {
+            hits: hits.clone(),
+            disabled_hits: dis_hits.clone(),
+        });
+        assert_idle(vcx);
+
+        let b_tab = testing::bounds_of(vcx, "p-tab").unwrap();
+        let b_compact = testing::bounds_of(vcx, "p-compact").unwrap();
+        assert_eq!(f32::from(b_tab.size.height), 28.0);
+        assert_eq!(f32::from(b_compact.size.height), 20.0);
+
+        // Disabled pill ignores click and is skipped by Tab.
+        testing::click_id(vcx, "p-disabled");
+        assert_eq!(dis_hits.get(), 0);
+
+        press(vcx, "tab enter");
+        assert_eq!(dis_hits.get(), 0);
+        assert_eq!(
+            hits.get(),
+            1,
+            "Tab skipped disabled pill and activated p-tab"
+        );
+
+        press(vcx, "space");
+        assert_eq!(hits.get(), 2);
+    }
+
+    #[gpui::test]
+    fn layout_audit_passes_for_pill_variants(cx: &mut TestAppContext) {
+        let (_view, vcx) = testing::open_window(cx, |_, _| PillHost {
+            hits: Rc::new(Cell::new(0)),
+            disabled_hits: Rc::new(Cell::new(0)),
+        });
+        let frame = measure(vcx, 400.0, 200.0);
+        let mut bad = Vec::new();
+        let at = |msg: &str| format!("pill: {msg}");
+        check_texts(&at, &frame.texts, true, &mut bad);
+        audit_scene(&at, &frame, "stage", &["stage"], &mut bad);
+        assert!(bad.is_empty(), "layout audit failures:\n{}", bad.join("\n"));
     }
 }

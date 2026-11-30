@@ -157,6 +157,9 @@ pub static REGISTRY: &[PageDef] = &[
         components::icon_button::render,
     )
     .snippets(&["icon-button"]),
+    PageDef::new("chip", Components, same("Chip"), components::chip::render)
+        .aliases(&["chips"])
+        .snippets(&["chip"]),
     PageDef::new(
         "segmented-control",
         Components,
@@ -165,6 +168,7 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .aliases(&["segmented"])
     .snippets(&["segmented", "segmented-icons"]),
+    PageDef::new("tabs", Components, same("Tabs"), components::tabs::render).snippets(&["tabs"]),
     PageDef::new(
         "toggle",
         Components,
@@ -175,10 +179,11 @@ pub static REGISTRY: &[PageDef] = &[
     PageDef::new(
         "slider",
         Components,
-        same("Slider"),
+        same("Slider · RangeSlider"),
         components::slider::render,
     )
-    .snippets(&["slider"]),
+    .aliases(&["range-slider"])
+    .snippets(&["slider", "range-slider"]),
     PageDef::new(
         "swatch",
         Components,
@@ -192,7 +197,7 @@ pub static REGISTRY: &[PageDef] = &[
         same("Checkbox · Radio"),
         components::checkbox::render,
     )
-    .snippets(&["checkbox", "radio-group", "radio-row"]),
+    .snippets(&["checkbox", "radio-group", "radio-cards", "radio-row"]),
     PageDef::new(
         "select",
         Components,
@@ -207,8 +212,8 @@ pub static REGISTRY: &[PageDef] = &[
         same("TextField · TextArea"),
         components::text_field::render,
     )
-    .aliases(&["textfield", "textarea", "text-area"])
-    .snippets(&["text-field", "text-field-variants"])
+    .aliases(&["textfield", "textarea", "text-area", "field"])
+    .snippets(&["text-field", "text-field-variants", "text-field-field"])
     .on_open(components::text_field::open),
     PageDef::new(
         "tooltip",

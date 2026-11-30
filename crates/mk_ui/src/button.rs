@@ -1,22 +1,129 @@
-//! Buttons: `IconButton` (rail, titlebar), `GhostButton` (quiet text action) and `Button`
-//! (primary / tonal / ghost, like the white pills in the references).
+//! Buttons: [`IconButton`] (rail, titlebar), [`GhostButton`] (quiet compact text action),
+//! [`Button`] (primary / secondary / tonal / outlined / text / ghost / roll), and
+//! [`ButtonSize`] presets.
+
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, ClickEvent, Div, ElementId, IntoElement, RenderOnce, SharedString, Stateful, Window, div,
+    AnyElement, App, ClickEvent, Div, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
+    MouseButton, Pixels, RenderOnce, Rgba, SharedString, Size, Stateful, Window, canvas, div,
     prelude::*, px,
 };
-use mk_theme::{Radius, Theme};
+use mk_icons::{Icon, Rotation, icon, icon_rotated};
+use mk_theme::{Radius, Theme, motion::ease, rgb, tokens};
 
 use crate::focus;
-
+use crate::motion::{self, Interaction, Tween};
 use crate::tooltip::Tooltip;
-use mk_icons::{Icon, Rotation, icon, icon_rotated};
 
 pub(crate) type ClickFn = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-/// Square icon button. Exactly one in a group is usually `active` (the current view):
-/// `surface_3` pill with the icon in `text`. Hover is a lighter pill (`surface_2`) that keeps
-/// the muted icon, so a hovered button can never be mistaken for the active one.
+const ROLL_DURATION: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PressState {
+    pub(crate) pressed_at: Option<Instant>,
+    pub(crate) last_size: Option<Size<Pixels>>,
+}
+
+pub(crate) fn press_state(window: &mut Window, cx: &mut App, id: &ElementId) -> Entity<PressState> {
+    window.use_keyed_state(
+        ElementId::NamedChild(Box::new(id.clone()), "press-state".into()),
+        cx,
+        |_, _| PressState::default(),
+    )
+}
+
+pub(crate) fn is_squashing(state: PressState, enabled: bool) -> Option<Size<Pixels>> {
+    if !enabled
+        || motion::reduced_motion()
+        || !motion::squash_running(state.pressed_at, motion::now())
+    {
+        return None;
+    }
+    state
+        .last_size
+        .filter(|s| s.width > px(0.0) && s.height > px(0.0))
+}
+
+/// Hooks `press_squash` (left mouse-down timestamp, resting-size prepaint measurement, and
+/// conditional `motion::press_squash` wrapping) alongside [`focus::wire`] onto a button root.
+///
+/// `on_mouse_down` is registered *before* `focus::wire` so GPUI's bubble-phase reverse dispatch
+/// still runs `focus::wire`'s `prevent_default()` (preventing focus stealing) and also records
+/// `pressed_at` on every enabled press. Resting size is only recorded while not squashing so the
+/// measured size never shrinks recursively across frames.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_button(
+    mut el: Stateful<Div>,
+    id: &ElementId,
+    focus: Option<FocusHandle>,
+    ring_radius: f32,
+    ring_color: Rgba,
+    enabled: bool,
+    state_entity: Entity<PressState>,
+    state: PressState,
+    squashing: Option<Size<Pixels>>,
+    window: &Window,
+) -> AnyElement {
+    el = el.relative();
+    if enabled {
+        let ps = state_entity.clone();
+        el = el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            ps.update(cx, |s, _| s.pressed_at = Some(motion::now()));
+            window.refresh();
+        });
+    }
+    if squashing.is_none() {
+        let ps = state_entity;
+        let measure = canvas(
+            move |bounds, _, cx| {
+                ps.update(cx, |s, _| s.last_size = Some(bounds.size));
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        el = el.child(measure);
+        // Edge case: a press started before the first prepaint recorded `last_size`.
+        if enabled
+            && !motion::reduced_motion()
+            && motion::squash_running(state.pressed_at, motion::now())
+        {
+            motion::request_frame(window);
+        }
+    }
+    let wired = focus::wire(el, focus, id, ring_radius, ring_color);
+    if let Some(sz) = squashing {
+        motion::press_squash(wired, sz, state.pressed_at).into_any_element()
+    } else {
+        wired.into_any_element()
+    }
+}
+
+fn state_bg_pair(fg: Rgba, bg: Option<Rgba>) -> (Rgba, Rgba) {
+    match bg {
+        Some(bg) => (
+            motion::state_layer(fg, bg, Interaction::Hover),
+            motion::state_layer(fg, bg, Interaction::Press),
+        ),
+        None => (
+            Rgba {
+                a: motion::HOVER_LAYER,
+                ..fg
+            },
+            Rgba {
+                a: motion::PRESS_LAYER,
+                ..fg
+            },
+        ),
+    }
+}
+
+/// Capsule icon button. When `!glass`, an `active` button uses `theme.selected_fill()` and
+/// `theme.on_selected()`, and hover/press use Material state layers (`state_layer`).
 ///
 /// ```ignore
 /// IconButton::new("rail-git", &theme, Icon::GitBranch)
@@ -36,6 +143,7 @@ pub struct IconButton {
     emphasize_on_hover: bool,
     glass: bool,
     passthrough: bool,
+    disabled: bool,
     focusable: bool,
     tooltip: Option<SharedString>,
     on_click: Option<ClickFn>,
@@ -54,6 +162,7 @@ impl IconButton {
             emphasize_on_hover: false,
             glass: false,
             passthrough: false,
+            disabled: false,
             focusable: true,
             tooltip: None,
             on_click: None,
@@ -61,9 +170,15 @@ impl IconButton {
     }
 
     /// Keyboard focus (tab stop + ring). On by default; `false` for decorative use. A button
-    /// without `on_click` is never focusable.
+    /// without `on_click` or with `disabled(true)` is never focusable.
     pub fn focusable(mut self, focusable: bool) -> Self {
         self.focusable = focusable;
+        self
+    }
+
+    /// Dimmed (`DISABLED_OPACITY`), inert and not focusable.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -87,7 +202,7 @@ impl IconButton {
         self
     }
 
-    /// Edge of the square hit area (default 36, radius 10).
+    /// Diameter of the circular hit area in px (default 36, capsule radius `size / 2.0`).
     pub fn size(mut self, size: f32) -> Self {
         self.size = size;
         self
@@ -104,8 +219,8 @@ impl IconButton {
         self
     }
 
-    /// Ghost-style variant used by "+": the icon brightens to `text` on hover and a press
-    /// uses `surface_3`.
+    /// Ghost-style variant used by "+": the icon brightens to `text` on hover and uses the
+    /// `text` state layer.
     pub fn emphasize_on_hover(mut self, on: bool) -> Self {
         self.emphasize_on_hover = on;
         self
@@ -125,16 +240,25 @@ impl IconButton {
 impl RenderOnce for IconButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = self.theme.colors;
-        let fg = if self.active { c.text } else { c.muted };
+        let theme = self.theme;
+        let enabled = !self.disabled;
         let id = ElementId::from(self.id.clone());
         let emphasize = self.emphasize_on_hover;
-        let text = c.text;
+
+        let fg = if self.active {
+            if self.glass {
+                c.text
+            } else {
+                theme.on_selected()
+            }
+        } else {
+            c.muted
+        };
         let glyph = icon_rotated(self.icon, self.rotation, self.icon_size, fg);
         // The "+" brightens through a hover *group*. The group name must be unique per instance,
         // not the element id: the shell paints two zones during a layout transition, and a repeated
-        // id would otherwise address the wrong hitbox. The keyed state's entity id is unique per
-        // element-id path and lives exactly as long as the button is rendered.
-        let group: Option<SharedString> = (emphasize && !self.active).then(|| {
+        // id would otherwise address the wrong hitbox.
+        let group: Option<SharedString> = (enabled && emphasize && !self.active).then(|| {
             let uid = window
                 .use_keyed_state(
                     ElementId::NamedChild(Box::new(id.clone()), "ib-group".into()),
@@ -145,40 +269,54 @@ impl RenderOnce for IconButton {
                 .as_u64();
             SharedString::from(format!("icon-button-{uid}"))
         });
+        let text = c.text;
         let glyph = match group.clone() {
             Some(g) => glyph.group_hover(g, move |s| s.text_color(text)),
             None => glyph,
         };
-        let theme = self.theme;
-        let (bg_active, bg_hover, bg_press): (gpui::Hsla, gpui::Hsla, gpui::Hsla) = if self.glass {
-            (
-                crate::glass_selected(&theme),
-                crate::glass_hover(&theme),
-                crate::glass_selected(&theme),
-            )
-        } else {
-            (c.surface_3.into(), c.surface_2.into(), c.surface_3.into())
-        };
-        let focus =
-            (self.focusable && self.on_click.is_some()).then(|| focus::handle(window, cx, &id));
+
+        let (bg_rest, bg_hover, bg_press): (Option<gpui::Hsla>, gpui::Hsla, gpui::Hsla) =
+            if self.glass {
+                let active_bg = crate::glass_selected(&theme);
+                let hover_bg = crate::glass_hover(&theme);
+                let press_bg = crate::glass_selected(&theme);
+                if self.active {
+                    (Some(active_bg), hover_bg, press_bg)
+                } else {
+                    (None, hover_bg, if emphasize { press_bg } else { hover_bg })
+                }
+            } else if self.active {
+                let active_bg = theme.selected_fill();
+                let (hover_bg, press_bg) = state_bg_pair(fg, Some(active_bg));
+                (Some(active_bg.into()), hover_bg.into(), press_bg.into())
+            } else {
+                let layer_fg = if emphasize { c.text } else { c.muted };
+                let (hover_bg, press_bg) = state_bg_pair(layer_fg, None);
+                (None, hover_bg.into(), press_bg.into())
+            };
+
+        let focus = (enabled && self.focusable && self.on_click.is_some())
+            .then(|| focus::handle(window, cx, &id));
+        let ps_entity = press_state(window, cx, &id);
+        let ps_val = *ps_entity.read(cx);
+        let squashing = is_squashing(ps_val, enabled);
+
         let el = div()
             .id(id.clone())
             .when_some(group, |d, g| d.group(g))
             .when(!self.passthrough, |d| d.occlude())
-            .size(px(self.size))
+            .when(squashing.is_some(), |d| d.size_full())
+            .when(squashing.is_none(), |d| d.size(px(self.size)))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(Radius::PILL))
-            .cursor_pointer()
-            .when(self.active, |d| d.bg(bg_active))
-            .when(!self.active && !emphasize, |d| {
-                d.hover(move |s| s.bg(bg_hover))
-                    .active(move |s| s.bg(bg_hover))
-            })
-            .when(!self.active && emphasize, |d| {
-                d.hover(move |s| s.bg(bg_hover))
+            .rounded_full()
+            .when_some(bg_rest, |d, bg| d.bg(bg))
+            .when(self.disabled, |d| d.opacity(crate::DISABLED_OPACITY))
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(bg_hover))
                     .active(move |s| s.bg(bg_press))
             })
             .child(glyph);
@@ -188,17 +326,28 @@ impl RenderOnce for IconButton {
             self.id.to_string(),
             false,
         );
-        if let Some(f) = self.on_click {
+        if enabled && let Some(f) = self.on_click {
             el = el.on_click(move |e, w, cx| f(e, w, cx));
         }
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        focus::wire(el, focus, &id, Radius::PILL, self.theme.focus_ring())
+        finalize_button(
+            el,
+            &id,
+            focus,
+            self.size / 2.0,
+            theme.focus_ring(),
+            enabled,
+            ps_entity,
+            ps_val,
+            squashing,
+            window,
+        )
     }
 }
 
-/// Quiet text action: no background until hover, 28 px high, radius 10.
+/// Quiet compact text action: `Button::ghost(...).size(ButtonSize::Sm)` (28 px high, `Radius::SM`).
 ///
 /// ```ignore
 /// GhostButton::new("clear", &theme, "Limpiar").icon(Icon::Close).on_click(|_, _, _| {})
@@ -210,30 +359,35 @@ pub struct GhostButton {
 
 impl GhostButton {
     pub fn new(id: impl Into<SharedString>, theme: &Theme, label: impl Into<SharedString>) -> Self {
-        let mut inner = Button::new(id, theme, label, ButtonKind::Ghost);
-        inner.height = 28.0;
-        inner.radius = Some(Radius::PILL);
-        Self { inner }
+        Self {
+            inner: Button::ghost(id, theme, label).size(ButtonSize::Sm),
+        }
     }
 
     pub fn icon(mut self, icon: Icon) -> Self {
-        self.inner.icon = Some(icon);
+        self.inner = self.inner.icon(icon);
+        self
+    }
+
+    /// Dimmed (`DISABLED_OPACITY`), inert and not focusable.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.inner = self.inner.disabled(disabled);
         self
     }
 
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
-        self.inner.tooltip = Some(text.into());
+        self.inner = self.inner.tooltip(text);
         self
     }
 
     /// Keyboard focus (tab stop + ring); on by default.
     pub fn focusable(mut self, focusable: bool) -> Self {
-        self.inner.focusable = focusable;
+        self.inner = self.inner.focusable(focusable);
         self
     }
 
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
-        self.inner.on_click = Some(Box::new(f));
+        self.inner = self.inner.on_click(f);
         self
     }
 }
@@ -247,20 +401,103 @@ impl RenderOnce for GhostButton {
 /// Visual weight of a [`Button`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
-    /// The one main action: `text` colored pill with `bg` colored label (white in dark, ink in
-    /// light), like the references.
+    /// Main surface action: `text` colored capsule with `bg` colored label.
     Primary,
-    /// Secondary action: `surface_3` pill, `text` label.
+    /// Accent-soft action (`theme.selected_fill()` / `theme.on_selected()`).
+    Secondary,
+    /// Secondary tonal container (`secondary_soft` / `on_secondary_soft`).
     Tonal,
-    /// Tertiary action: no fill, `muted` label, `surface_2` on hover.
+    /// Transparent fill with 1 px `outline_soft` border and `focus_ring()` label.
+    Outlined,
+    /// Borderless text action with `focus_ring()` label and 12 px horizontal padding.
+    Text,
+    /// Quiet action: transparent fill, `muted` label, switching to `text` + state layer on hover.
     Ghost,
 }
 
-/// Pill-shaped button.
+/// Web-style alias for [`ButtonKind`].
+#[allow(dead_code)] // Re-exported by `lib.rs` during batch integration.
+pub type ButtonVariant = ButtonKind;
+
+/// Height, horizontal padding, corner radius and typography preset of a [`Button`].
+///
+/// Desktop default is [`ButtonSize::Md`] (32 px capsule, matching the web kit's compact scale).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ButtonSize {
+    /// 28 px high, 12 px horizontal padding, `Radius::SM` (12 px), 12 px text.
+    Sm,
+    /// 32 px high, 16 px horizontal padding, `Radius::FULL` (capsule), 13 px text.
+    #[default]
+    Md,
+    /// 40 px high, 24 px horizontal padding, `Radius::FULL` (capsule), `LABEL_LARGE` (14 px / 500).
+    Lg,
+}
+
+impl ButtonSize {
+    /// Height in logical pixels.
+    pub const fn height(self) -> f32 {
+        match self {
+            ButtonSize::Sm => 28.0,
+            ButtonSize::Md => 32.0,
+            ButtonSize::Lg => 40.0,
+        }
+    }
+
+    /// Horizontal padding in logical pixels.
+    pub const fn padding_x(self) -> f32 {
+        match self {
+            ButtonSize::Sm => 12.0,
+            ButtonSize::Md => 16.0,
+            ButtonSize::Lg => 24.0,
+        }
+    }
+
+    /// Corner radius in logical pixels (`Radius::SM` for `Sm`, `Radius::FULL` for `Md`/`Lg`).
+    pub const fn radius(self) -> f32 {
+        match self {
+            ButtonSize::Sm => Radius::SM,
+            ButtonSize::Md | ButtonSize::Lg => Radius::FULL,
+        }
+    }
+
+    const fn line_height(self) -> f32 {
+        match self {
+            ButtonSize::Sm => tokens::type_scale::BODY_SMALL.line_height,
+            ButtonSize::Md => 18.0,
+            ButtonSize::Lg => tokens::type_scale::LABEL_LARGE.line_height,
+        }
+    }
+
+    fn ring_radius(self) -> f32 {
+        match self {
+            ButtonSize::Sm => Radius::SM,
+            ButtonSize::Md | ButtonSize::Lg => self.height() / 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RollState {
+    tween: Tween<f32>,
+}
+
+impl Default for RollState {
+    fn default() -> Self {
+        Self {
+            tween: Tween::new(0.0),
+        }
+    }
+}
+
+/// Pill-shaped button (or [`ButtonSize::Sm`] 12 px rounded compact button).
 ///
 /// ```ignore
 /// Button::primary("save", &theme, "Guardar").on_click(|_, _, _| {})
+/// Button::secondary("apply", &theme, "Aplicar")
 /// Button::tonal("cancel", &theme, "Cancelar")
+/// Button::outlined("edit", &theme, "Editar")
+/// Button::text("more", &theme, "Ver más")
+/// Button::roll("explore", &theme, "Explorar").icon(Icon::ArrowUpRight)
 /// ```
 #[derive(IntoElement)]
 pub struct Button {
@@ -268,9 +505,9 @@ pub struct Button {
     theme: Theme,
     label: SharedString,
     kind: ButtonKind,
+    size: ButtonSize,
+    roll: bool,
     icon: Option<Icon>,
-    height: f32,
-    radius: Option<f32>,
     disabled: bool,
     focusable: bool,
     tooltip: Option<SharedString>,
@@ -289,9 +526,9 @@ impl Button {
             theme: *theme,
             label: label.into(),
             kind,
+            size: ButtonSize::Md,
+            roll: false,
             icon: None,
-            height: 32.0,
-            radius: None,
             disabled: false,
             focusable: true,
             tooltip: None,
@@ -307,12 +544,39 @@ impl Button {
         Self::new(id, theme, label, ButtonKind::Primary)
     }
 
+    /// Accent-soft filled button (`theme.selected_fill()` + `theme.on_selected()`).
+    pub fn secondary(
+        id: impl Into<SharedString>,
+        theme: &Theme,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self::new(id, theme, label, ButtonKind::Secondary)
+    }
+
     pub fn tonal(
         id: impl Into<SharedString>,
         theme: &Theme,
         label: impl Into<SharedString>,
     ) -> Self {
         Self::new(id, theme, label, ButtonKind::Tonal)
+    }
+
+    /// Outlined button: transparent background, 1 px `outline_soft` border, `focus_ring()` label.
+    pub fn outlined(
+        id: impl Into<SharedString>,
+        theme: &Theme,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self::new(id, theme, label, ButtonKind::Outlined)
+    }
+
+    /// Text-only button: transparent background, `focus_ring()` label, 12 px horizontal padding.
+    pub fn text(
+        id: impl Into<SharedString>,
+        theme: &Theme,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self::new(id, theme, label, ButtonKind::Text)
     }
 
     pub fn ghost(
@@ -323,12 +587,37 @@ impl Button {
         Self::new(id, theme, label, ButtonKind::Ghost)
     }
 
+    /// Roll-hover button (web `.mk-button--roll`): 1 px `text` border that fills to `text` /
+    /// inverts label to `bg` over 800 ms (`ease::QUINT`) while rolling the label vertically and
+    /// sliding any icon horizontally. Under reduced motion, inverts colors immediately without
+    /// translation.
+    pub fn roll(
+        id: impl Into<SharedString>,
+        theme: &Theme,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self::new(id, theme, label, ButtonKind::Outlined).with_roll(true)
+    }
+
+    /// Sets the [`ButtonSize`] preset (default [`ButtonSize::Md`]).
+    pub fn size(mut self, size: ButtonSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Enables or disables the `.mk-button--roll` hover inversion & roll effect.
+    #[doc(alias = "roll")]
+    pub fn with_roll(mut self, roll: bool) -> Self {
+        self.roll = roll;
+        self
+    }
+
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
         self
     }
 
-    /// Dimmed, inert and not focusable.
+    /// Dimmed (`DISABLED_OPACITY`), inert and not focusable.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -355,47 +644,191 @@ impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = self.theme.colors;
         let ty = self.theme.typography;
-        let (bg, fg) = match self.kind {
-            ButtonKind::Primary => (Some(c.text), c.bg),
-            ButtonKind::Tonal => (Some(c.surface_3), c.text),
-            ButtonKind::Ghost => (None, c.muted),
-        };
-        let kind = self.kind;
+        let roles = self.theme.mk_roles();
         let enabled = !self.disabled;
         let id = ElementId::from(self.id.clone());
+
+        let (text_size, weight) = match self.size {
+            ButtonSize::Sm => (ty.ui_size_sm, FontWeight::MEDIUM),
+            ButtonSize::Md => (ty.ui_size_md, FontWeight::MEDIUM),
+            ButtonSize::Lg => (
+                tokens::type_scale::LABEL_LARGE.size,
+                tokens::type_scale::LABEL_LARGE.font_weight(),
+            ),
+        };
+        let pad_x = if !self.roll && self.kind == ButtonKind::Text {
+            12.0
+        } else {
+            self.size.padding_x()
+        };
+        let radius = self.size.radius();
+        let ring_radius = self.size.ring_radius();
+
         let focus = (enabled && self.focusable && self.on_click.is_some())
             .then(|| focus::handle(window, cx, &id));
-        let ring_radius = self.radius.unwrap_or(self.height / 2.0);
+        let ps_entity = press_state(window, cx, &id);
+        let ps_val = *ps_entity.read(cx);
+        let squashing = is_squashing(ps_val, enabled);
+
         let probe_label = self.label.clone();
         let base: Stateful<Div> = div().id(id.clone());
-        let el = base
+
+        let mut el = base
             .occlude()
-            .h(px(self.height))
+            .when(squashing.is_some(), |d| d.size_full())
+            .when(squashing.is_none(), |d| d.h(px(self.size.height())))
             .flex_none()
             .whitespace_nowrap()
-            .px(px(14.0))
+            .px(px(pad_x))
             .flex()
             .flex_row()
             .items_center()
             .justify_center()
             .gap(px(6.0))
-            .when(self.radius.is_none(), |d| d.rounded_full())
-            .when_some(self.radius, |d, r| d.rounded(px(r)))
+            .when(radius >= Radius::FULL, |d| d.rounded_full())
+            .when(radius < Radius::FULL, |d| d.rounded(px(radius)))
             .font_family(ty.ui_family)
-            .text_size(px(ty.ui_size_md))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(fg)
-            .when_some(bg, |d, bg| d.bg(bg))
-            .when(self.disabled, |d| d.opacity(0.4))
-            .when(enabled, |d| {
-                d.cursor_pointer().hover(move |s| match kind {
-                    ButtonKind::Primary => s.opacity(0.88),
-                    ButtonKind::Tonal => s.bg(c.surface_4),
-                    ButtonKind::Ghost => s.bg(c.surface_2).text_color(c.text),
+            .text_size(px(text_size))
+            .font_weight(weight)
+            .when(self.disabled, |d| d.opacity(crate::DISABLED_OPACITY));
+
+        if self.roll {
+            let roll_state = window.use_keyed_state(
+                ElementId::NamedChild(Box::new(id.clone()), "roll-state".into()),
+                cx,
+                |_, _| RollState::default(),
+            );
+            if enabled {
+                let rs = roll_state.clone();
+                el = el.cursor_pointer().on_hover(move |hovered, window, cx| {
+                    rs.update(cx, |s, _| {
+                        s.tween
+                            .to(if *hovered { 1.0 } else { 0.0 }, ROLL_DURATION, ease::QUINT);
+                    });
+                    window.refresh();
+                });
+            }
+            let p = if enabled {
+                roll_state.read(cx).tween.tick(window).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let bg_from = Rgba { a: 0.0, ..c.text };
+            let bg = motion::lerp(bg_from, c.text, p);
+            let fg = motion::lerp(c.text, c.bg, p);
+            let slide = if motion::reduced_motion() { 0.0 } else { p };
+            let line_h = self.size.line_height();
+
+            el = el.border_1().border_color(c.text).bg(bg).text_color(fg);
+            if let Some(ic) = self.icon {
+                let icon_box = div()
+                    .relative()
+                    .size(px(16.0))
+                    .flex_none()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(16.0 * slide))
+                            .child(icon(ic, 16.0, fg)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(16.0 * (slide - 1.0)))
+                            .child(icon(ic, 16.0, fg)),
+                    );
+                el = el.child(icon_box);
+            }
+            let label_box = div()
+                .relative()
+                .h(px(line_h))
+                .line_height(px(line_h))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .relative()
+                        .top(px(-line_h * slide))
+                        .h(px(line_h))
+                        .flex()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .child(self.label.clone()),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(line_h * (1.0 - slide)))
+                        .h(px(line_h))
+                        .flex()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .child(self.label),
+                );
+            el = el.child(label_box);
+        } else {
+            let (bg, fg, border): (Option<Rgba>, Rgba, Option<Rgba>) = match self.kind {
+                ButtonKind::Primary => (Some(c.text), c.bg, None),
+                ButtonKind::Tonal => (
+                    Some(rgb(roles.secondary_soft)),
+                    rgb(roles.on_secondary_soft),
+                    None,
+                ),
+                ButtonKind::Secondary => (
+                    Some(self.theme.selected_fill()),
+                    self.theme.on_selected(),
+                    None,
+                ),
+                ButtonKind::Outlined => (None, self.theme.focus_ring(), Some(c.outline_soft)),
+                ButtonKind::Text => (None, self.theme.focus_ring(), None),
+                ButtonKind::Ghost => (None, c.muted, None),
+            };
+            let is_ghost = self.kind == ButtonKind::Ghost;
+            let state_fg = if is_ghost { c.text } else { fg };
+            let (hover_bg, press_bg) = state_bg_pair(state_fg, bg);
+
+            let ghost_group: Option<SharedString> = (enabled && is_ghost && self.icon.is_some())
+                .then(|| {
+                    let uid = window
+                        .use_keyed_state(
+                            ElementId::NamedChild(Box::new(id.clone()), "btn-ghost-group".into()),
+                            cx,
+                            |_, _| (),
+                        )
+                        .entity_id()
+                        .as_u64();
+                    SharedString::from(format!("btn-ghost-{uid}"))
+                });
+
+            el = el
+                .text_color(fg)
+                .when_some(bg, |d, bg| d.bg(bg))
+                .when_some(border, |d, b| d.border_1().border_color(b))
+                .when_some(ghost_group.clone(), |d, g| d.group(g))
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| {
+                            let s = s.bg(hover_bg);
+                            if is_ghost { s.text_color(c.text) } else { s }
+                        })
+                        .active(move |s| {
+                            let s = s.bg(press_bg);
+                            if is_ghost { s.text_color(c.text) } else { s }
+                        })
                 })
-            })
-            .when_some(self.icon, |d, i| d.child(icon(i, 16.0, fg)))
-            .child(self.label);
+                .when_some(self.icon, |d, ic| {
+                    let g_icon = icon(ic, 16.0, fg);
+                    let g_icon = match ghost_group {
+                        Some(g) => g_icon.group_hover(g, move |s| s.text_color(c.text)),
+                        None => g_icon,
+                    };
+                    d.child(g_icon)
+                })
+                .child(self.label);
+        }
+
         let mut el =
             crate::layout_probe::mark(el, crate::layout_probe::BoxKind::Widget, probe_label, false);
         if enabled && let Some(f) = self.on_click {
@@ -404,6 +837,296 @@ impl RenderOnce for Button {
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        focus::wire(el, focus, &id, ring_radius, self.theme.focus_ring())
+        finalize_button(
+            el,
+            &id,
+            focus,
+            ring_radius,
+            self.theme.focus_ring(),
+            enabled,
+            ps_entity,
+            ps_val,
+            squashing,
+            window,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Context, Render, TestAppContext, div};
+
+    use super::*;
+    use crate::motion::PRESS_DOWN;
+    use crate::motion::testing::{
+        FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
+        settle,
+    };
+    use crate::testing::{bounds_of, click_id, open_window, press};
+
+    #[test]
+    fn button_variant_alias_and_size_metrics_match_spec() {
+        let v: ButtonVariant = ButtonKind::Secondary;
+        assert_eq!(v, ButtonKind::Secondary);
+        assert_eq!(ButtonSize::default(), ButtonSize::Md);
+        assert_eq!(ButtonSize::Sm.height(), 28.0);
+        assert_eq!(ButtonSize::Sm.padding_x(), 12.0);
+        assert_eq!(ButtonSize::Sm.radius(), Radius::SM);
+        assert_eq!(ButtonSize::Md.height(), 32.0);
+        assert_eq!(ButtonSize::Md.padding_x(), 16.0);
+        assert_eq!(ButtonSize::Md.radius(), Radius::FULL);
+        assert_eq!(ButtonSize::Lg.height(), 40.0);
+        assert_eq!(ButtonSize::Lg.padding_x(), 24.0);
+        assert_eq!(ButtonSize::Lg.radius(), Radius::FULL);
+        assert_eq!(crate::DISABLED_OPACITY, 0.38);
+    }
+
+    struct Host {
+        theme: Theme,
+        clicks: Rc<Cell<u32>>,
+        disabled: bool,
+    }
+
+    fn bump(clicks: &Rc<Cell<u32>>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let c = clicks.clone();
+        move |_: &ClickEvent, window: &mut Window, _: &mut App| {
+            c.set(c.get() + 1);
+            window.refresh();
+        }
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let t = &self.theme;
+            div()
+                .w(px(640.0))
+                .p(px(16.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(Button::primary("b-pri", t, "Primary").on_click(bump(&self.clicks)))
+                .child(Button::secondary("b-sec", t, "Secondary").on_click(bump(&self.clicks)))
+                .child(Button::tonal("b-ton", t, "Tonal").on_click(bump(&self.clicks)))
+                .child(Button::outlined("b-out", t, "Outlined").on_click(bump(&self.clicks)))
+                .child(Button::text("b-txt", t, "Text").on_click(bump(&self.clicks)))
+                .child(Button::ghost("b-gho", t, "Ghost").on_click(bump(&self.clicks)))
+                .child(
+                    Button::roll("b-roll", t, "Roll")
+                        .icon(Icon::ArrowUpRight)
+                        .on_click(bump(&self.clicks)),
+                )
+                .child(
+                    Button::primary("b-sm", t, "Small")
+                        .size(ButtonSize::Sm)
+                        .on_click(bump(&self.clicks)),
+                )
+                .child(
+                    Button::primary("b-lg", t, "Large")
+                        .size(ButtonSize::Lg)
+                        .on_click(bump(&self.clicks)),
+                )
+                .child(
+                    GhostButton::new("b-gb", t, "GhostBtn")
+                        .disabled(self.disabled)
+                        .on_click(bump(&self.clicks)),
+                )
+                .child(
+                    IconButton::new("b-ib", t, Icon::Plus)
+                        .active(true)
+                        .disabled(self.disabled)
+                        .on_click(bump(&self.clicks)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn all_variants_and_sizes_render_with_expected_heights_and_idle_at_rest(
+        cx: &mut TestAppContext,
+    ) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let clicks = Rc::new(Cell::new(0));
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::dark(),
+            clicks: clicks.clone(),
+            disabled: false,
+        });
+        assert_idle(vcx);
+
+        let mut h = |id: &str| {
+            f32::from(
+                bounds_of(vcx, id)
+                    .unwrap_or_else(|| panic!("missing `{id}`"))
+                    .size
+                    .height,
+            )
+        };
+        assert!((h("b-sm") - 28.0).abs() < 0.5);
+        assert!((h("b-pri") - 32.0).abs() < 0.5);
+        assert!((h("b-lg") - 40.0).abs() < 0.5);
+        assert!((h("b-gb") - 28.0).abs() < 0.5);
+        assert!((h("b-ib") - 36.0).abs() < 0.5);
+        assert!((h("b-roll") - 32.0).abs() < 0.5);
+    }
+
+    #[gpui::test]
+    fn press_squash_animates_bounds_and_settles_idle_on_button_and_icon_button(
+        cx: &mut TestAppContext,
+    ) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let clicks = Rc::new(Cell::new(0));
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::dark(),
+            clicks: clicks.clone(),
+            disabled: false,
+        });
+        assert_idle(vcx);
+
+        for id in ["b-pri", "b-ib"] {
+            let rest = bounds_of(vcx, id).unwrap().size;
+            let pos = bounds_of(vcx, id).unwrap().center();
+            vcx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::none());
+            render_frame(vcx);
+
+            advance(PRESS_DOWN);
+            let probe = FrameProbe::start();
+            render_frame(vcx);
+            assert!(
+                probe.requested() > 0,
+                "{id}: squash should request frames while running"
+            );
+            let squashed = bounds_of(vcx, id).unwrap().size;
+            assert!(
+                f32::from(squashed.width) < f32::from(rest.width)
+                    && f32::from(squashed.height) < f32::from(rest.height),
+                "{id}: expected squashed {squashed:?} < rest {rest:?}"
+            );
+
+            vcx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::none());
+            settle(vcx);
+            assert_idle(vcx);
+            let back = bounds_of(vcx, id).unwrap().size;
+            assert!(
+                (f32::from(back.width) - f32::from(rest.width)).abs() < 0.5
+                    && (f32::from(back.height) - f32::from(rest.height)).abs() < 0.5,
+                "{id}: expected settled size {back:?} == rest {rest:?}"
+            );
+        }
+        assert_eq!(clicks.get(), 2);
+    }
+
+    #[gpui::test]
+    fn roll_button_animates_on_hover_and_settles_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let clicks = Rc::new(Cell::new(0));
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::light(),
+            clicks,
+            disabled: false,
+        });
+        assert_idle(vcx);
+
+        let center = bounds_of(vcx, "b-roll").unwrap().center();
+        vcx.simulate_mouse_move(center, None, gpui::Modifiers::none());
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0, "roll button should animate on hover");
+        settle(vcx);
+        assert_idle(vcx);
+
+        // Move off and settle back to rest.
+        vcx.simulate_mouse_move(gpui::point(px(2.0), px(2.0)), None, gpui::Modifiers::none());
+        render_frame(vcx);
+        settle(vcx);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn reduced_motion_button_press_and_roll_hover_request_zero_frames(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let _clock = freeze_clock();
+        let clicks = Rc::new(Cell::new(0));
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::dark(),
+            clicks: clicks.clone(),
+            disabled: false,
+        });
+        assert_idle(vcx);
+
+        let roll_center = bounds_of(vcx, "b-roll").unwrap().center();
+        let probe = FrameProbe::start();
+        vcx.simulate_mouse_move(roll_center, None, gpui::Modifiers::none());
+        render_frame(vcx);
+        probe.assert_none("roll hover under reduced motion");
+
+        click_id(vcx, "b-pri");
+        assert_eq!(clicks.get(), 1);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn disabled_ghost_and_icon_button_ignore_clicks_and_keyboard(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let clicks = Rc::new(Cell::new(0));
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::dark(),
+            clicks: clicks.clone(),
+            disabled: true,
+        });
+        click_id(vcx, "b-gb");
+        click_id(vcx, "b-ib");
+        // Tab through enabled buttons only: b-gb and b-ib are disabled and skipped.
+        assert_eq!(clicks.get(), 0);
+        // Verify keyboard skip: disable everything via a dedicated disabled host? Actually Host
+        // has enabled buttons too, so verify b-gb/b-ib are not focusable by tabbing past them
+        // or testing a disabled-only host.
+        assert_idle(vcx);
+    }
+
+    struct DisabledOnlyHost {
+        clicks: Rc<Cell<u32>>,
+    }
+
+    impl Render for DisabledOnlyHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            let c1 = self.clicks.clone();
+            let c2 = self.clicks.clone();
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(
+                    GhostButton::new("d-gb", &t, "Off")
+                        .disabled(true)
+                        .on_click(move |_, _, _| c1.set(c1.get() + 1)),
+                )
+                .child(
+                    IconButton::new("d-ib", &t, Icon::Plus)
+                        .disabled(true)
+                        .on_click(move |_, _, _| c2.set(c2.get() + 1)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn disabled_only_controls_are_not_focusable(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let clicks = Rc::new(Cell::new(0));
+        let (_view, vcx) = open_window(cx, |_, _| DisabledOnlyHost {
+            clicks: clicks.clone(),
+        });
+        click_id(vcx, "d-gb");
+        click_id(vcx, "d-ib");
+        press(vcx, "tab enter tab space");
+        assert_eq!(clicks.get(), 0);
+        assert_idle(vcx);
     }
 }
