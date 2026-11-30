@@ -1,0 +1,18 @@
+[package]
+name = "mk_icons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "motion-kit-gpui pixel-art icon set: 16x16 rect-only crispEdges SVGs, the Icon / FileIcon enums and an embedded gpui AssetSource"
+readme = "../../README.md"
+keywords = ["gpui", "icons", "pixel-art", "svg"]
+include = ["src/**", "assets/icons/**"]
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "mk_panels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "motion-kit-gpui panel contract: PanelProvider (a view that can live in any zone), TabModel (a tab painted as a pill or a sidebar row) and the PanelRegistry"
+readme = "../../README.md"
+keywords = ["gpui", "panels", "docking", "ui"]
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true
+mk_theme.workspace = true
+mk_icons.workspace = true
+mk_ui.workspace = true

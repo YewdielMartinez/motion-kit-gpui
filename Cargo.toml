@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "examples/gallery"]
+# gpui (vendored y parcheado) se resuelve por [patch.crates-io]; no es miembro del workspace.
+exclude = ["vendor/gpui"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+authors = ["YewdielMartinez"]
+repository = "https://github.com/YewdielMartinez/motion-kit-gpui"
+homepage = "https://github.com/YewdielMartinez/motion-kit-gpui"
+
+[workspace.dependencies]
+gpui = "0.2.2"
+anyhow = "1"
+mk_theme = { version = "0.1.0", path = "crates/mk_theme" }
+mk_icons = { version = "0.1.0", path = "crates/mk_icons" }
+mk_ui = { version = "0.1.0", path = "crates/mk_ui" }
+mk_panels = { version = "0.1.0", path = "crates/mk_panels" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+perf = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+large_enum_variant = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Perfil de desarrollo ligero en disco (mismo criterio que Selachi): solo tablas de líneas para
+# nuestro código y sin información de depuración para las dependencias.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+# Fork de gpui 0.2.2 con el parche de rendimiento y maquetación de texto (ver vendor/gpui/GPUI_PATCH.md):
+# reloj de frames bajo demanda (0 % de CPU en reposo), texturas de paths perezosas y medición de texto
+# correcta en filas flex. Quitar cuando upstream lo corrija.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }

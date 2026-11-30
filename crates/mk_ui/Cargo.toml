@@ -1,0 +1,27 @@
+[package]
+name = "mk_ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "motion-kit-gpui components for gpui: buttons, pills, text fields, selects, toggles, popovers, lists, tooltips, meters and a layout audit probe, all driven by mk_theme"
+readme = "../../README.md"
+keywords = ["gpui", "ui", "components", "widgets"]
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+mk_theme.workspace = true
+mk_icons.workspace = true
+
+[features]
+# `mk_ui::testing` and `mk_ui::layout_audit` for the crates that test their views
+# (enable it in their dev-dependencies).
+test-support = ["gpui/test-support"]
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

@@ -1,0 +1,18 @@
+[package]
+name = "gallery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Gallery of every motion-kit-gpui component in dark / light / OLED"
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true
+mk_theme.workspace = true
+mk_icons.workspace = true
+mk_ui.workspace = true
+mk_panels.workspace = true

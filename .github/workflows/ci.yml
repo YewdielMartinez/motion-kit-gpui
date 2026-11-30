@@ -1,0 +1,58 @@
+# CI de motion-kit-gpui. Solo Windows: el parche de gpui toca el backend de Windows y gpui en Linux / macOS
+# necesita paquetes del sistema (Wayland / X11 / xkbcommon, Metal) que no se han verificado con este fork.
+#
+# Acciones fijadas por SHA completo (la versión va en el comentario).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust (stable, rustfmt)
+        run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+  build:
+    name: clippy, test
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Rust (stable, clippy)
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+
+      # La clave incluye el hash del fork de gpui: cambiarlo (o su parche) empieza una caché nueva.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: gpui-${{ hashFiles('vendor/gpui/**', 'patches/gpui-motion-kit.patch') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --no-fail-fast

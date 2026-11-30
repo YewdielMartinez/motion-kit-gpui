@@ -1,0 +1,17 @@
+[package]
+name = "mk_theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "motion-kit-gpui design tokens: dark / light / OLED colors, accent derivation, DM Sans + Geist Mono typography (embedded fonts), 4 px spacing, radii and motion curves"
+readme = "../../README.md"
+keywords = ["gpui", "theme", "design-tokens", "ui"]
+include = ["src/**", "assets/fonts/**"]
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true
