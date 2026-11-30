@@ -168,6 +168,18 @@ Las capturas de las seis páginas en los tres modos están en [`docs/screenshots
 Cada etiqueta `v*` genera un release **en borrador** con `mk-gallery.exe` y su `.sha256`
 ([`.github/workflows/release.yml`](.github/workflows/release.yml)); publicarlo es un paso manual.
 
+## Documentación
+
+| Documento | Para qué |
+|---|---|
+| [AGENTS.md](AGENTS.md) | Punto de entrada para agentes y colaboradores: estado, reglas, comandos y decisiones de diseño |
+| [docs/arquitectura.md](docs/arquitectura.md) | Cómo está hecha la librería por dentro (capas, temas, iconos, movimiento, paneles, galería, gpui parcheado) |
+| [docs/guia-de-componentes.md](docs/guia-de-componentes.md) | Receta para crear o portar un componente, con lista de control |
+| [docs/teoria-de-diseno.md](docs/teoria-de-diseno.md) | La teoría de diseño del motion-kit web trasladada a GPUI, token por token, y las microinteracciones |
+| [docs/inventario-componentes.md](docs/inventario-componentes.md) | Las piezas del motion-kit web y si se portan, se adaptan o no aplican |
+| [docs/plan-de-port.md](docs/plan-de-port.md) | Plan por lotes, trabajo en paralelo y criterios de aceptación |
+| [docs/referencia-gpui-kit.md](docs/referencia-gpui-kit.md) | Qué lógica de longbridge/gpui-kit conviene adaptar |
+
 ## Desarrollo
 
 ```powershell
