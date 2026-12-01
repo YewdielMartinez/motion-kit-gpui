@@ -1,7 +1,7 @@
 //! tooltip page.
 
 use gpui::{AnyElement, Context, Window, prelude::*};
-use mk_ui::{Button, Icon, IconButton, Pill, Tooltip};
+use mk_ui::{Align, Button, Icon, IconButton, Pill, Side, Tooltip};
 
 use super::noop;
 use crate::app::Gallery;
@@ -14,6 +14,51 @@ pub fn render(
     _cx: &mut Context<Gallery>,
 ) -> AnyElement {
     let t = &p.t;
+
+    let wrapped = p
+        .row(16.0)
+        .child(
+            Tooltip::wrap(
+                "tt-wrap-top",
+                t,
+                p.tr(
+                    "Arriba · 400 ms (0 ms en gracia)",
+                    "Top · 400 ms (0 ms in grace)",
+                ),
+                Button::tonal("tt-wbtn-top", t, p.tr("Arriba", "Top")).on_click(noop),
+            )
+            .side(Side::Top)
+            .align(Align::Center),
+        )
+        .child(
+            Tooltip::wrap(
+                "tt-wrap-bottom",
+                t,
+                p.tr("Abajo · Esc cierra", "Bottom · Esc dismisses"),
+                Button::tonal("tt-wbtn-bottom", t, p.tr("Abajo", "Bottom")).on_click(noop),
+            )
+            .side(Side::Bottom)
+            .align(Align::Center),
+        )
+        .child(
+            Tooltip::wrap(
+                "tt-wrap-left",
+                t,
+                p.tr("Izquierda · voltea en el borde", "Left · flips at edge"),
+                Button::tonal("tt-wbtn-left", t, p.tr("Izquierda", "Left")).on_click(noop),
+            )
+            .side(Side::Left),
+        )
+        .child(
+            Tooltip::wrap(
+                "tt-wrap-right",
+                t,
+                p.tr("Derecha · foco con Tab", "Right · Tab focus"),
+                Button::tonal("tt-wbtn-right", t, p.tr("Derecha", "Right")).on_click(noop),
+            )
+            .side(Side::Right),
+        );
+
     let live = p
         .row(16.0)
         .child(
@@ -34,6 +79,7 @@ pub fn render(
                     "Billable: 12.4M\nInput 1.2M · Output 2.1M\nestimated",
                 )),
         );
+
     let bubbles = p
         .row(16.0)
         .child(Tooltip::bubble(t, p.tr("Copiar código", "Copy code")))
@@ -44,17 +90,70 @@ pub fn render(
                 "Billable: 12.4M\nCache (reads): 84M\nestimated",
             ),
         ));
+
+    let arrows = p
+        .row(16.0)
+        .child(Tooltip::bubble_on_side(
+            t,
+            p.tr("Lado Top", "Side::Top"),
+            Side::Top,
+        ))
+        .child(Tooltip::bubble_on_side(
+            t,
+            p.tr("Lado Bottom", "Side::Bottom"),
+            Side::Bottom,
+        ))
+        .child(Tooltip::bubble_on_side(
+            t,
+            p.tr("Lado Left", "Side::Left"),
+            Side::Left,
+        ))
+        .child(Tooltip::bubble_on_side(
+            t,
+            p.tr("Lado Right", "Side::Right"),
+            Side::Right,
+        ));
+
     p.section_page(
         p.tr(
-            "Burbuja de ayuda al pasar el cursor. Todos los componentes con .tooltip(..) usan esta misma vista; para un div propio, Tooltip::text.",
-            "Help bubble on hover. Every component with .tooltip(..) uses this same view; for your own div, Tooltip::text.",
+            "Burbuja de cristal inverso con flecha direccional, retardo de 400 ms, periodo de gracia de 300 ms entre disparadores, foco por teclado y cierre con Esc.",
+            "Inverse-glass help bubble with directional arrow, 400 ms delay, 300 ms grace window between triggers, keyboard focus, and Esc dismissal.",
         ),
         vec![
-            p.example(p.tr("Pasa el cursor", "Hover these"), None, live, Some("tooltip")),
             p.example(
-                p.tr("La burbuja", "The bubble"),
-                Some(p.tr("Tooltip::bubble la pinta sin hover, para documentación. Admite varias líneas.", "Tooltip::bubble paints it without hover, for docs. Multi-line is fine.")),
+                p.tr("Hover, foco y gracia (TooltipWrap)", "Hover, focus & grace (TooltipWrap)"),
+                Some(p.tr(
+                    "Pasa de un botón al siguiente en menos de 300 ms para abrir al instante sin esperar el retardo.",
+                    "Move from one button to the next within 300 ms to open immediately without waiting for the delay.",
+                )),
+                wrapped,
+                Some("tooltip"),
+            ),
+            p.example(
+                p.tr("Atajo .tooltip(..)", "Shorthand .tooltip(..)"),
+                Some(p.tr(
+                    "Todos los controles con .tooltip(..) usan Tooltip::text; para un div propio, Tooltip::text(&theme, texto).",
+                    "Every control with .tooltip(..) uses Tooltip::text; for a raw div, Tooltip::text(&theme, text).",
+                )),
+                live,
+                None,
+            ),
+            p.example(
+                p.tr("Burbujas de cristal inverso", "Inverse-glass bubbles"),
+                Some(p.tr(
+                    "Tooltip::bubble pinta la superficie estática (admite varias líneas) para documentación.",
+                    "Tooltip::bubble paints the static surface (multi-line supported) for docs.",
+                )),
                 bubbles,
+                None,
+            ),
+            p.example(
+                p.tr("Flecha en los cuatro lados", "Four-way directional arrows"),
+                Some(p.tr(
+                    "Tooltip::bubble_on_side dibuja el triángulo 12 × 6 px fuera del borde para no duplicar la transparencia.",
+                    "Tooltip::bubble_on_side draws the 12 × 6 px triangle outside the edge so translucent fill never doubles.",
+                )),
+                arrows,
                 None,
             ),
         ],

@@ -20,9 +20,9 @@
 //! | Actions | [`Pill`] (`full_width` for nav lists), [`IconButton`], [`GhostButton`], [`Button`] ([`ButtonSize`], [`ButtonKind`] / [`ButtonVariant`]), [`ActionButton`] (`Button::action`), [`Chip`] ([`ChipKind`]) |
 //! | Inputs | [`TextField`] / [`TextArea`] (entity, IME, clipboard, undo/redo, [`FieldSize`]), [`Field`], [`Select`], [`Checkbox`], [`RadioGroup`], [`RadioCards`] ([`RadioCard`]), [`UndoHistory`] / [`History`] |
 //! | Icons | re-exported from [`mk_icons`]: [`Icon`] (+ [`Rotation`]), [`icon`] |
-//! | Feedback | [`DitherMeter`], [`Spinner`], [`StatusGlyph`], [`Tooltip`], [`ToastManager`] |
+//! | Feedback | [`DitherMeter`], [`Spinner`], [`StatusGlyph`], [`Tooltip`] ([`TooltipWrap`], [`TooltipTimer`]), [`Toaster`] / [`Toast`], [`ToastManager`] |
 //! | Settings | [`SettingRow`], [`SegmentedControl`], [`Tabs`] ([`TabItem`], [`TabsVariant`]), [`Toggle`], [`Slider`], [`RangeSlider`], [`SwatchRow`] |
-//! | Overlays | [`Popover`], [`Positioned`] ([`positioner`]) |
+//! | Overlays | [`Popover`], [`Positioned`] ([`positioner`]), [`Menu`], [`ContextMenu`], [`Dialog`], [`Drawer`] |
 //! | Text | [`SelectableText`] + [`SelectionGroup`] (drag, word and paragraph selection, `Ctrl+C`, `Ctrl+A`, links) |
 //! | Lists | [`VirtualList`], [`ListRow`], [`RadioRow`], [`FocusCard`], [`EmptyState`], [`DropZone`] |
 //! | Layout | [`SectionLabel`], [`Card`], [`MeasuredWidth`] + [`WidthClass`] |
@@ -57,6 +57,9 @@ mod action_button;
 mod button;
 mod checkbox;
 mod chip;
+pub mod context_menu;
+pub mod dialog;
+pub mod drawer;
 mod drop_zone;
 mod empty_state;
 mod field;
@@ -66,6 +69,7 @@ pub mod layout_audit;
 pub mod layout_probe;
 mod list;
 mod measure;
+pub mod menu;
 mod meter;
 pub mod motion;
 mod pill;
@@ -81,10 +85,31 @@ mod surface;
 mod swatch;
 mod tabs;
 pub mod text_field;
+pub mod toast;
 pub mod toast_manager;
 mod toggle;
-mod tooltip;
+pub mod tooltip;
 pub mod undo_history;
+
+/// Test-only log of which overlays were rendered visible in the last frame: gpui never clears the
+/// `debug_bounds` of a frame, so "is this element gone" cannot be asked of `testing::bounds_of`.
+#[cfg(test)]
+pub(crate) mod render_log {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static LOG: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn note(id: &str, visible: bool) {
+        LOG.with(|l| l.borrow_mut().insert(id.to_string(), visible));
+    }
+
+    pub(crate) fn visible(id: &str) -> bool {
+        LOG.with(|l| l.borrow().get(id).copied().unwrap_or(false))
+    }
+}
 
 #[cfg(test)]
 mod layout_audit_tests;
@@ -99,12 +124,16 @@ pub use action_button::{ActionButton, ActionSize};
 pub use button::{Button, ButtonKind, ButtonSize, ButtonVariant, GhostButton, IconButton};
 pub use checkbox::{Checkbox, RadioCard, RadioCards, RadioGroup};
 pub use chip::{Chip, ChipKind};
+pub use context_menu::ContextMenu;
+pub use dialog::{Cancel as DialogCancel, Dialog, DialogSize, DialogVariant};
+pub use drawer::{Cancel as DrawerCancel, Drawer, DrawerSide, DrawerSize};
 pub use drop_zone::{DropZone, debug_forced as drop_debug_forced};
 pub use empty_state::EmptyState;
 pub use field::Field;
 pub use focus::{FocusNext, FocusPrev, InputModality, debug_force_focus_ring, input_modality};
 pub use list::{ListRow, RowStatus, Spinner, StatusGlyph, UniformListScrollHandle, VirtualList};
 pub use measure::{MeasuredWidth, WidthClass, WindowClass, is_narrow};
+pub use menu::{Menu, MenuAction, MenuDensity, MenuItem};
 pub use meter::DitherMeter;
 pub use mk_icons::{self, Icon, RotatedIcon, Rotation, icon, icon_at, icon_rotated};
 pub use motion::{
@@ -135,9 +164,10 @@ pub use text_field::{
     EnterMode, FieldSize, Nav, TextArea, TextBuf, TextChange, TextField, TextFieldAlt,
     TextFieldEvent,
 };
+pub use toast::{Toast, ToastAction, ToastPlacement, ToastTone, Toaster};
 pub use toast_manager::{ToastConfig, ToastEntry, ToastManager, ToastPhase};
 pub use toggle::Toggle;
-pub use tooltip::Tooltip;
+pub use tooltip::{Tooltip, TooltipTimer, TooltipWrap};
 pub use undo_history::{EditIntent, History, UndoHistory};
 
 /// Marker: [`init`] already ran for this app.
@@ -162,6 +192,9 @@ pub fn init(cx: &mut gpui::App) {
     tabs::bind_keys(cx);
     select::bind_keys(cx);
     popover::bind_keys(cx);
+    menu::bind_keys(cx);
+    dialog::bind_keys(cx);
+    drawer::bind_keys(cx);
     rows::bind_keys(cx);
     selectable::bind_keys(cx);
 }

@@ -36,21 +36,30 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, ElementId, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, MouseButton, Render, ScrollHandle, ScrollStrategy, SharedString, Subscription,
-    Window, actions, canvas, div, prelude::*, px,
+    AnyElement, App, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, IntoElement,
+    KeyDownEvent, MouseButton, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString,
+    Subscription, Window, actions, canvas, deferred, div, prelude::*, px,
 };
 use mk_theme::{Radius, Theme};
 
 use crate::focus;
 use crate::list::{UniformListScrollHandle, VirtualList};
-use crate::popover::{Placement, Popover};
+use crate::menu::{
+    HighlightFn, MenuDensity, MenuItem, MenuList, RowEnv, SelectIndexFn, menu_item_row,
+    menu_panel_style, outside_press_overlay,
+};
+use crate::motion::{self, Pose};
+use crate::positioner::{Align, Positioned, ResolvedPosition, Side};
 use mk_icons::{Icon, icon};
 
 /// More options than this and the list is virtualized.
 pub const VIRTUALIZE_ABOVE: usize = 50;
 const ROW_H: f32 = 32.0;
 const LIST_MAX_H: f32 = 320.0;
+/// Gap between the trigger and the list.
+const LIST_OFFSET: f32 = 4.0;
+/// Viewport clearance of the list.
+const VIEWPORT_MARGIN: f32 = 8.0;
 /// Type-ahead resets after this much silence.
 const TYPEAHEAD_RESET: Duration = Duration::from_millis(800);
 
@@ -146,6 +155,10 @@ pub struct Select {
     scroll: ScrollHandle,
     vscroll: UniformListScrollHandle,
     trigger_w: Rc<Cell<f32>>,
+    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    panel_bounds: Rc<Cell<Bounds<Pixels>>>,
+    resolved_side: Rc<Cell<Side>>,
+    opened_at: Option<Instant>,
     query: String,
     last_key: Option<Instant>,
     _blur: Option<Subscription>,
@@ -222,6 +235,10 @@ impl Select {
             scroll: ScrollHandle::new(),
             vscroll: UniformListScrollHandle::new(),
             trigger_w: Rc::new(Cell::new(0.0)),
+            trigger_bounds: Rc::new(Cell::new(None)),
+            panel_bounds: Rc::new(Cell::new(Bounds::default())),
+            resolved_side: Rc::new(Cell::new(Side::Bottom)),
+            opened_at: None,
             query: String::new(),
             last_key: None,
             _blur: None,
@@ -337,6 +354,7 @@ impl Select {
             return;
         }
         self.open = true;
+        self.opened_at = Some(motion::now());
         let disabled = self.disabled_flags();
         self.highlighted = self
             .selected
@@ -349,6 +367,7 @@ impl Select {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.open {
             self.open = false;
+            self.opened_at = None;
             self.query.clear();
             cx.notify();
         }
@@ -376,6 +395,7 @@ impl Select {
         self.selected = Some(ix);
         self.highlighted = Some(ix);
         self.open = false;
+        self.opened_at = None;
         self.query.clear();
         if changed {
             cx.emit(SelectEvent::Changed(ix));
@@ -458,73 +478,22 @@ impl Select {
     }
 }
 
-/// One row of the list. Plain data so a virtualized list can build it from a closure.
-fn option_row(
-    theme: &Theme,
-    base: &ElementId,
-    this: &gpui::Entity<Select>,
-    ix: usize,
-    opt: &SelectOption,
-    highlighted: bool,
-    selected: bool,
-) -> AnyElement {
-    let c = theme.colors;
-    let ty = theme.typography;
-    let enabled = !opt.disabled;
-    let entity = this.clone();
-    let hover_entity = this.clone();
-    let row_id = ElementId::NamedChild(Box::new(base.clone()), opt.value.clone());
-    div()
-        .id(row_id.clone())
-        .debug_selector(move || row_id.to_string())
-        .w_full()
-        .h(px(ROW_H))
-        .flex_none()
-        .px(px(10.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .rounded(px(Radius::CONTROL))
-        .font_family(ty.ui_family)
-        .text_size(px(ty.ui_size_md))
-        .text_color(if enabled { c.text } else { c.muted })
-        .when(highlighted && enabled, |d| d.bg(c.surface_3))
-        .when(!enabled, |d| d.opacity(crate::DISABLED_OPACITY))
-        .when(enabled, |d| {
-            d.cursor_pointer()
-                .on_hover(move |hovered, _, cx| {
-                    if *hovered {
-                        hover_entity.update(cx, |s, cx| s.highlight(Some(ix), cx));
-                    }
-                })
-                .on_click(move |_, _, cx| entity.update(cx, |s, cx| s.pick(ix, cx)))
+/// The options as menu entries: the value is the row id, the detail a right-aligned hint and the
+/// selected option carries the check (and the `accent_soft` fill of the active selection).
+fn menu_items(options: &[SelectOption], selected: Option<usize>) -> Vec<MenuItem> {
+    options
+        .iter()
+        .enumerate()
+        .map(|(ix, o)| {
+            let mut item = MenuItem::action(o.value.clone(), o.label.clone())
+                .disabled(o.disabled)
+                .checked(selected == Some(ix));
+            if let Some(detail) = &o.detail {
+                item = item.shortcut(detail.clone());
+            }
+            item
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .child(opt.label.clone()),
-        )
-        .when_some(opt.detail.clone(), |d, detail| {
-            d.child(
-                div()
-                    .flex_none()
-                    .text_size(px(ty.ui_size_sm))
-                    .text_color(c.muted)
-                    .child(detail),
-            )
-        })
-        .child(
-            div()
-                .size(px(16.0))
-                .flex_none()
-                .when(selected, |d| d.child(icon(Icon::Check, 16.0, c.accent))),
-        )
-        .into_any_element()
+        .collect()
 }
 
 impl Render for Select {
@@ -547,6 +516,7 @@ impl Render for Select {
             None => (self.placeholder.clone(), true),
         };
         let track = self.trigger_w.clone();
+        let track_bounds = self.trigger_bounds.clone();
         let handle = self.focus.clone();
         let trigger_id = ElementId::NamedChild(Box::new(base.clone()), "trigger".into());
         let trigger = div()
@@ -635,7 +605,10 @@ impl Render for Select {
             .child(icon(Icon::ChevronDown, 16.0, c.muted))
             .child(
                 canvas(
-                    move |b, _, _| track.set(f32::from(b.size.width)),
+                    move |b, _, _| {
+                        track.set(f32::from(b.size.width));
+                        track_bounds.set(Some(b));
+                    },
                     |_, (), _, _| {},
                 )
                 .absolute()
@@ -663,72 +636,104 @@ impl Render for Select {
             move || id
         });
 
-        let pop_id = SharedString::from(format!("{}-pop", self.id));
-        let popover = Popover::new(pop_id, &theme)
-            .placement(Placement::BottomStart)
-            .open(self.open && !self.options.is_empty())
-            .padding(4.0)
-            .width(
-                self.trigger_w
-                    .get()
-                    .clamp(160.0, 480.0)
-                    .max(self.width.unwrap_or(0.0).min(480.0)),
-            )
-            .on_dismiss({
-                let this = this.clone();
-                move |_, cx| this.update(cx, |s, cx| s.close(cx))
-            })
-            .trigger(trigger);
-
-        let popover = if self.open {
+        let panel = (self.open && !self.options.is_empty()).then(|| {
+            let anchor = self.trigger_bounds.get();
+            if anchor.is_none() {
+                window.refresh();
+            }
+            let anchor = anchor.unwrap_or_default();
             let n = self.options.len();
             let list_h = (n as f32 * ROW_H).min(LIST_MAX_H);
-            let sel = self.selected;
+            let width = self
+                .trigger_w
+                .get()
+                .clamp(160.0, 480.0)
+                .max(self.width.unwrap_or(0.0).min(480.0));
+            let items = menu_items(&self.options, self.selected);
             let hi = self.highlighted;
-            let list: AnyElement = if n > VIRTUALIZE_ABOVE {
-                let options: Rc<[SelectOption]> = self.options.clone().into();
-                VirtualList::new(
-                    ElementId::NamedChild(Box::new(base.clone()), "vlist".into()),
-                    n,
-                    ROW_H,
-                    move |range, _, _| {
-                        range
-                            .map(|ix| {
-                                option_row(
+            let panel_id = ElementId::NamedChild(Box::new(base.clone()), "panel".into());
+
+            let on_highlight: HighlightFn = Rc::new({
+                let this = this.clone();
+                move |ix, _, _, cx| this.update(cx, |s, cx| s.highlight(ix, cx))
+            });
+            let on_select: SelectIndexFn = Rc::new({
+                let this = this.clone();
+                move |ix, _, cx| this.update(cx, |s, cx| s.pick(ix, cx))
+            });
+            let outside = outside_press_overlay(
+                self.panel_bounds.clone(),
+                self.trigger_bounds.clone(),
+                Some(Rc::new({
+                    let this = this.clone();
+                    move |_, cx| this.update(cx, |s, cx| s.close(cx))
+                })),
+            );
+            let side_cell = self.resolved_side.clone();
+
+            let surface: AnyElement = if n > VIRTUALIZE_ABOVE {
+                // Virtualized: only the visible rows are built, each by the shared menu row.
+                let items: Rc<[MenuItem]> = items.into();
+                let prefix = base.clone();
+                let on_hl = on_highlight.clone();
+                let on_sel = on_select.clone();
+                menu_panel_style(&theme, width, width)
+                    .id(panel_id)
+                    .child(
+                        VirtualList::new(
+                            ElementId::NamedChild(Box::new(base.clone()), "vlist".into()),
+                            n,
+                            ROW_H,
+                            move |range, _, _| {
+                                let mut env = RowEnv::for_items(
                                     &theme,
-                                    &base,
-                                    &this,
-                                    ix,
-                                    &options[ix],
-                                    hi == Some(ix),
-                                    sel == Some(ix),
-                                )
-                            })
-                            .collect()
-                    },
-                )
-                .track_scroll(self.vscroll.clone())
-                .h(px(list_h))
-                .into_any_element()
+                                    MenuDensity::Default,
+                                    &items,
+                                    &prefix,
+                                );
+                                env.highlighted = hi;
+                                env.on_highlight = Some(&on_hl);
+                                env.on_select = Some(&on_sel);
+                                range
+                                    .map(|ix| menu_item_row(&env, ix, &items[ix], Pose::REST))
+                                    .collect()
+                            },
+                        )
+                        .track_scroll(self.vscroll.clone())
+                        .h(px(list_h)),
+                    )
+                    .child(outside)
+                    .into_any_element()
             } else {
-                div()
-                    .id(ElementId::NamedChild(Box::new(base.clone()), "list".into()))
-                    .max_h(px(list_h))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .flex()
-                    .flex_col()
-                    .children(self.options.iter().enumerate().map(|(ix, o)| {
-                        option_row(&theme, &base, &this, ix, o, hi == Some(ix), sel == Some(ix))
-                    }))
+                MenuList::new(panel_id, &theme, items)
+                    .item_id_prefix(base.clone())
+                    .min_width(width)
+                    .max_width(width)
+                    .max_height(LIST_MAX_H)
+                    .highlighted(hi, false)
+                    .opened_at(self.opened_at)
+                    .entrance_side(self.resolved_side.get())
+                    .scroll(self.scroll.clone())
+                    .on_highlight(on_highlight)
+                    .on_select(on_select)
+                    .extra_overlay(outside)
                     .into_any_element()
             };
-            popover.child(list)
-        } else {
-            popover
-        };
-        // Same footprint as the trigger inside a row: let the popover root size to it.
-        div().flex_none().child(popover)
+
+            deferred(
+                Positioned::new(anchor)
+                    .preferred_side(Side::Bottom)
+                    .align(Align::Start)
+                    .offset(px(LIST_OFFSET))
+                    .margin(px(VIEWPORT_MARGIN))
+                    .on_position(move |pos: ResolvedPosition| side_cell.set(pos.side))
+                    .child(surface),
+            )
+            .with_priority(1)
+        });
+
+        // Same footprint as the trigger inside a row: the root sizes to it.
+        div().flex_none().child(trigger).children(panel)
     }
 }
 
@@ -782,5 +787,85 @@ mod tests {
             None
         );
         assert_eq!(typeahead_match(&labels, &off, None, "CH"), Some(4));
+    }
+
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    use crate::motion::testing::{
+        assert_idle, freeze_clock, reduced_motion_override, render_frame,
+    };
+    use crate::testing::{self, press};
+
+    struct EdgeHost {
+        select: Entity<Select>,
+    }
+
+    impl Render for EdgeHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            // The select hugs the bottom edge of the window.
+            div().size_full().relative().child(
+                div()
+                    .absolute()
+                    .left(px(20.0))
+                    .bottom(px(12.0))
+                    .child(self.select.clone()),
+            )
+        }
+    }
+
+    fn edge_host(cx: &mut TestAppContext) -> (Entity<Select>, &mut VisualTestContext) {
+        let (view, vcx) = testing::open_window(cx, |_, cx| {
+            let select = cx.new(|cx| {
+                Select::new("edge", Theme::dark(), cx)
+                    .options(
+                        (0..6).map(|i| SelectOption::new(format!("v{i}"), format!("Fila {i}"))),
+                    )
+                    .with_value("v1")
+            });
+            EdgeHost { select }
+        });
+        let select = view.read_with(vcx, |h, _| h.select.clone());
+        (select, vcx)
+    }
+
+    #[gpui::test]
+    fn the_list_opens_upward_near_the_bottom_edge(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let (select, vcx) = edge_host(cx);
+        let trigger = testing::bounds_of(vcx, "edge-trigger").expect("trigger");
+        testing::click_id(vcx, "edge-trigger");
+        assert!(select.read_with(vcx, |s, _| s.is_open()));
+        render_frame(vcx);
+        let first = testing::bounds_of(vcx, "edge-v0").expect("first row");
+        let last = testing::bounds_of(vcx, "edge-v5").expect("last row");
+        let vp = vcx.update(|w, _| w.viewport_size());
+        assert!(
+            last.bottom() <= trigger.top(),
+            "the list flips above the trigger instead of covering it: {last:?} vs {trigger:?}"
+        );
+        assert!(first.top() >= px(0.0) && last.bottom() <= vp.height);
+    }
+
+    #[gpui::test]
+    fn picking_by_keyboard_keeps_focus_on_the_trigger_and_settles_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (select, vcx) = edge_host(cx);
+        select.update(vcx, |s, _| s.focus.clone());
+        let handle = select.read_with(vcx, |s, _| s.focus.clone());
+        vcx.update(|w, _| w.focus(&handle));
+        press(vcx, "down");
+        assert!(select.read_with(vcx, |s, _| s.is_open()));
+        crate::motion::testing::settle(vcx);
+        assert_idle(vcx);
+        press(vcx, "down enter");
+        assert!(!select.read_with(vcx, |s, _| s.is_open()));
+        assert_eq!(select.read_with(vcx, |s, _| s.selected_index()), Some(2));
+        assert!(
+            testing::is_focused(vcx, &handle),
+            "focus never left the trigger"
+        );
+        crate::motion::testing::settle(vcx);
+        assert_idle(vcx);
     }
 }

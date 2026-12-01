@@ -1,7 +1,7 @@
 //! Snippets of the `popover` page (compile-checked; see `snippets/mod.rs`).
 
 use gpui::{Entity, prelude::*};
-use mk_theme::{Theme};
+use mk_theme::Theme;
 use mk_ui::{Icon, ListRow, Pill, Placement, Popover, SectionLabel};
 
 use super::Settings;
@@ -12,6 +12,7 @@ fn popover(theme: &Theme, this: Entity<Settings>, open: bool) -> impl IntoElemen
     Popover::new("layout", theme)
         .open(open)
         .placement(Placement::BottomStart)
+        .sheet_when_narrow(true)
         .width(220.0)
         .on_dismiss(move |_, cx| {
             this.update(cx, |s, cx| {

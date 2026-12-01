@@ -6,6 +6,16 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). E
 ## [Sin publicar]
 
 ### Añadido
+- **Lote 3 (superficies y overlays)**:
+  - `Menu` (`menu.rs`): panel anclado con `Positioned` (volteo y recorte al viewport), `MenuItem::{action, separator, label}`, `MenuDensity::{Default, Compact}`, entrada `POP` + escalonado `Stagger::MENU` (40 ms), teclado completo (`Down`/`Up`/`Home`/`End`/`Enter`/`Space`/`Esc` con devolución de foco) y `state_layer`.
+  - `Select` (`select.rs`) sobre la estética de `Menu`: disparador en `surface_3` con radio `SM` (12 px) y chevron giratorio, menú con radio `MD` (16 px), filas de 32 px (`Radius::SM` 12 px), selección en `selected_fill()` / `on_selected()`, entrada `POP` + `Stagger::MENU` (virtualizada > 50 opciones) y volteo automático.
+  - `ContextMenu` (`context_menu.rs`): menú contextual con clic derecho, `Shift+F10` o tecla `Menu`, posicionado dentro del viewport sobre `Menu`.
+  - `Popover` (`popover.rs`): posicionamiento con `positioner::resolve_position` (volteo y recorte), `Morph` desde los límites del disparador (320/240 ms), radio `MD` (16 px), `elevation::shadow` y devolución de foco al cerrar con `Esc`.
+  - `Tooltip` (`tooltip.rs`): burbuja en cristal inverso (`glass_inverse` 86 % + bisel + `elevation::shadow`), radio 8 px, flecha vectorial de 12×6 px (`bubble_on_side`), fundido de 150 ms y nuevo `TooltipWrap` + `TooltipTimer` (retardo de 400 ms, periodo de gracia global de 300 ms, foco de teclado y `Esc`).
+  - `Dialog` (`dialog.rs`): modal `DialogSize::{Sm, Md, Lg, Xl}` y `DialogVariant::{Morph, Sheet}` con velo `scrim`, captura/trampa de foco, `Esc`, cierre por backdrop y devolución de foco al disparador.
+  - `Drawer` (`drawer.rs`): hoja lateral/inferior (`DrawerSide::{Left, Right, Bottom}`, `DrawerSize::{Sm, Md, Lg}`) con `ease::SHEET`, `inset` de 8 px en escritorio (0 en ventanas < 680 px) y devolución de foco.
+  - `Toaster` + `Toast` (`toast.rs`): pila de notificaciones sobre `ToastManager`, tonos (`Default`, `Success`, `Warning`, `Error`, `Info`), 4 posiciones (`ToastPlacement`), temporizador async por `next_deadline` (pausa en hover, 0 frames en reposo), entrada `POP`, salida `Exit::Left`, arrastre horizontal para descartar y vista estática `Toast::card`.
+  - Páginas nuevas en `mk-gallery` (`Menu`, `ContextMenu`, `Dialog`, `Drawer`, `Toast · Toaster`) con sus snippets y actualización de `Popover`, `Tooltip` y `Select`.
 - **Lote 2 (controles base, selección, foco e infraestructura de gpui-kit)**:
   - `Button`: variantes `Secondary` (`accent_soft`), `Outlined` y `Text`, tamaños `ButtonSize::{Sm, Md, Lg}` (28 / 32 / 40 px; `Sm` con radio 12, `Md`/`Lg` en cápsula), `Button::roll()` (texto que rueda e inversión de color en 800 ms con `QUINT`), capa de estado `state_layer` (8 % hover, 10 % press) y `press_squash` en `Button`, `IconButton` y `ActionButton`.
   - `Toggle` (en `toggle.rs`): 40×24 px en cápsula, pista `surface_4` con borde `outline` en reposo y `accent` activo, pulgar animado con `Tween` (12 → 16 → 20 px al pulsar) y `.disabled()`.

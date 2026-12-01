@@ -1,11 +1,21 @@
 //! `Popover`: a floating panel with physical origin.
 //!
-//! It grows out of the trigger that opens it, closes with Esc or a click outside, and costs
-//! nothing while open: the 200 ms `EASE.pop` entrance is a one-shot animation, afterwards the
-//! window is idle again. With reduced motion (see [`crate::set_reduced_motion`]) it simply
-//! appears.
+//! It morphs out of the trigger that opens it (via [`motion::Morph`](crate::motion::Morph) and
+//! [`positioner`](crate::positioner)), flips and clamps inside the viewport, and costs nothing at
+//! rest: the 320 ms open / 240 ms close morph asks for frames only while moving, after which the
+//! window is idle again (`0` frames at rest). With reduced motion (see
+//! [`crate::set_reduced_motion`]) it opens and closes instantaneously.
 //!
-//! # Esc
+//! # Parity with web `@yewdiel21/motion-kit`
+//!
+//! - Uses `Radius::MD` (`16` px), `surface_2`, `1` px `outline_soft` border, and
+//!   [`elevation::shadow`](crate::elevation::shadow).
+//! - Open / close morph durations are `320` ms / `240` ms (tuned for responsive desktop
+//!   interactions vs web's `450` ms `SIGNATURE` / `350` ms menu timing).
+//! - Narrow windows (`< 720` px) with `.sheet_when_narrow(true)` open as a bottom sheet with
+//!   `scrim` backdrop and `ease::SHEET` slide-up.
+//!
+//! # Esc & focus
 //!
 //! Two paths close an open popover, both ending in `on_dismiss`:
 //!
@@ -15,22 +25,27 @@
 //! * while open, an interceptor catches `Esc` wherever the focus is (a terminal behind the panel
 //!   must not receive it). On by default, `.esc_interceptor(false)` leaves only the focus-scoped
 //!   action, for hosts that route `Esc` themselves.
+//!
+//! When `open` flips back to `false` and focus is inside the panel, focus is restored to the
+//! element that held focus before opening.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
-use gpui::{Animation, AnimationExt};
 use gpui::{
-    AnyElement, App, Bounds, Context, Corner, DispatchPhase, IntoElement, Modifiers,
-    MouseDownEvent, ParentElement, Pixels, RenderOnce, SharedString, Subscription, Window, actions,
-    anchored, canvas, deferred, div, point, prelude::*, px,
+    AnyElement, App, BorderStyle, Bounds, BoxShadow, ContentMask, Context, Corners, DispatchPhase,
+    Display, Edges, Element, ElementId, FocusHandle, GlobalElementId, HitboxBehavior,
+    InspectorElementId, IntoElement, LayoutId, Modifiers, MouseDownEvent, ParentElement, Pixels,
+    Point, Position, RenderOnce, Rgba, SharedString, Size, Style, Subscription, Window, actions,
+    canvas, deferred, div, point, prelude::*, px, size,
 };
-use mk_theme::{
-    Radius, Theme,
-    motion::{POP, SHEET, duration::BASE},
-};
+use mk_theme::{Radius, Theme, motion::ease};
 
-use crate::motion::{clamped, reduced_motion};
+use crate::motion::{Morph, MorphFrame, Tween, elevation, now};
+#[cfg(test)]
+use crate::positioner::ResolvedPosition;
+use crate::positioner::{Align, PositionRequest, Side, resolve_position};
 
 actions!(
     mk_popover,
@@ -62,21 +77,12 @@ pub enum Placement {
 }
 
 impl Placement {
-    fn below(self) -> bool {
-        matches!(self, Placement::BottomStart | Placement::BottomEnd)
-    }
-
-    fn end(self) -> bool {
-        matches!(self, Placement::BottomEnd | Placement::TopEnd)
-    }
-
-    /// Corner of the *panel* that touches the trigger.
-    fn corner(self) -> Corner {
+    fn to_side_align(self) -> (Side, Align) {
         match self {
-            Placement::BottomStart => Corner::TopLeft,
-            Placement::BottomEnd => Corner::TopRight,
-            Placement::TopStart => Corner::BottomLeft,
-            Placement::TopEnd => Corner::BottomRight,
+            Placement::BottomStart => (Side::Bottom, Align::Start),
+            Placement::BottomEnd => (Side::Bottom, Align::End),
+            Placement::TopStart => (Side::Top, Align::Start),
+            Placement::TopEnd => (Side::Top, Align::End),
         }
     }
 }
@@ -163,7 +169,7 @@ impl Popover {
     }
 
     /// In a window narrower than [`SHEET_BELOW_WIDTH`] open as a bottom sheet (full width, docked
-    /// to the bottom edge, `EASE.sheet` entrance) instead of next to the trigger.
+    /// to the bottom edge, `ease::SHEET` entrance) instead of next to the trigger.
     pub fn sheet_when_narrow(mut self, on: bool) -> Self {
         self.sheet_when_narrow = on;
         self
@@ -216,17 +222,401 @@ impl EscWatch {
 
 /// Distance between the trigger and the panel.
 const GAP: f32 = 6.0;
-/// How far the panel travels while it fades in.
-const TRAVEL: f32 = 8.0;
+/// Viewport margin for positioner clamping.
+const MARGIN: f32 = 8.0;
+const OPEN_DURATION: Duration = Duration::from_millis(320);
+const CLOSE_DURATION: Duration = Duration::from_millis(240);
+
+struct PopoverState {
+    morph: Morph,
+    sheet: Tween<f32>,
+    was_open: bool,
+    prev_focus: Option<FocusHandle>,
+    panel_focus: FocusHandle,
+    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    panel_size: Rc<Cell<Option<Size<Pixels>>>>,
+    #[cfg(test)]
+    last_panel_rect: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(test)]
+    last_resolved: Rc<Cell<Option<ResolvedPosition>>>,
+}
+
+impl PopoverState {
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            morph: Morph::new().with_durations(OPEN_DURATION, CLOSE_DURATION),
+            sheet: Tween::new(0.0),
+            was_open: false,
+            prev_focus: None,
+            panel_focus: cx.focus_handle().tab_stop(false),
+            trigger_bounds: Rc::new(Cell::new(None)),
+            panel_size: Rc::new(Cell::new(None)),
+            #[cfg(test)]
+            last_panel_rect: Rc::new(Cell::new(None)),
+            #[cfg(test)]
+            last_resolved: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+struct MorphPanelPrepaint {
+    panel_rect: Bounds<Pixels>,
+    hit_bounds: Bounds<Pixels>,
+}
+
+struct MorphPanelElement {
+    inner: AnyElement,
+    morph: Morph,
+    open: bool,
+    preferred_side: Side,
+    align: Align,
+    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    panel_size: Rc<Cell<Option<Size<Pixels>>>>,
+    bg: Rgba,
+    border_color: Rgba,
+    shadows: Vec<BoxShadow>,
+    on_dismiss: Option<DismissFn>,
+    #[cfg(test)]
+    last_panel_rect: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(test)]
+    last_resolved: Rc<Cell<Option<ResolvedPosition>>>,
+}
+
+impl Element for MorphPanelElement {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = MorphPanelPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let inner_layout_id = self.inner.request_layout(window, cx);
+        let style = Style {
+            position: Position::Absolute,
+            display: Display::Flex,
+            ..Style::default()
+        };
+        let layout_id = window.request_layout(style, [inner_layout_id], cx);
+        (layout_id, inner_layout_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        inner_layout_id: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let measured_size = window.layout_bounds(*inner_layout_id).size;
+        let popup_size = if self.open {
+            self.panel_size.set(Some(measured_size));
+            measured_size
+        } else {
+            self.panel_size.get().unwrap_or(measured_size)
+        };
+
+        let trigger = self.trigger_bounds.get();
+        let anchor = trigger.unwrap_or_else(|| Bounds::new(bounds.origin, size(px(0.0), px(0.0))));
+        let viewport = Bounds {
+            origin: Point::default(),
+            size: window.viewport_size(),
+        };
+        let client_inset = window.client_inset().unwrap_or(px(0.0));
+        let req = PositionRequest::new(anchor, popup_size, viewport)
+            .preferred_side(self.preferred_side)
+            .align(self.align)
+            .offset(px(GAP))
+            .margin(px(MARGIN))
+            .flip(true)
+            .clamp(true)
+            .frame_insets(Edges::all(client_inset));
+        let resolved = resolve_position(&req);
+        let final_bounds = resolved.bounds(popup_size);
+
+        let frame = self
+            .morph
+            .tick(window, trigger, final_bounds)
+            .unwrap_or(MorphFrame {
+                rect: final_bounds,
+                progress: 1.0,
+                content_opacity: 1.0,
+            });
+
+        let panel_rect = Bounds::new(
+            point(frame.rect.origin.x.round(), frame.rect.origin.y.round()),
+            size(
+                frame.rect.size.width.round(),
+                frame.rect.size.height.round(),
+            ),
+        );
+
+        #[cfg(test)]
+        {
+            self.last_panel_rect.set(Some(panel_rect));
+            self.last_resolved.set(Some(resolved));
+        }
+
+        let hit_bounds = panel_rect.union(&Bounds::new(panel_rect.origin, popup_size));
+        if self.open {
+            window.insert_hitbox(panel_rect, HitboxBehavior::BlockMouse);
+        }
+
+        let delta = panel_rect.origin - bounds.origin;
+        let delta = point(delta.x.round(), delta.y.round());
+
+        if self.open {
+            window.with_element_offset(delta, |window| {
+                self.inner.prepaint(window, cx);
+            });
+        } else {
+            // While closing, prevent hitboxes inside the shrinking panel from catching clicks.
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: Bounds::default(),
+                }),
+                |window| {
+                    window.with_element_offset(delta, |window| {
+                        self.inner.prepaint(window, cx);
+                    });
+                },
+            );
+        }
+
+        MorphPanelPrepaint {
+            panel_rect,
+            hit_bounds,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _inner_layout_id: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let rect = prepaint.panel_rect;
+        if rect.size.width > px(0.0) && rect.size.height > px(0.0) {
+            let corner_radii = Corners::all(px(Radius::MD)).clamp_radii_for_quad_size(rect.size);
+            window.paint_shadows(rect, corner_radii, &self.shadows);
+            window.paint_quad(gpui::fill(rect, self.bg).corner_radii(corner_radii));
+            window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
+                self.inner.paint(window, cx);
+            });
+            window.paint_quad(gpui::quad(
+                rect,
+                corner_radii,
+                gpui::transparent_black(),
+                Edges::all(px(1.0)),
+                self.border_color,
+                BorderStyle::default(),
+            ));
+        }
+
+        if self.open
+            && let Some(dismiss) = self.on_dismiss.clone()
+        {
+            let hit_bounds = prepaint.hit_bounds;
+            let trigger = self.trigger_bounds.clone();
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture
+                    && !hit_bounds.contains(&ev.position)
+                    && !trigger.get().is_some_and(|tb| tb.contains(&ev.position))
+                {
+                    dismiss(window, cx);
+                }
+            });
+        }
+    }
+}
+
+impl IntoElement for MorphPanelElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+struct SheetPanelElement {
+    inner: AnyElement,
+    progress: f32,
+    open: bool,
+    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    scrim: Rgba,
+    bg: Rgba,
+    border_color: Rgba,
+    shadows: Vec<BoxShadow>,
+    on_dismiss: Option<DismissFn>,
+}
+
+impl Element for SheetPanelElement {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = Bounds<Pixels>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let inner_layout_id = self.inner.request_layout(window, cx);
+        let style = Style {
+            position: Position::Absolute,
+            display: Display::Flex,
+            ..Style::default()
+        };
+        let layout_id = window.request_layout(style, [inner_layout_id], cx);
+        (layout_id, inner_layout_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        inner_layout_id: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let vp = window.viewport_size();
+        let sheet_size = window.layout_bounds(*inner_layout_id).size;
+        let final_y = vp.height - sheet_size.height;
+        let current_y = (final_y + sheet_size.height * (1.0 - self.progress)).round();
+        let rect = Bounds::new(point(px(0.0), current_y), sheet_size);
+
+        if self.open {
+            window.insert_hitbox(
+                Bounds::new(Point::default(), vp),
+                HitboxBehavior::BlockMouse,
+            );
+        }
+
+        let delta = rect.origin - bounds.origin;
+        let delta = point(delta.x.round(), delta.y.round());
+
+        if self.open {
+            window.with_element_offset(delta, |window| {
+                self.inner.prepaint(window, cx);
+            });
+        } else {
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: Bounds::default(),
+                }),
+                |window| {
+                    window.with_element_offset(delta, |window| {
+                        self.inner.prepaint(window, cx);
+                    });
+                },
+            );
+        }
+
+        rect
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _inner_layout_id: &mut Self::RequestLayoutState,
+        rect: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let vp = window.viewport_size();
+        let scrim = Rgba {
+            a: self.scrim.a * self.progress,
+            ..self.scrim
+        };
+        window.paint_quad(gpui::fill(Bounds::new(Point::default(), vp), scrim));
+
+        let rect = *rect;
+        if rect.size.width > px(0.0) && rect.size.height > px(0.0) {
+            let radii = Corners {
+                top_left: px(Radius::MD),
+                top_right: px(Radius::MD),
+                bottom_left: px(0.0),
+                bottom_right: px(0.0),
+            }
+            .clamp_radii_for_quad_size(rect.size);
+            window.paint_shadows(rect, radii, &self.shadows);
+            window.paint_quad(gpui::fill(rect, self.bg).corner_radii(radii));
+            window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
+                self.inner.paint(window, cx);
+            });
+            window.paint_quad(gpui::quad(
+                rect,
+                radii,
+                gpui::transparent_black(),
+                Edges {
+                    top: px(1.0),
+                    ..Edges::default()
+                },
+                self.border_color,
+                BorderStyle::default(),
+            ));
+        }
+
+        if self.open
+            && let Some(dismiss) = self.on_dismiss.clone()
+        {
+            let trigger = self.trigger_bounds.clone();
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture
+                    && !rect.contains(&ev.position)
+                    && !trigger.get().is_some_and(|tb| tb.contains(&ev.position))
+                {
+                    dismiss(window, cx);
+                }
+            });
+        }
+    }
+}
+
+impl IntoElement for SheetPanelElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
 
 impl RenderOnce for Popover {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = self.theme.colors;
         let ty = self.theme.typography;
         crate::ensure_init(cx);
+
         if self.open && self.esc_interceptor {
             // Esc is a window-level shortcut: dispatch-tree key listeners only run on the focused
-            // path, so an interceptor (alive only while the popover is rendered) is used instead.
+            // path, so an interceptor (alive only while the popover is open) is used instead.
             let watch = window.use_keyed_state(
                 SharedString::from(format!("{}-esc", self.id)),
                 cx,
@@ -234,162 +624,556 @@ impl RenderOnce for Popover {
             );
             watch.update(cx, |w, _| *w.dismiss.borrow_mut() = self.on_dismiss.clone());
         }
-        let place = self.placement;
+
+        let at = now();
         let sheet =
             self.sheet_when_narrow && f32::from(window.viewport_size().width) < SHEET_BELOW_WIDTH;
-        let trigger_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let track_trigger = trigger_bounds.clone();
 
-        // Zero-height strip on the side the panel opens to; the anchored panel's origin is this
-        // strip, so the panel is attached to the trigger's edge without knowing its size.
-        // For the end placements the content sits in a zero-width box at the trigger's right edge:
-        // `anchored` takes its origin from its own layout slot, so a slot as wide as the panel
-        // would push the panel left by its own width.
-        let marker = |content: Option<AnyElement>| {
-            let content = content.map(|c| {
-                if place.end() {
-                    div()
-                        .w(px(0.0))
-                        .h(px(0.0))
-                        .flex_none()
-                        .child(c)
-                        .into_any_element()
+        let state = window.use_keyed_state(
+            SharedString::from(format!("{}-state", self.id)),
+            cx,
+            |_, cx| PopoverState::new(cx),
+        );
+
+        #[cfg(test)]
+        tests::remember_state(&state);
+
+        struct RenderState {
+            morph: Morph,
+            sheet_t: f32,
+            sheet_visible: bool,
+            panel_focus: FocusHandle,
+            trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+            panel_size: Rc<Cell<Option<Size<Pixels>>>>,
+            #[cfg(test)]
+            last_panel_rect: Rc<Cell<Option<Bounds<Pixels>>>>,
+            #[cfg(test)]
+            last_resolved: Rc<Cell<Option<ResolvedPosition>>>,
+        }
+
+        let focused_now = window.focused(cx);
+        let focus_in_panel = state.read(cx).panel_focus.contains_focused(window, cx);
+
+        let rs = state.update(cx, |st, _| {
+            if self.open && !st.was_open {
+                st.prev_focus = focused_now;
+                st.morph.open_at(at);
+                st.sheet.to_at(1.0, OPEN_DURATION, ease::SHEET, at);
+                st.was_open = true;
+            } else if !self.open && st.was_open {
+                st.morph.close_at(at);
+                st.sheet.to_at(0.0, CLOSE_DURATION, ease::CLOSE, at);
+                st.was_open = false;
+                if focus_in_panel && let Some(prev) = st.prev_focus.take() {
+                    window.focus(&prev);
                 } else {
-                    c
+                    st.prev_focus = None;
                 }
-            });
-            div()
-                .w_full()
-                .h(px(0.0))
-                .flex()
-                .flex_row()
-                .when(place.end(), |d| d.justify_end())
-                .children(content)
+            }
+            let sheet_visible = self.open || st.sheet.is_running_at(at);
+            let sheet_t = if sheet && sheet_visible {
+                st.sheet.tick(window).clamp(0.0, 1.0)
+            } else {
+                st.sheet.value_at(at).clamp(0.0, 1.0)
+            };
+            RenderState {
+                morph: st.morph,
+                sheet_t,
+                sheet_visible,
+                panel_focus: st.panel_focus.clone(),
+                trigger_bounds: st.trigger_bounds.clone(),
+                panel_size: st.panel_size.clone(),
+                #[cfg(test)]
+                last_panel_rect: st.last_panel_rect.clone(),
+                #[cfg(test)]
+                last_resolved: st.last_resolved.clone(),
+            }
+        });
+
+        let visible = if sheet {
+            rs.sheet_visible
+        } else {
+            rs.morph.is_visible_at(at)
         };
 
-        let panel = self.open.then(|| {
-            let panel_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-            let track_panel = panel_bounds.clone();
-            let dismiss = self.on_dismiss.clone();
-            let dir = if sheet {
-                1.0
-            } else if place.below() {
-                -1.0
+        let panel = visible.then(|| {
+            let content_opacity = if sheet {
+                rs.sheet_t
             } else {
-                1.0
+                rs.morph.content_opacity_at(at)
             };
-            let travel = if sheet { 48.0 } else { TRAVEL };
-            let on_cancel = self.on_dismiss.clone();
-            let mut body = div()
+            let on_cancel = self.open.then(|| self.on_dismiss.clone()).flatten();
+            let panel_selector = format!("{}-panel", self.id);
+
+            let body = div()
                 .relative()
+                .debug_selector(move || panel_selector)
+                .track_focus(&rs.panel_focus)
+                .tab_stop(false)
                 .key_context(CONTEXT)
-                .on_action(move |_: &Cancel, window, cx| {
-                    if let Some(f) = &on_cancel {
-                        f(window, cx);
-                    }
+                .when_some(on_cancel, |d, dismiss| {
+                    d.on_action(move |_: &Cancel, window, cx| dismiss(window, cx))
                 })
                 .when_some(self.width, |d, w| d.w(px(w)))
-                .p(px(self.padding))
-                .rounded(px(Radius::SM))
-                .bg(c.surface_2)
                 .border_1()
-                .border_color(c.outline_soft)
+                .border_color(gpui::transparent_black())
+                .p(px(self.padding))
                 .text_color(c.text)
                 .font_family(ty.ui_family)
                 .text_size(px(ty.ui_size_md))
-                // Swallow presses so the click-outside logic and elements behind never see them.
-                .occlude()
-                .child(
-                    canvas(
-                        move |b, _, _| track_panel.set(b),
-                        move |_, (), window, _| {
-                            let dismiss = dismiss.clone();
-                            let panel = panel_bounds.clone();
-                            let trigger = trigger_bounds.clone();
-                            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                                if phase == DispatchPhase::Capture
-                                    && !panel.get().contains(&ev.position)
-                                    && !trigger.get().contains(&ev.position)
-                                    && let Some(f) = &dismiss
-                                {
-                                    f(window, cx);
-                                }
-                            });
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                );
-            body = body.children(self.children);
+                .opacity(content_opacity)
+                .children(self.children);
 
-            let animated: AnyElement = if reduced_motion() {
-                body.into_any_element()
-            } else {
-                body.with_animation(
-                    SharedString::from(format!("{}-pop", self.id)),
-                    Animation::new(BASE).with_easing(if sheet {
-                        clamped(SHEET)
-                    } else {
-                        clamped(POP)
-                    }),
-                    move |el, t| el.opacity(t).top(px(dir * travel * (1.0 - t))),
-                )
-                .into_any_element()
-            };
+            let shadows = elevation::shadow(&self.theme);
 
             if sheet {
-                // Bottom sheet: full width, docked to the bottom edge of the window.
                 let vp = window.viewport_size();
-                let sheet_body = div()
+                let sheet_inner = div()
                     .w(vp.width)
                     .max_h(vp.height * 0.85)
                     .flex()
                     .flex_row()
                     .justify_center()
-                    .overflow_hidden()
-                    .rounded_t(px(Radius::MD))
-                    .bg(c.surface_2)
-                    .child(animated);
-                deferred(
-                    anchored()
-                        .position(point(px(0.0), vp.height))
-                        .anchor(Corner::BottomLeft)
-                        .child(sheet_body),
-                )
+                    .child(body)
+                    .into_any_element();
+                deferred(SheetPanelElement {
+                    inner: sheet_inner,
+                    progress: rs.sheet_t,
+                    open: self.open,
+                    trigger_bounds: rs.trigger_bounds.clone(),
+                    scrim: c.scrim,
+                    bg: c.surface_2,
+                    border_color: c.outline_soft,
+                    shadows,
+                    on_dismiss: self.on_dismiss,
+                })
                 .with_priority(1)
                 .into_any_element()
             } else {
-                let gap = if place.below() { GAP } else { -GAP };
-                deferred(
-                    anchored()
-                        .anchor(place.corner())
-                        .offset(point(px(0.0), px(gap)))
-                        .snap_to_window_with_margin(px(8.0))
-                        .child(animated),
-                )
+                let (preferred_side, align) = self.placement.to_side_align();
+                deferred(MorphPanelElement {
+                    inner: body.into_any_element(),
+                    morph: rs.morph,
+                    open: self.open,
+                    preferred_side,
+                    align,
+                    trigger_bounds: rs.trigger_bounds.clone(),
+                    panel_size: rs.panel_size.clone(),
+                    bg: c.surface_2,
+                    border_color: c.outline_soft,
+                    shadows,
+                    on_dismiss: self.on_dismiss,
+                    #[cfg(test)]
+                    last_panel_rect: rs.last_panel_rect,
+                    #[cfg(test)]
+                    last_resolved: rs.last_resolved,
+                })
                 .with_priority(1)
                 .into_any_element()
             }
         });
 
+        let track_trigger = rs.trigger_bounds;
         let trigger = div()
             .flex_none()
+            .relative()
             .child(self.trigger.unwrap_or_else(|| div().into_any_element()))
             .child(
-                canvas(move |b, _, _| track_trigger.set(b), |_, (), _, _| {})
+                canvas(move |b, _, _| track_trigger.set(Some(b)), |_, (), _, _| {})
                     .absolute()
                     .size_full(),
-            )
-            .relative();
+            );
 
-        let strip = marker(panel);
         // `self_start`: size to the trigger even inside a stretching column.
         let mut root = div().id(self.id).flex().flex_col().flex_none();
         root.style().align_self = Some(gpui::AlignSelf::FlexStart);
-        if place.below() {
-            root.child(trigger).child(strip)
-        } else {
-            root.child(strip).child(trigger)
+        root.child(trigger).children(panel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Context, Render, TestAppContext, div, px};
+    use mk_theme::Theme;
+
+    use super::*;
+    use crate::motion::testing::{
+        self, FrameProbe, advance, freeze_clock, reduced_motion_override,
+    };
+    use crate::{Button, Icon, IconButton};
+
+    struct PopoverHost {
+        open: bool,
+        placement: Placement,
+        trigger_at: Point<Pixels>,
+        sheet_when_narrow: bool,
+    }
+
+    thread_local! {
+        static LAST_STATE: RefCell<Option<gpui::Entity<PopoverState>>> = const { RefCell::new(None) };
+    }
+
+    /// Called by `Popover::render` so tests can reach the real (element-scoped) state.
+    pub(super) fn remember_state(state: &gpui::Entity<PopoverState>) {
+        LAST_STATE.with(|s| *s.borrow_mut() = Some(state.clone()));
+    }
+
+    fn popover_state() -> gpui::Entity<PopoverState> {
+        LAST_STATE.with(|s| s.borrow().clone().expect("a popover was rendered"))
+    }
+
+    impl PopoverHost {
+        fn new(placement: Placement, trigger_at: Point<Pixels>) -> Self {
+            Self {
+                open: false,
+                placement,
+                trigger_at,
+                sheet_when_narrow: false,
+            }
         }
+    }
+
+    impl Render for PopoverHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            let this = cx.entity();
+            let pop = Popover::new("test-pop", &t)
+                .open(self.open)
+                .placement(self.placement)
+                .width(160.0)
+                .sheet_when_narrow(self.sheet_when_narrow)
+                .on_dismiss(move |_, cx| {
+                    this.update(cx, |h, cx| {
+                        h.open = false;
+                        cx.notify();
+                    });
+                })
+                .trigger(
+                    IconButton::new("test-pop-trigger", &t, Icon::Layout).on_click({
+                        let this = cx.entity();
+                        move |_, _, cx| {
+                            this.update(cx, |h, cx| {
+                                h.open = !h.open;
+                                cx.notify();
+                            });
+                        }
+                    }),
+                )
+                .child(
+                    Button::tonal("test-pop-btn", &t, "Item")
+                        .on_click(|_, _, _| {})
+                        .into_any_element(),
+                );
+
+            div().size_full().relative().child(
+                div()
+                    .absolute()
+                    .left(self.trigger_at.x)
+                    .top(self.trigger_at.y)
+                    .child(pop),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn opening_morphs_from_trigger_and_settles_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = crate::testing::open_window(cx, |_, _| {
+            PopoverHost::new(Placement::BottomStart, point(px(100.0), px(60.0)))
+        });
+        testing::assert_idle(vcx);
+
+        let state = popover_state();
+
+        view.update(vcx, |v, cx| {
+            v.open = true;
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        testing::render_frame(vcx);
+        assert!(probe.requested() > 0, "opening should request frames");
+
+        let trigger = state
+            .read_with(vcx, |s, _| s.trigger_bounds.get())
+            .expect("trigger measured");
+        let start_rect = state
+            .read_with(vcx, |s, _| s.last_panel_rect.get())
+            .expect("panel rect at t=0");
+        assert!(
+            (f32::from(start_rect.size.width) - f32::from(trigger.size.width)).abs() <= 1.0,
+            "starts at trigger width: {start_rect:?} vs {trigger:?}"
+        );
+
+        advance(Duration::from_millis(100));
+        testing::render_frame(vcx);
+        let mid_rect = state
+            .read_with(vcx, |s, _| s.last_panel_rect.get())
+            .unwrap();
+        assert!(
+            mid_rect.size.width > trigger.size.width && mid_rect.size.width < px(160.0),
+            "mid-flight width grows toward 160: {mid_rect:?}"
+        );
+
+        testing::settle(vcx);
+        testing::assert_idle(vcx);
+
+        let settled_rect = state
+            .read_with(vcx, |s, _| s.last_panel_rect.get())
+            .unwrap();
+        assert_eq!(settled_rect.size.width, px(160.0));
+        assert!(settled_rect.origin.y >= trigger.bottom() + px(GAP) - px(1.0));
+    }
+
+    #[gpui::test]
+    fn closing_morphs_back_and_settles_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = crate::testing::open_window(cx, |_, _| {
+            PopoverHost::new(Placement::BottomStart, point(px(100.0), px(60.0)))
+        });
+        let state = popover_state();
+
+        view.update(vcx, |v, cx| {
+            v.open = true;
+            cx.notify();
+        });
+        testing::settle(vcx);
+        testing::assert_idle(vcx);
+
+        view.update(vcx, |v, cx| {
+            v.open = false;
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        testing::render_frame(vcx);
+        assert!(probe.requested() > 0, "closing should request frames");
+
+        advance(Duration::from_millis(120));
+        testing::render_frame(vcx);
+        assert!(
+            state.read_with(vcx, |s, _| s.morph.is_visible()),
+            "still visible mid-close"
+        );
+        let mid_rect = state
+            .read_with(vcx, |s, _| s.last_panel_rect.get())
+            .unwrap();
+        assert!(mid_rect.size.width < px(160.0));
+
+        testing::settle(vcx);
+        assert!(!state.read_with(vcx, |s, _| s.morph.is_visible()));
+        testing::assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn flips_and_clamps_near_bottom_right_viewport_edge(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let (view, vcx) = crate::testing::open_window(cx, |window, _| {
+            let vp = window.viewport_size();
+            PopoverHost::new(
+                Placement::BottomStart,
+                point(vp.width - px(50.0), vp.height - px(40.0)),
+            )
+        });
+        let state = popover_state();
+
+        view.update(vcx, |v, cx| {
+            v.open = true;
+            cx.notify();
+        });
+        testing::render_frame(vcx);
+
+        let resolved = state
+            .read_with(vcx, |s, _| s.last_resolved.get())
+            .expect("resolved position recorded");
+        assert_eq!(resolved.side, Side::Top, "should flip from Bottom to Top");
+        assert!(resolved.flipped);
+        assert!(resolved.clamped, "should clamp x inside right margin");
+
+        let vp = vcx.update(|window, _| window.viewport_size());
+        let rect = state
+            .read_with(vcx, |s, _| s.last_panel_rect.get())
+            .unwrap();
+        assert!(rect.right() <= vp.width - px(MARGIN));
+        let trigger = state
+            .read_with(vcx, |s, _| s.trigger_bounds.get())
+            .expect("trigger measured");
+        assert!(
+            rect.bottom() <= trigger.top(),
+            "flipped panel sits above the trigger: {rect:?} vs {trigger:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn reduced_motion_opens_and_closes_instantaneously(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let _clock = freeze_clock();
+        let (view, vcx) = crate::testing::open_window(cx, |_, _| {
+            PopoverHost::new(Placement::BottomStart, point(px(100.0), px(60.0)))
+        });
+        let state = popover_state();
+        testing::assert_idle(vcx);
+
+        view.update(vcx, |v, cx| {
+            v.open = true;
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        testing::render_frame(vcx);
+        assert_eq!(
+            probe.requested(),
+            0,
+            "reduced motion must not request animation frames on open"
+        );
+        let rect = state
+            .read_with(vcx, |s, _| s.last_panel_rect.get())
+            .unwrap();
+        assert_eq!(rect.size.width, px(160.0));
+        testing::assert_idle(vcx);
+
+        view.update(vcx, |v, cx| {
+            v.open = false;
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        testing::render_frame(vcx);
+        assert_eq!(
+            probe.requested(),
+            0,
+            "reduced motion must not request animation frames on close"
+        );
+        assert!(!state.read_with(vcx, |s, _| s.morph.is_visible()));
+        testing::assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn escape_closes_and_restores_focus_when_inside_panel(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let outside_focus: Rc<Cell<Option<FocusHandle>>> = Rc::new(Cell::new(None));
+        let pop_open = Rc::new(Cell::new(false));
+        let t = Theme::dark();
+
+        struct FocusHost {
+            t: Theme,
+            open: Rc<Cell<bool>>,
+            outside: FocusHandle,
+        }
+        impl Render for FocusHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let open_flag = self.open.clone();
+                let open_now = open_flag.get();
+                let this = cx.entity();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("outside")
+                            .track_focus(&self.outside)
+                            .on_action(|_: &crate::FocusNext, window, _| window.focus_next())
+                            .tab_stop(true)
+                            .w(px(40.0))
+                            .h(px(24.0)),
+                    )
+                    .child(
+                        Popover::new("focus-pop", &self.t)
+                            .open(open_now)
+                            .on_dismiss(move |_, cx| {
+                                open_flag.set(false);
+                                this.update(cx, |_, cx| cx.notify());
+                            })
+                            .trigger(
+                                IconButton::new("focus-pop-trig", &self.t, Icon::Layout)
+                                    .on_click(|_, _, _| {}),
+                            )
+                            .child(
+                                Button::tonal("focus-pop-inner", &self.t, "Inside")
+                                    .on_click(|_, _, _| {})
+                                    .into_any_element(),
+                            ),
+                    )
+            }
+        }
+
+        let (view, vcx) = crate::testing::open_window(cx, {
+            let outside_focus = outside_focus.clone();
+            let pop_open = pop_open.clone();
+            move |_, cx| {
+                let h = cx.focus_handle();
+                outside_focus.set(Some(h.clone()));
+                FocusHost {
+                    t,
+                    open: pop_open,
+                    outside: h,
+                }
+            }
+        });
+
+        let outside = outside_focus.take().unwrap();
+        vcx.update(|window, _| window.focus(&outside));
+        assert!(crate::testing::is_focused(vcx, &outside));
+
+        // Open popover while `outside` has focus.
+        pop_open.set(true);
+        view.update(vcx, |_, cx| cx.notify());
+        testing::render_frame(vcx);
+
+        // Tab past trigger into the panel's inner button.
+        crate::testing::press(vcx, "tab tab");
+        assert!(
+            !crate::testing::is_focused(vcx, &outside),
+            "focus moved into the panel"
+        );
+
+        // Escape dismisses and restores focus to `outside`.
+        crate::testing::press(vcx, "escape");
+        assert!(!pop_open.get());
+        assert!(
+            crate::testing::is_focused(vcx, &outside),
+            "Esc should restore focus to the element focused before opening"
+        );
+    }
+
+    #[gpui::test]
+    fn narrow_viewport_opens_as_sheet_and_settles_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = crate::testing::open_window(cx, |_, _| {
+            let mut host = PopoverHost::new(Placement::BottomStart, point(px(20.0), px(20.0)));
+            host.sheet_when_narrow = true;
+            host
+        });
+        vcx.update(|window, _| {
+            window.resize(size(px(600.0), px(500.0)));
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        testing::assert_idle(vcx);
+
+        view.update(vcx, |v, cx| {
+            v.open = true;
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        testing::render_frame(vcx);
+        assert!(probe.requested() > 0, "sheet opening should request frames");
+
+        testing::settle(vcx);
+        testing::assert_idle(vcx);
+
+        let panel_bounds =
+            crate::testing::bounds_of(vcx, "test-pop-panel").expect("sheet panel bounds");
+        assert!(panel_bounds.bottom() <= px(500.0) + px(1.0));
+
+        view.update(vcx, |v, cx| {
+            v.open = false;
+            cx.notify();
+        });
+        testing::settle(vcx);
+        testing::assert_idle(vcx);
     }
 }

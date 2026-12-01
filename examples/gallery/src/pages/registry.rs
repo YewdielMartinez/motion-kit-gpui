@@ -230,6 +230,41 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .snippets(&["popover"])
     .on_open(components::popover::open),
+    PageDef::new("menu", Components, same("Menu"), components::menu::render)
+        .snippets(&["menu"])
+        .on_open(components::menu::open),
+    PageDef::new(
+        "context-menu",
+        Components,
+        ("Menú contextual", "ContextMenu"),
+        components::context_menu::render,
+    )
+    .aliases(&["contextmenu", "context_menu"])
+    .snippets(&["context-menu"]),
+    PageDef::new(
+        "dialog",
+        Components,
+        same("Dialog"),
+        components::dialog::render,
+    )
+    .snippets(&["dialog"])
+    .on_open(components::dialog::open),
+    PageDef::new(
+        "drawer",
+        Components,
+        same("Drawer"),
+        components::drawer::render,
+    )
+    .snippets(&["drawer"])
+    .on_open(components::drawer::open),
+    PageDef::new(
+        "toast",
+        Components,
+        same("Toast · Toaster"),
+        components::toast::render,
+    )
+    .snippets(&["toast"])
+    .on_open(components::toast::open),
     PageDef::new(
         "list",
         Components,
