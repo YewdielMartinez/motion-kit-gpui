@@ -20,3 +20,6 @@ mk_theme.workspace = true
 mk_icons.workspace = true
 mk_ui.workspace = true
 mk_panels.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

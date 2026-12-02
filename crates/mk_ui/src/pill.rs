@@ -45,6 +45,7 @@ pub struct Pill {
     disabled: bool,
     full_width: bool,
     focusable: bool,
+    passthrough: bool,
     tooltip: Option<SharedString>,
     on_click: Option<ClickFn>,
     children: Vec<AnyElement>,
@@ -64,6 +65,7 @@ impl Pill {
             disabled: false,
             full_width: false,
             focusable: true,
+            passthrough: false,
             tooltip: None,
             on_click: None,
             children: Vec::new(),
@@ -125,6 +127,12 @@ impl Pill {
     /// `on_click` (or disabled) is never focusable.
     pub fn focusable(mut self, focusable: bool) -> Self {
         self.focusable = focusable;
+        self
+    }
+
+    /// Do not occlude hitboxes behind this pill (e.g. inside a scrollable sidebar).
+    pub fn passthrough(mut self, on: bool) -> Self {
+        self.passthrough = on;
         self
     }
 
@@ -192,7 +200,7 @@ impl RenderOnce for Pill {
         let el = div()
             .id(id.clone())
             // Pills often live in the drag area of the titlebar: they must not be part of it.
-            .occlude()
+            .when(!self.passthrough, |d| d.occlude())
             .h(px(h))
             .flex_none()
             .when(self.full_width, |d| d.w_full().min_w(px(0.0)))

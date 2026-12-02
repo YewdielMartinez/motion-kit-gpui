@@ -1,11 +1,21 @@
 //! list page.
 
-use gpui::{AnyElement, Context, Window, div, prelude::*, px};
-use mk_ui::{Icon, ListRow, RowStatus, VirtualList};
+use std::time::Instant;
+
+use gpui::{AnyElement, Context, ScrollStrategy, Window, div, prelude::*, px};
+use mk_ui::motion;
+use mk_ui::{Button, ButtonSize, Icon, ListRow, RowStatus, VirtualList};
 
 use super::{ROWS, click, noop};
 use crate::app::Gallery;
 use crate::pages::P;
+
+#[derive(Default)]
+struct ListPageState {
+    extra_rows: usize,
+    enter_from: usize,
+    enter_started: Option<Instant>,
+}
 
 pub fn render(
     g: &mut Gallery,
@@ -14,8 +24,15 @@ pub fn render(
     _cx: &mut Context<Gallery>,
 ) -> AnyElement {
     let t = &p.t;
+    let c = t.colors;
     let l = p.l;
     let sel = g.demo.row_sel;
+    let (extra_rows, enter_from, enter_started) = {
+        let st = g.state::<ListPageState>();
+        (st.extra_rows, st.enter_from, st.enter_started)
+    };
+    let total = 10_000 + extra_rows;
+
     let card_w = 420.0_f32.min(p.width - 48.0);
     let rows = div()
         .w(px(card_w))
@@ -57,7 +74,7 @@ pub fn render(
         );
     let this = p.this.clone();
     let theme = *t;
-    let list = VirtualList::new("lr-virtual", 10_000, ListRow::HEIGHT, move |range, _, _| {
+    let list = VirtualList::new("lr-virtual", total, ListRow::HEIGHT, move |range, _, _| {
         range
             .map(|ix| {
                 let (es, en, sub, meta, st) = ROWS[ix % ROWS.len()];
@@ -78,13 +95,48 @@ pub fn render(
             .collect()
     })
     .track_scroll(g.demo.list_scroll.clone())
+    .enter_from(enter_from, enter_started)
     .h(px(ListRow::HEIGHT * 6.0));
+
+    let this_add = p.this.clone();
+    let add_btn = Button::tonal("lr-add-rows", t, p.tr("Añadir 5 filas", "Add 5 rows"))
+        .size(ButtonSize::Sm)
+        .on_click(move |_, _, cx| {
+            this_add.update(cx, |g, cx| {
+                let st = g.state::<ListPageState>();
+                let prev_len = 10_000 + st.extra_rows;
+                st.extra_rows += 5;
+                st.enter_from = prev_len;
+                st.enter_started = Some(motion::now());
+                g.demo
+                    .list_scroll
+                    .scroll_to_item(prev_len + 4, ScrollStrategy::Bottom);
+                cx.notify();
+            });
+        });
+
     let virt = div()
-        .w(px(card_w))
-        .p(px(6.0))
-        .rounded(px(14.0))
-        .bg(t.colors.bg)
-        .child(list);
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(12.0))
+        .child(
+            p.row(12.0).items_center().child(add_btn).child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(c.muted)
+                    .whitespace_nowrap()
+                    .child(format!("{total} {}", p.tr("filas", "rows"))),
+            ),
+        )
+        .child(
+            div()
+                .w(px(card_w))
+                .p(px(6.0))
+                .rounded(px(14.0))
+                .bg(t.colors.bg)
+                .child(list),
+        );
     p.section_page(
         p.tr(
             "ListRow es la fila de 44 px de listas, menús y paneles (título, subtítulo, metadato, estado). VirtualList pinta solo las filas visibles de listas de cualquier tamaño.",
@@ -94,7 +146,10 @@ pub fn render(
             p.example("ListRow", None, rows, Some("list-row")),
             p.example(
                 p.tr("VirtualList · 10 000 filas", "VirtualList · 10,000 rows"),
-                Some(p.tr("Desplázate y elige una fila: solo existen las que se ven.", "Scroll and pick a row: only the visible ones exist.")),
+                Some(p.tr(
+                    "Desplázate y elige una fila: solo existen las que se ven. Añadir 5 filas anima la entrada escalonada desde prev_len.",
+                    "Scroll and pick a row: only the visible ones exist. Adding 5 rows animates their staggered entrance from prev_len.",
+                )),
                 virt,
                 Some("virtual-list"),
             ),

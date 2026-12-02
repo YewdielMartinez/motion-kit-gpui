@@ -27,8 +27,21 @@ use crate::nav::Page;
 pub const FORCED_RINGS: &[&str] = &[
     "btn-focus",
     "act-focus",
+    "lb-focus",
+    "ns-focus",
+    "tb-focus-1",
+    "bc-focus-0",
+    "pg-focus-3",
+    "steps-next-focus",
+    "rs-handle-focus",
+    "sv-handle-focus",
+    "tv-focus",
+    "cb-copy-focus",
     "pill-focus",
     "ib-focus",
+    "cp-focus",
+    "sb-focus",
+    "bell-focus",
     "chip-focus",
     "seg-focus-1",
     "tabs-focus-1",
@@ -40,6 +53,10 @@ pub const FORCED_RINGS: &[&str] = &[
     "rc-focus-1",
     "fc-focus",
     "sel-focus-trigger",
+    "status-pill-focus",
+    "save-retry-focus",
+    "async-retry-focus",
+    "disc-focus",
 ];
 
 /// Paragraphs of the selectable text demo.

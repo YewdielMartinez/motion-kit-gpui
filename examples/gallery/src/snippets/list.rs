@@ -1,7 +1,9 @@
 //! Snippets of the `list` page (compile-checked; see `snippets/mod.rs`).
 
-use gpui::{px, prelude::*};
-use mk_theme::{Theme};
+use std::time::Instant;
+
+use gpui::{prelude::*, px};
+use mk_theme::Theme;
 use mk_ui::{ListRow, RowStatus, VirtualList};
 
 fn list_row(theme: &Theme) -> impl IntoElement {
@@ -16,10 +18,10 @@ fn list_row(theme: &Theme) -> impl IntoElement {
     // [/]
 }
 
-fn virtual_list(theme: &Theme) -> impl IntoElement {
+fn virtual_list(theme: &Theme, prev_len: usize, entered_at: Option<Instant>) -> impl IntoElement {
     // [virtual-list]
     let theme = *theme;
-    VirtualList::new("rows", 10_000, ListRow::HEIGHT, move |range, _, _| {
+    VirtualList::new("rows", prev_len + 5, ListRow::HEIGHT, move |range, _, _| {
         range
             .map(|ix| {
                 ListRow::new(("row", ix), &theme)
@@ -28,6 +30,7 @@ fn virtual_list(theme: &Theme) -> impl IntoElement {
             })
             .collect()
     })
+    .enter_from(prev_len, entered_at)
     .h(px(ListRow::HEIGHT * 5.0))
     // [/]
 }

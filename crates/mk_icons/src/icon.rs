@@ -1,190 +1,201 @@
-//! The pixel icon set: 16x16 grids of 1 px rects, tinted through `text_color`.
+//! UI icon set in two styles: 16 × 16 pixel-art (`IconSet::Pixel`) and 24 × 24 vector stroke
+//! (`IconSet::Stroke`), both tinted through `text_color`.
 
-use gpui::{Hsla, Svg, Transformation, prelude::*, px, radians, svg};
+use std::sync::atomic::{AtomicU8, Ordering};
 
-/// One icon of the embedded set (`assets/icons/<name>.svg`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon {
-    Terminal,
-    Files,
-    GitBranch,
-    Agents,
-    History,
-    Settings,
-    Plus,
-    ChevronDown,
-    ChevronRight,
-    Close,
-    Minimize,
-    Maximize,
-    Restore,
-    Check,
-    Alert,
-    Dots,
-    Layout,
-    Search,
-    Folder,
-    Snippet,
-    Task,
-    Procs,
-    Doctor,
-    FolderOpen,
-    Usage,
-    Review,
-    Attention,
-    Send,
-    Trash,
-    Edit,
-    Map,
-    FolderPlus,
-    FolderMinus,
-    Stop,
-    Copy,
-    Archive,
-    Star,
-    StarFilled,
-    Appearance,
-    Keyboard,
-    Plugin,
-    Info,
-    Delegate,
-    Update,
-    SidebarLeft,
-    Node,
-    ArrowUpRight,
-    Stage,
-    Unstage,
-    ArrowUp,
-    ArrowDown,
-    /// 10 px gutter marker of a review note (the other icons are 16 px).
-    Note,
+use gpui::{Hsla, Pixels, Svg, Transformation, prelude::*, px, radians, svg};
+
+/// Visual style of the UI icon set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IconSet {
+    /// 16 × 16 pixel-art grid of 1 px `<rect>`s (`assets/icons/<name>.svg`).
+    #[default]
+    Pixel,
+    /// 24 × 24 vector stroke icons (`assets/icons-stroke/<name>.svg`).
+    Stroke,
 }
 
-impl Icon {
-    /// Every icon, for galleries and tests.
-    pub const ALL: [Icon; 52] = [
-        Icon::Terminal,
-        Icon::Files,
-        Icon::GitBranch,
-        Icon::Agents,
-        Icon::History,
-        Icon::Settings,
-        Icon::Plus,
-        Icon::ChevronDown,
-        Icon::ChevronRight,
-        Icon::Close,
-        Icon::Minimize,
-        Icon::Maximize,
-        Icon::Restore,
-        Icon::Check,
-        Icon::Alert,
-        Icon::Dots,
-        Icon::Layout,
-        Icon::Search,
-        Icon::Folder,
-        Icon::Snippet,
-        Icon::Task,
-        Icon::Procs,
-        Icon::Doctor,
-        Icon::FolderOpen,
-        Icon::Usage,
-        Icon::Review,
-        Icon::Attention,
-        Icon::Send,
-        Icon::Trash,
-        Icon::Edit,
-        Icon::Map,
-        Icon::FolderPlus,
-        Icon::FolderMinus,
-        Icon::Stop,
-        Icon::Copy,
-        Icon::Archive,
-        Icon::Star,
-        Icon::StarFilled,
-        Icon::Appearance,
-        Icon::Keyboard,
-        Icon::Plugin,
-        Icon::Info,
-        Icon::Delegate,
-        Icon::Update,
-        Icon::SidebarLeft,
-        Icon::Node,
-        Icon::ArrowUpRight,
-        Icon::Stage,
-        Icon::Unstage,
-        Icon::ArrowUp,
-        Icon::ArrowDown,
-        Icon::Note,
-    ];
+static ICON_SET: AtomicU8 = AtomicU8::new(0);
 
-    /// File stem of the svg (`"git-branch"`).
-    pub const fn name(self) -> &'static str {
-        match self {
-            Icon::Terminal => "terminal",
-            Icon::Files => "files",
-            Icon::GitBranch => "git-branch",
-            Icon::Agents => "agents",
-            Icon::History => "history",
-            Icon::Settings => "settings",
-            Icon::Plus => "plus",
-            Icon::ChevronDown => "chevron-down",
-            Icon::ChevronRight => "chevron-right",
-            Icon::Close => "close",
-            Icon::Minimize => "minimize",
-            Icon::Maximize => "maximize",
-            Icon::Restore => "restore",
-            Icon::Check => "check",
-            Icon::Alert => "alert",
-            Icon::Dots => "dots",
-            Icon::Layout => "layout",
-            Icon::Search => "search",
-            Icon::Folder => "folder",
-            Icon::Snippet => "snippet",
-            Icon::Task => "task",
-            Icon::Procs => "procs",
-            Icon::Doctor => "doctor",
-            Icon::FolderOpen => "folder-open",
-            Icon::Usage => "usage",
-            Icon::Review => "review",
-            Icon::Attention => "attention",
-            Icon::Send => "send",
-            Icon::Trash => "trash",
-            Icon::Edit => "edit",
-            Icon::Map => "map",
-            Icon::FolderPlus => "folder-plus",
-            Icon::FolderMinus => "folder-minus",
-            Icon::Stop => "stop",
-            Icon::Copy => "copy",
-            Icon::Archive => "archive",
-            Icon::Star => "star",
-            Icon::StarFilled => "star-filled",
-            Icon::Appearance => "appearance",
-            Icon::Keyboard => "keyboard",
-            Icon::Plugin => "plugin",
-            Icon::Info => "info",
-            Icon::Delegate => "delegate",
-            Icon::Update => "update",
-            Icon::SidebarLeft => "sidebar-left",
-            Icon::Node => "node",
-            Icon::ArrowUpRight => "arrow-up-right",
-            Icon::Stage => "stage",
-            Icon::Unstage => "unstage",
-            Icon::ArrowUp => "arrow-up",
-            Icon::ArrowDown => "arrow-down",
-            Icon::Note => "note",
+/// Returns the global default [`IconSet`] used by [`icon`] and [`icon_rotated`].
+pub fn icon_set() -> IconSet {
+    match ICON_SET.load(Ordering::Relaxed) {
+        1 => IconSet::Stroke,
+        _ => IconSet::Pixel,
+    }
+}
+
+/// Sets the global default [`IconSet`] used by [`icon`] and [`icon_rotated`].
+pub fn set_icon_set(set: IconSet) {
+    let val = match set {
+        IconSet::Pixel => 0,
+        IconSet::Stroke => 1,
+    };
+    ICON_SET.store(val, Ordering::Relaxed);
+}
+
+/// Logical size accepted by [`icon_in`] and [`icon_rotated_in`] (`f32` or [`Pixels`]).
+pub trait IconSize {
+    fn into_pixels(self) -> Pixels;
+}
+
+impl IconSize for f32 {
+    #[inline]
+    fn into_pixels(self) -> Pixels {
+        px(self)
+    }
+}
+
+impl IconSize for Pixels {
+    #[inline]
+    fn into_pixels(self) -> Pixels {
+        self
+    }
+}
+
+macro_rules! define_icons {
+    ($($variant:ident => $stem:literal),* $(,)?) => {
+        /// One icon of the embedded set (`assets/icons/<name>.svg` and `assets/icons-stroke/<name>.svg`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Icon {
+            $($variant,)*
         }
-    }
 
-    /// Asset path served by [`crate::Assets`].
-    pub fn path(self) -> String {
-        format!("icons/{}.svg", self.name())
-    }
+        impl Icon {
+            /// Every icon, for galleries and tests.
+            pub const ALL: [Icon; 95] = [
+                $(Icon::$variant,)*
+            ];
+
+            /// File stem of the svg (`"git-branch"`).
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Icon::$variant => $stem,)*
+                }
+            }
+
+            /// Asset path served by [`crate::Assets`] for `set`.
+            pub const fn path_in(self, set: IconSet) -> &'static str {
+                match set {
+                    IconSet::Pixel => match self {
+                        $(Icon::$variant => concat!("icons/", $stem, ".svg"),)*
+                    },
+                    IconSet::Stroke => match self {
+                        $(Icon::$variant => concat!("icons-stroke/", $stem, ".svg"),)*
+                    },
+                }
+            }
+
+            /// Asset path served by [`crate::Assets`] (pixel set, for compatibility).
+            pub fn path(self) -> String {
+                self.path_in(IconSet::Pixel).to_owned()
+            }
+        }
+    };
+}
+
+define_icons! {
+    Terminal => "terminal",
+    Files => "files",
+    GitBranch => "git-branch",
+    Agents => "agents",
+    History => "history",
+    Settings => "settings",
+    Plus => "plus",
+    ChevronDown => "chevron-down",
+    ChevronRight => "chevron-right",
+    Close => "close",
+    Minimize => "minimize",
+    Maximize => "maximize",
+    Restore => "restore",
+    Check => "check",
+    Alert => "alert",
+    Dots => "dots",
+    Layout => "layout",
+    Search => "search",
+    Folder => "folder",
+    Snippet => "snippet",
+    Task => "task",
+    Procs => "procs",
+    Doctor => "doctor",
+    FolderOpen => "folder-open",
+    Usage => "usage",
+    Review => "review",
+    Attention => "attention",
+    Send => "send",
+    Trash => "trash",
+    Edit => "edit",
+    Map => "map",
+    FolderPlus => "folder-plus",
+    FolderMinus => "folder-minus",
+    Stop => "stop",
+    Copy => "copy",
+    Archive => "archive",
+    Star => "star",
+    StarFilled => "star-filled",
+    Appearance => "appearance",
+    Keyboard => "keyboard",
+    Plugin => "plugin",
+    Info => "info",
+    Delegate => "delegate",
+    Update => "update",
+    SidebarLeft => "sidebar-left",
+    Node => "node",
+    ArrowUpRight => "arrow-up-right",
+    Stage => "stage",
+    Unstage => "unstage",
+    ArrowUp => "arrow-up",
+    ArrowDown => "arrow-down",
+    Note => "note",
+    ToTop => "to-top",
+    Grip => "grip",
+    Mic => "mic",
+    Sparkle => "sparkle",
+    CheckCircle => "check-circle",
+    Tune => "tune",
+    Sun => "sun",
+    Moon => "moon",
+    Calendar => "calendar",
+    Bell => "bell",
+    Heart => "heart",
+    HeartFilled => "heart-filled",
+    Home => "home",
+    Mail => "mail",
+    Chat => "chat",
+    Reply => "reply",
+    Link => "link",
+    Download => "download",
+    Upload => "upload",
+    Share => "share",
+    Play => "play",
+    Volume => "volume",
+    VolumeMute => "volume-mute",
+    Waveform => "waveform",
+    Image => "image",
+    Lock => "lock",
+    Pin => "pin",
+    Logout => "logout",
+    User => "user",
+    Users => "users",
+    Grid => "grid",
+    Layers => "layers",
+    Bolt => "bolt",
+    Flag => "flag",
+    Tag => "tag",
+    Block => "block",
+    Help => "help",
+    ZoomIn => "zoom-in",
+    ZoomOut => "zoom-out",
+    Sort => "sort",
+    List => "list",
+    Expand => "expand",
+    Shrink => "shrink",
 }
 
 /// A clockwise quarter-turn rotation applied in code, so `chevron-up` / `chevron-left` come from
 /// `chevron-down` / `chevron-right` without new SVG files (the kit contract: no new
 /// SVGs). The rotation is around the icon center and affects painting only, not layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Rotation {
     #[default]
     None,
@@ -224,35 +235,56 @@ impl Icon {
 }
 
 /// An [`Icon`] plus a [`Rotation`]: `Icon::ChevronDown.rotate(Rotation::Deg180)` is chevron-up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RotatedIcon {
     pub icon: Icon,
     pub rotation: Rotation,
 }
 
 impl RotatedIcon {
-    /// Draws it at `size` logical px in `color`, like [`icon`].
+    /// Draws it at `size` logical px in `color`, using the active [`icon_set`].
     pub fn svg(self, size: f32, color: impl Into<Hsla>) -> Svg {
         icon_rotated(self.icon, self.rotation, size, color)
     }
+
+    /// Draws it at `size` in `color` using an explicit [`IconSet`].
+    pub fn svg_in(self, set: IconSet, size: impl IconSize, color: impl Into<Hsla>) -> Svg {
+        icon_rotated_in(set, self.icon, size, color, self.rotation)
+    }
 }
 
-/// [`icon`] turned by `rotation`.
+/// An embedded icon from `set` drawn at `size` in `color`.
+pub fn icon_in(set: IconSet, kind: Icon, size: impl IconSize, color: impl Into<Hsla>) -> Svg {
+    svg()
+        .path(kind.path_in(set))
+        .flex_none()
+        .size(size.into_pixels())
+        .text_color(color)
+}
+
+/// [`icon_in`] turned by `rotation`.
+pub fn icon_rotated_in(
+    set: IconSet,
+    kind: Icon,
+    size: impl IconSize,
+    color: impl Into<Hsla>,
+    rotation: Rotation,
+) -> Svg {
+    rotation.apply(icon_in(set, kind, size, color))
+}
+
+/// [`icon`] turned by `rotation`, using the active [`icon_set`].
 pub fn icon_rotated(icon_: Icon, rotation: Rotation, size: f32, color: impl Into<Hsla>) -> Svg {
-    rotation.apply(icon(icon_, size, color))
+    icon_rotated_in(icon_set(), icon_, size, color, rotation)
 }
 
-/// An embedded icon drawn at `size` logical px in `color`.
+/// An embedded icon drawn at `size` logical px in `color`, using the active [`icon_set`].
 ///
 /// ```ignore
 /// mk_icons::icon(Icon::Terminal, 16.0, theme.colors.muted)
 /// ```
 pub fn icon(icon: Icon, size: f32, color: impl Into<Hsla>) -> Svg {
-    svg()
-        .path(icon.path())
-        .flex_none()
-        .size(px(size))
-        .text_color(color)
+    icon_in(icon_set(), icon, size, color)
 }
 
 /// Any 16 px svg served by the app's `AssetSource` (a brand mark, for example), drawn like [`icon`].
@@ -266,6 +298,35 @@ pub fn icon_at(path: impl Into<gpui::SharedString>, size: f32, color: impl Into<
         .flex_none()
         .size(px(size))
         .text_color(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_in_resolves_both_sets() {
+        assert_eq!(
+            Icon::GitBranch.path_in(IconSet::Pixel),
+            "icons/git-branch.svg"
+        );
+        assert_eq!(
+            Icon::GitBranch.path_in(IconSet::Stroke),
+            "icons-stroke/git-branch.svg"
+        );
+        assert_eq!(Icon::GitBranch.path(), "icons/git-branch.svg");
+    }
+
+    #[test]
+    fn icon_set_roundtrip_and_default() {
+        assert_eq!(IconSet::default(), IconSet::Pixel);
+        let prev = icon_set();
+        set_icon_set(IconSet::Stroke);
+        assert_eq!(icon_set(), IconSet::Stroke);
+        set_icon_set(IconSet::Pixel);
+        assert_eq!(icon_set(), IconSet::Pixel);
+        set_icon_set(prev);
+    }
 }
 
 #[cfg(test)]

@@ -148,6 +148,13 @@ pub static REGISTRY: &[PageDef] = &[
         components::action_button::render,
     )
     .snippets(&["action-button"]),
+    PageDef::new(
+        "loading-button",
+        Components,
+        same("LoadingButton"),
+        components::loading_button::render,
+    )
+    .snippets(&["loading-button"]),
     PageDef::new("pill", Components, same("Pill"), components::pill::render)
         .snippets(&["pill-tabs", "pill-nav"]),
     PageDef::new(
@@ -184,6 +191,14 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .aliases(&["range-slider"])
     .snippets(&["slider", "range-slider"]),
+    PageDef::new(
+        "number-stepper",
+        Components,
+        same("NumberStepper"),
+        components::number_stepper::render,
+    )
+    .aliases(&["quantity", "stepper-number"])
+    .snippets(&["number-stepper"]),
     PageDef::new(
         "swatch",
         Components,
@@ -242,6 +257,15 @@ pub static REGISTRY: &[PageDef] = &[
     .aliases(&["contextmenu", "context_menu"])
     .snippets(&["context-menu"]),
     PageDef::new(
+        "command-palette",
+        Components,
+        same("CommandPalette"),
+        components::command_palette::render,
+    )
+    .aliases(&["command-search", "palette"])
+    .snippets(&["command-palette"])
+    .on_open(components::command_palette::open),
+    PageDef::new(
         "dialog",
         Components,
         same("Dialog"),
@@ -294,12 +318,207 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .snippets(&["meter"]),
     PageDef::new(
+        "progress",
+        Components,
+        same("Progress"),
+        components::progress::render,
+    )
+    .snippets(&["progress"]),
+    PageDef::new(
+        "skeleton",
+        Components,
+        same("Skeleton"),
+        components::skeleton::render,
+    )
+    .snippets(&["skeleton"]),
+    PageDef::new(
         "status",
         Components,
-        same("StatusGlyph · Spinner"),
+        same("StatusDot · StatusPill · Spinner"),
         components::status::render,
     )
-    .snippets(&["status"]),
+    .aliases(&["status-dot", "status-pill"])
+    .snippets(&["status", "status-pill"]),
+    PageDef::new(
+        "save-status",
+        Components,
+        same("SaveStatus"),
+        components::save_status::render,
+    )
+    .aliases(&["savestatus"])
+    .snippets(&["save-status"]),
+    PageDef::new(
+        "async-state",
+        Components,
+        same("AsyncState"),
+        components::async_state::render,
+    )
+    .aliases(&["asyncstate"])
+    .snippets(&["async-state"]),
+    PageDef::new(
+        "fade-in",
+        Components,
+        same("FadeIn"),
+        components::fade_in::render,
+    )
+    .aliases(&["fadein", "fade-content"])
+    .snippets(&["fade-in"]),
+    PageDef::new(
+        "copy-button",
+        Components,
+        same("AnimatedCheck · CopyButton"),
+        components::copy_button::render,
+    )
+    .aliases(&["animated-check", "copy"])
+    .snippets(&["copy-button"]),
+    PageDef::new(
+        "disclosure",
+        Components,
+        same("Disclosure · Accordion"),
+        components::disclosure::render,
+    )
+    .aliases(&["accordion", "details"])
+    .snippets(&["disclosure"]),
+    PageDef::new(
+        "sidebar-toggle",
+        Components,
+        same("SidebarToggle"),
+        components::sidebar_toggle::render,
+    )
+    .aliases(&["burger"])
+    .snippets(&["sidebar-toggle"]),
+    PageDef::new(
+        "notification-bell",
+        Components,
+        same("NotificationBell"),
+        components::notification_bell::render,
+    )
+    .aliases(&["bell", "notifications"])
+    .snippets(&["notification-bell"]),
+    PageDef::new(
+        "toolbar",
+        Components,
+        same("Toolbar"),
+        components::toolbar::render,
+    )
+    .aliases(&["slime-toolbar"])
+    .snippets(&["toolbar"]),
+    PageDef::new(
+        "breadcrumb",
+        Components,
+        same("Breadcrumb"),
+        components::breadcrumb::render,
+    )
+    .snippets(&["breadcrumb"]),
+    PageDef::new(
+        "scroll-area",
+        Components,
+        same("ScrollArea"),
+        components::scroll_area::render,
+    )
+    .aliases(&["scrollarea", "scrollbar"])
+    .snippets(&["scroll-area"]),
+    PageDef::new(
+        "resizable",
+        Components,
+        same("Resizable"),
+        components::resizable::render,
+    )
+    .aliases(&["resizable-panel"])
+    .snippets(&["resizable"]),
+    PageDef::new(
+        "split-view",
+        Components,
+        same("SplitView"),
+        components::split_view::render,
+    )
+    .aliases(&["splitview"])
+    .snippets(&["split-view"]),
+    PageDef::new(
+        "pagination",
+        Components,
+        same("Pagination"),
+        components::pagination::render,
+    )
+    .snippets(&["pagination"]),
+    PageDef::new(
+        "steps",
+        Components,
+        same("StepIndicator · Steps"),
+        components::steps::render,
+    )
+    .aliases(&["stepper", "step-indicator"])
+    .snippets(&["steps"]),
+    PageDef::new(
+        "tree-view",
+        Components,
+        same("TreeView"),
+        components::tree_view::render,
+    )
+    .aliases(&["treeview", "tree"])
+    .snippets(&["tree-view"]),
+    PageDef::new(
+        "file-explorer",
+        Components,
+        same("FileExplorer"),
+        components::file_explorer::render,
+    )
+    .aliases(&["fileexplorer", "explorer"])
+    .snippets(&["file-explorer"]),
+    PageDef::new(
+        "json-viewer",
+        Components,
+        same("JsonViewer"),
+        components::json_viewer::render,
+    )
+    .aliases(&["jsonviewer", "json"])
+    .snippets(&["json-viewer"]),
+    PageDef::new(
+        "code-block",
+        Components,
+        same("CodeBlock"),
+        components::code_block::render,
+    )
+    .aliases(&["codeblock", "code"])
+    .snippets(&["code-block"]),
+    PageDef::new(
+        "timeline",
+        Components,
+        same("Timeline"),
+        components::timeline::render,
+    )
+    .snippets(&["timeline"]),
+    PageDef::new(
+        "activity-feed",
+        Components,
+        same("ActivityFeed"),
+        components::activity_feed::render,
+    )
+    .aliases(&["activityfeed", "activity"])
+    .snippets(&["activity-feed"]),
+    PageDef::new(
+        "heatmap",
+        Components,
+        same("Heatmap"),
+        components::heatmap::render,
+    )
+    .aliases(&["heatmap-chart"])
+    .snippets(&["heatmap"]),
+    PageDef::new(
+        "sparkline",
+        Components,
+        same("Sparkline"),
+        components::sparkline::render,
+    )
+    .snippets(&["sparkline"]),
+    PageDef::new(
+        "stat-card",
+        Components,
+        same("StatCard"),
+        components::stat_card::render,
+    )
+    .aliases(&["statcard", "kpi"])
+    .snippets(&["stat-card"]),
     PageDef::new(
         "empty-state",
         Components,

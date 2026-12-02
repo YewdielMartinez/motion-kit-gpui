@@ -1,0 +1,772 @@
+//! Bounded page selector (`Pagination`) with `30×30 px` rounded buttons, ellipsis compression,
+//! optional edge (first/last) and compact (`"3 / 12"`) modes, `press_squash`, and full keyboard
+//! navigation (`Tab`, `Enter`/`Space`, `ArrowLeft`/`ArrowRight`/`Home`/`End`).
+
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, Div, ElementId, FontWeight, IntoElement, KeyDownEvent, ParentElement,
+    RenderOnce, Rgba, SharedString, Stateful, Styled, Window, div, prelude::*, px,
+};
+use mk_icons::{Icon, Rotation, icon_rotated};
+use mk_theme::Theme;
+
+use crate::button::{finalize_button, is_squashing, press_state};
+use crate::focus;
+use crate::layout_probe::{BoxKind, mark};
+use crate::motion::{self, Interaction};
+
+type ChangeFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
+
+const BTN_SIZE: f32 = 30.0;
+const BTN_RADIUS: f32 = 8.0;
+const ICON_SIZE: f32 = 14.0;
+
+/// One slot in the page list returned by [`pagination_items`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageSlot {
+    /// A 1-indexed page number.
+    Page(usize),
+    /// Collapsed gap of two or more omitted pages (`…`).
+    Ellipsis,
+}
+
+/// Computes the 1-indexed sequence of [`PageSlot`]s for `page` out of `total` with `siblings`
+/// neighbors around `page`.
+///
+/// Always includes page `1`, `total`, and `page ± siblings` (clamped). If `total == 0`, returns
+/// `[PageSlot::Page(1)]`. Gaps of 2 or more omitted pages become [`PageSlot::Ellipsis`]; a single
+/// omitted intermediate page (such as `2` between `1` and `3`) is shown directly as a number.
+///
+/// ```
+/// use mk_ui::pagination::{PageSlot, pagination_items};
+///
+/// assert_eq!(
+///     pagination_items(1, 5, 1),
+///     vec![PageSlot::Page(1), PageSlot::Page(2), PageSlot::Ellipsis, PageSlot::Page(5)]
+/// );
+/// assert_eq!(
+///     pagination_items(4, 12, 1),
+///     vec![
+///         PageSlot::Page(1),
+///         PageSlot::Page(2),
+///         PageSlot::Page(3),
+///         PageSlot::Page(4),
+///         PageSlot::Page(5),
+///         PageSlot::Ellipsis,
+///         PageSlot::Page(12),
+///     ]
+/// );
+/// ```
+pub fn pagination_items(page: usize, total: usize, siblings: usize) -> Vec<PageSlot> {
+    if total == 0 {
+        return vec![PageSlot::Page(1)];
+    }
+    let page = page.clamp(1, total);
+    if total == 1 {
+        return vec![PageSlot::Page(1)];
+    }
+
+    let left = page.saturating_sub(siblings).max(1);
+    let right = page.saturating_add(siblings).min(total);
+
+    let mut out = Vec::with_capacity(siblings.saturating_mul(2).saturating_add(5).min(total));
+    out.push(PageSlot::Page(1));
+    let mut last = 1usize;
+
+    let win_start = left.max(2);
+    if win_start <= right {
+        if win_start - last == 2 {
+            out.push(PageSlot::Page(last + 1));
+        } else if win_start - last > 2 {
+            out.push(PageSlot::Ellipsis);
+        }
+        for n in win_start..=right {
+            out.push(PageSlot::Page(n));
+        }
+        last = right;
+    }
+
+    if total > last {
+        if total - last == 2 {
+            out.push(PageSlot::Page(last + 1));
+        } else if total - last > 2 {
+            out.push(PageSlot::Ellipsis);
+        }
+        out.push(PageSlot::Page(total));
+    }
+
+    out
+}
+
+fn child_id(parent: &ElementId, suffix: &str) -> ElementId {
+    ElementId::from(SharedString::from(format!("{parent}-{suffix}")))
+}
+
+fn page_button_id(parent: &ElementId, page: usize) -> ElementId {
+    ElementId::from(SharedString::from(format!("{parent}-{page}")))
+}
+
+/// Stateless pagination bar with `30×30 px` rounded buttons, active highlight (`selected_fill`),
+/// `press_squash`, keyboard focus rings, and optional edge/compact layouts.
+///
+/// Button IDs follow `{id}-first`, `{id}-prev`, `{id}-{page}`, `{id}-next`, and `{id}-last`.
+///
+/// ```ignore
+/// let entity = cx.entity();
+/// Pagination::new("results-pages", &theme, page, 20)
+///     .siblings(1)
+///     .show_edges(true)
+///     .on_change(move |next, _, cx| {
+///         entity.update(cx, |this, cx| {
+///             this.page = next;
+///             cx.notify();
+///         });
+///     })
+/// ```
+#[derive(IntoElement)]
+pub struct Pagination {
+    id: ElementId,
+    theme: Theme,
+    page: usize,
+    total: usize,
+    siblings: usize,
+    show_edges: bool,
+    compact: bool,
+    disabled: bool,
+    focusable: bool,
+    on_change: Option<ChangeFn>,
+}
+
+impl Pagination {
+    /// Creates a [`Pagination`] bar for `page` (1-indexed, clamped) out of `total` (at least 1).
+    pub fn new(id: impl Into<ElementId>, theme: &Theme, page: usize, total: usize) -> Self {
+        Self {
+            id: id.into(),
+            theme: *theme,
+            page,
+            total,
+            siblings: 1,
+            show_edges: false,
+            compact: false,
+            disabled: false,
+            focusable: true,
+            on_change: None,
+        }
+    }
+
+    /// Number of neighbor pages shown on each side of the active page (default `1`).
+    #[must_use]
+    pub fn siblings(mut self, siblings: usize) -> Self {
+        self.siblings = siblings;
+        self
+    }
+
+    /// Adds first-page and last-page icon buttons outside previous/next (default `false`).
+    #[must_use]
+    pub fn show_edges(mut self, show_edges: bool) -> Self {
+        self.show_edges = show_edges;
+        self
+    }
+
+    /// Compact mode: shows `"{page} / {total}"` between previous and next instead of page slots
+    /// (default `false`).
+    #[must_use]
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    /// Dimmed (`DISABLED_OPACITY`), inert, and not focusable.
+    #[must_use]
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Keyboard focus (tab stop + ring per enabled button); on by default.
+    #[must_use]
+    pub fn focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
+    }
+
+    /// Callback invoked with the new 1-indexed page when changed via click or keyboard.
+    #[must_use]
+    pub fn on_change(mut self, f: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(f));
+        self
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pg_button(
+    btn_id: ElementId,
+    content: AnyElement,
+    square: bool,
+    bg: Rgba,
+    fg: Rgba,
+    parent_disabled: bool,
+    btn_enabled: bool,
+    focusable: bool,
+    ring_color: Rgba,
+    target_page: Option<usize>,
+    on_change: Option<ChangeFn>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let hover_bg = motion::state_layer(fg, bg, Interaction::Hover);
+    let press_bg = motion::state_layer(fg, bg, Interaction::Press);
+    let ps_entity = press_state(window, cx, &btn_id);
+    let ps_val = *ps_entity.read(cx);
+    let squashing = is_squashing(ps_val, btn_enabled);
+    let focus = (btn_enabled && focusable).then(|| focus::handle(window, cx, &btn_id));
+
+    let mut el: Stateful<Div> = div()
+        .id(btn_id.clone())
+        .occlude()
+        .flex_none()
+        .when(squashing.is_some(), |d| d.size_full())
+        .when(squashing.is_none(), |d| {
+            if square {
+                d.size(px(BTN_SIZE))
+            } else {
+                d.min_w(px(BTN_SIZE)).h(px(BTN_SIZE)).px(px(6.0))
+            }
+        })
+        .rounded(px(BTN_RADIUS))
+        .bg(bg)
+        .text_color(fg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(!parent_disabled && !btn_enabled, |d| {
+            d.opacity(crate::DISABLED_OPACITY)
+        })
+        .when(btn_enabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(press_bg))
+        })
+        .child(content);
+
+    if btn_enabled
+        && let Some(next) = target_page
+        && let Some(cb) = on_change
+    {
+        el = el.on_click(move |_, window, cx| cb(next, window, cx));
+    }
+
+    finalize_button(
+        el,
+        &btn_id,
+        focus,
+        BTN_RADIUS,
+        ring_color,
+        btn_enabled,
+        ps_entity,
+        ps_val,
+        squashing,
+        window,
+    )
+}
+
+impl RenderOnce for Pagination {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::ensure_init(cx);
+        let c = self.theme.colors;
+        let ty = self.theme.typography;
+        let ring = self.theme.focus_ring();
+        let selected_bg = self.theme.selected_fill();
+        let selected_fg = self.theme.on_selected();
+
+        let id = self.id.clone();
+        let total = self.total.max(1);
+        let page = self.page.clamp(1, total);
+
+        let enabled = !self.disabled;
+        let focusable = enabled && self.focusable;
+        let can_prev = enabled && page > 1;
+        let can_next = enabled && page < total;
+
+        let mut children: Vec<AnyElement> = Vec::new();
+
+        if self.show_edges {
+            children.push(pg_button(
+                child_id(&id, "first"),
+                icon_rotated(Icon::ToTop, Rotation::Deg270, ICON_SIZE, c.text).into_any_element(),
+                true,
+                c.surface_2,
+                c.text,
+                self.disabled,
+                can_prev,
+                focusable,
+                ring,
+                Some(1),
+                self.on_change.clone(),
+                window,
+                cx,
+            ));
+        }
+
+        children.push(pg_button(
+            child_id(&id, "prev"),
+            icon_rotated(Icon::ChevronRight, Rotation::Deg180, ICON_SIZE, c.text)
+                .into_any_element(),
+            true,
+            c.surface_2,
+            c.text,
+            self.disabled,
+            can_prev,
+            focusable,
+            ring,
+            Some(page.saturating_sub(1).max(1)),
+            self.on_change.clone(),
+            window,
+            cx,
+        ));
+
+        if self.compact {
+            children.push(
+                div()
+                    .h(px(BTN_SIZE))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(ty.ui_size_sm))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.text)
+                    .whitespace_nowrap()
+                    .child(format!("{page} / {total}"))
+                    .into_any_element(),
+            );
+        } else {
+            for slot in pagination_items(page, total, self.siblings) {
+                match slot {
+                    PageSlot::Page(n) => {
+                        let active = n == page;
+                        let (bg, fg) = if active {
+                            (selected_bg, selected_fg)
+                        } else {
+                            (c.surface_2, c.text)
+                        };
+                        let label = div()
+                            .text_size(px(ty.ui_size_sm))
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .child(n.to_string())
+                            .into_any_element();
+                        children.push(pg_button(
+                            page_button_id(&id, n),
+                            label,
+                            false,
+                            bg,
+                            fg,
+                            self.disabled,
+                            enabled,
+                            focusable,
+                            ring,
+                            (!active).then_some(n),
+                            self.on_change.clone(),
+                            window,
+                            cx,
+                        ));
+                    }
+                    PageSlot::Ellipsis => {
+                        children.push(
+                            div()
+                                .min_w(px(20.0))
+                                .h(px(BTN_SIZE))
+                                .px(px(2.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(ty.ui_size_sm))
+                                .text_color(c.muted)
+                                .whitespace_nowrap()
+                                .child("…")
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+        }
+
+        children.push(pg_button(
+            child_id(&id, "next"),
+            icon_rotated(Icon::ChevronRight, Rotation::None, ICON_SIZE, c.text).into_any_element(),
+            true,
+            c.surface_2,
+            c.text,
+            self.disabled,
+            can_next,
+            focusable,
+            ring,
+            Some(page.saturating_add(1).min(total)),
+            self.on_change.clone(),
+            window,
+            cx,
+        ));
+
+        if self.show_edges {
+            children.push(pg_button(
+                child_id(&id, "last"),
+                icon_rotated(Icon::ToTop, Rotation::Deg90, ICON_SIZE, c.text).into_any_element(),
+                true,
+                c.surface_2,
+                c.text,
+                self.disabled,
+                can_next,
+                focusable,
+                ring,
+                Some(total),
+                self.on_change.clone(),
+                window,
+                cx,
+            ));
+        }
+
+        let mut root = div()
+            .id(id.clone())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .font_family(ty.ui_family)
+            .when(self.disabled, |d| d.opacity(crate::DISABLED_OPACITY))
+            .children(children);
+
+        if enabled {
+            let track_page_focus = !self.compact && focusable;
+            let left_handle = (track_page_focus && page > 1)
+                .then(|| focus::handle(window, cx, &page_button_id(&id, page - 1)));
+            let right_handle = (track_page_focus && page < total)
+                .then(|| focus::handle(window, cx, &page_button_id(&id, page + 1)));
+            let home_handle = (track_page_focus && page > 1)
+                .then(|| focus::handle(window, cx, &page_button_id(&id, 1)));
+            let end_handle = (track_page_focus && page < total)
+                .then(|| focus::handle(window, cx, &page_button_id(&id, total)));
+            let on_change = self.on_change;
+
+            root = root.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                let m = ev.keystroke.modifiers;
+                if m.control || m.alt || m.platform || m.function {
+                    return;
+                }
+                let (next, target_focus) = match ev.keystroke.key.as_str() {
+                    "left" => (Some(page.saturating_sub(1).max(1)), left_handle.as_ref()),
+                    "right" => (
+                        Some(page.saturating_add(1).min(total)),
+                        right_handle.as_ref(),
+                    ),
+                    "home" => (Some(1), home_handle.as_ref()),
+                    "end" => (Some(total), end_handle.as_ref()),
+                    _ => (None, None),
+                };
+                if let Some(next) = next {
+                    cx.stop_propagation();
+                    if next != page {
+                        if let Some(handle) = target_focus {
+                            window.focus(handle);
+                        }
+                        if let Some(cb) = &on_change {
+                            cb(next, window, cx);
+                        }
+                    }
+                }
+            });
+        }
+
+        mark(root, BoxKind::Widget, page.to_string(), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, Render, TestAppContext};
+
+    use super::*;
+    use crate::layout_audit::{audit_scene, check_texts, measure};
+    use crate::motion::testing::{
+        FrameProbe, assert_idle, freeze_clock, reduced_motion_override, render_frame, settle,
+    };
+    use crate::testing::{bounds_of, click_id, open_window, press};
+
+    fn pages(slots: Vec<PageSlot>) -> Vec<Option<usize>> {
+        slots
+            .into_iter()
+            .map(|s| match s {
+                PageSlot::Page(n) => Some(n),
+                PageSlot::Ellipsis => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pagination_items_few_pages_and_zero_total() {
+        assert_eq!(pagination_items(1, 0, 1), vec![PageSlot::Page(1)]);
+        assert_eq!(pagination_items(1, 1, 1), vec![PageSlot::Page(1)]);
+        assert_eq!(
+            pages(pagination_items(1, 3, 1)),
+            vec![Some(1), Some(2), Some(3)]
+        );
+        // Missing only `3` between `2` and `4` -> shows `3` directly instead of `…`.
+        assert_eq!(
+            pages(pagination_items(1, 4, 1)),
+            vec![Some(1), Some(2), Some(3), Some(4)]
+        );
+        assert_eq!(
+            pages(pagination_items(1, 5, 1)),
+            vec![Some(1), Some(2), None, Some(5)]
+        );
+    }
+
+    #[test]
+    fn pagination_items_start_middle_end_no_single_digit_ellipsis() {
+        assert_eq!(
+            pages(pagination_items(1, 12, 1)),
+            vec![Some(1), Some(2), None, Some(12)]
+        );
+        // Page 4 with sibling=1 reaches 3: only `2` is between 1 and 3 -> no ellipsis.
+        assert_eq!(
+            pages(pagination_items(4, 12, 1)),
+            vec![Some(1), Some(2), Some(3), Some(4), Some(5), None, Some(12)]
+        );
+        // Middle: both sides have >= 2 hidden pages -> two ellipses.
+        assert_eq!(
+            pages(pagination_items(6, 12, 1)),
+            vec![Some(1), None, Some(5), Some(6), Some(7), None, Some(12)]
+        );
+        // Page 9 with sibling=1 reaches 10: only `11` is between 10 and 12 -> no ellipsis.
+        assert_eq!(
+            pages(pagination_items(9, 12, 1)),
+            vec![
+                Some(1),
+                None,
+                Some(8),
+                Some(9),
+                Some(10),
+                Some(11),
+                Some(12)
+            ]
+        );
+        assert_eq!(
+            pages(pagination_items(12, 12, 1)),
+            vec![Some(1), None, Some(11), Some(12)]
+        );
+        // Zero siblings still avoids single-digit ellipsis.
+        assert_eq!(
+            pages(pagination_items(3, 5, 0)),
+            vec![Some(1), Some(2), Some(3), Some(4), Some(5)]
+        );
+        assert_eq!(
+            pages(pagination_items(5, 12, 0)),
+            vec![Some(1), None, Some(5), None, Some(12)]
+        );
+        // Clamping out-of-range page and large siblings.
+        assert_eq!(
+            pages(pagination_items(0, 10, 1)),
+            vec![Some(1), Some(2), None, Some(10)]
+        );
+        assert_eq!(
+            pages(pagination_items(99, 10, 1)),
+            vec![Some(1), None, Some(9), Some(10)]
+        );
+        assert_eq!(
+            pages(pagination_items(5, 6, usize::MAX)),
+            vec![Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)]
+        );
+    }
+
+    struct Host {
+        theme: Theme,
+        page: usize,
+        total: usize,
+        siblings: usize,
+        show_edges: bool,
+        compact: bool,
+        disabled: bool,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            let pg = Pagination::new("pg-main", &self.theme, self.page, self.total)
+                .siblings(self.siblings)
+                .show_edges(self.show_edges)
+                .compact(self.compact)
+                .disabled(self.disabled)
+                .on_change(move |next, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.page = next;
+                        cx.notify();
+                    });
+                });
+
+            mark(
+                div().w(px(560.0)).p(px(16.0)).flex().flex_row().child(pg),
+                BoxKind::Region,
+                "root",
+                false,
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn clicks_navigate_pages_edges_and_respect_bounds(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::dark(),
+            page: 1,
+            total: 12,
+            siblings: 1,
+            show_edges: true,
+            compact: false,
+            disabled: false,
+        });
+        assert_idle(vcx);
+
+        let b1 = bounds_of(vcx, "pg-main-1").expect("page 1 bounds");
+        assert!((f32::from(b1.size.width) - 30.0).abs() < 0.5);
+        assert!((f32::from(b1.size.height) - 30.0).abs() < 0.5);
+
+        // At page 1, prev and first are inert.
+        click_id(vcx, "pg-main-prev");
+        click_id(vcx, "pg-main-first");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 1);
+
+        // Click next -> page 2.
+        click_id(vcx, "pg-main-next");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 2);
+
+        // Click page 12 -> page 12; next and last are now inert.
+        click_id(vcx, "pg-main-12");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 12);
+        click_id(vcx, "pg-main-next");
+        click_id(vcx, "pg-main-last");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 12);
+
+        // Click prev -> page 11, then first -> page 1.
+        click_id(vcx, "pg-main-prev");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 11);
+        click_id(vcx, "pg-main-first");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 1);
+
+        settle(vcx);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn keyboard_arrows_home_end_and_enter_navigate(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::dark(),
+            page: 1,
+            total: 10,
+            siblings: 1,
+            show_edges: false,
+            compact: false,
+            disabled: false,
+        });
+
+        // At page 1: Tab lands on page 1 (prev is disabled). Tab again lands on page 2; Enter selects page 2.
+        press(vcx, "tab tab enter");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 2);
+
+        // ArrowRight, ArrowLeft, End, Home on the group.
+        press(vcx, "right");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 3);
+        press(vcx, "left");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 2);
+        press(vcx, "end");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 10);
+        // Pressing right at the end stays at 10.
+        press(vcx, "right");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 10);
+        press(vcx, "home");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 1);
+
+        settle(vcx);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn disabled_ignores_clicks_and_keyboard_and_is_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::light(),
+            page: 4,
+            total: 10,
+            siblings: 1,
+            show_edges: true,
+            compact: false,
+            disabled: true,
+        });
+
+        click_id(vcx, "pg-main-next");
+        click_id(vcx, "pg-main-5");
+        press(vcx, "tab right left home end enter");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 4);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn reduced_motion_changes_page_with_zero_frames(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::dark(),
+            page: 2,
+            total: 10,
+            siblings: 1,
+            show_edges: false,
+            compact: false,
+            disabled: false,
+        });
+        assert_idle(vcx);
+
+        let probe = FrameProbe::start();
+        click_id(vcx, "pg-main-next");
+        render_frame(vcx);
+        probe.assert_none("Pagination under reduced motion");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 3);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn all_modes_pass_layout_audit(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+
+        for (page, total, show_edges, compact) in [
+            (1, 20, false, false),
+            (10, 20, true, false),
+            (100, 120, true, false),
+            (3, 12, true, true),
+        ] {
+            let (_view, vcx) = open_window(cx, move |_, _| Host {
+                theme: Theme::light(),
+                page,
+                total,
+                siblings: 1,
+                show_edges,
+                compact,
+                disabled: false,
+            });
+            let frame = measure(vcx, 560.0, 200.0);
+            let mut bad = Vec::new();
+            let at = |what: &str| what.to_string();
+            check_texts(&at, &frame.texts, true, &mut bad);
+            audit_scene(&at, &frame, "root", &["root"], &mut bad);
+            assert!(
+                bad.is_empty(),
+                "layout_audit failed (page={page}, total={total}, edges={show_edges}, compact={compact}): {bad:?}"
+            );
+        }
+    }
+}

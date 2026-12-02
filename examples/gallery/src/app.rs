@@ -12,8 +12,8 @@ use gpui::{
 };
 use mk_theme::{Mode, Theme, parse_hex, rgb};
 use mk_ui::{
-    Icon, IconButton, Pill, Placement, Popover, SectionLabel, SegmentedControl, Select, SwatchRow,
-    TextField, TextFieldEvent, icon,
+    Icon, IconButton, Pill, Placement, Popover, ScrollArea, SectionLabel, SegmentedControl,
+    Select, SwatchRow, TextField, TextFieldEvent, icon,
 };
 
 use crate::i18n::Lang;
@@ -429,20 +429,20 @@ impl Gallery {
                 list = list.child(
                     Pill::new(format!("nav-{}", page.id()), &t)
                         .full_width(true)
+                        .passthrough(true)
                         .label(page.label(l))
                         .active(self.page == page)
                         .on_click(cx.listener(move |g, _, _, cx| g.set_page(page, cx))),
                 );
             }
         }
-        div()
-            .id("sidebar")
+        ScrollArea::new("sidebar", &t)
+            .track_scroll(self.nav_scroll.clone())
             .w(px(SIDEBAR_W))
             .flex_none()
             .h_full()
+            .min_h_0()
             .bg(c.bg)
-            .overflow_y_scroll()
-            .track_scroll(&self.nav_scroll)
             .child(list)
             .into_any_element()
     }
@@ -527,6 +527,7 @@ impl Render for Gallery {
                         .child(
                             div()
                                 .h_full()
+                                .min_h_0()
                                 .bg(c.bg)
                                 .rounded_r(px(16.0))
                                 .shadow_lg()
@@ -577,7 +578,34 @@ pub fn hex_of(c: gpui::Rgba) -> String {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase};
+
     use super::*;
+
+    fn open_gallery(
+        cx: &mut TestAppContext,
+        page: Page,
+    ) -> (Entity<Gallery>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            mk_ui::init(cx);
+            bind_keys(cx);
+            crate::pages::panels::register(cx);
+        });
+        let opts = Options {
+            page,
+            mode: Mode::Dark,
+            lang: Lang::Es,
+            accent: 0x00AAFF,
+            open: false,
+        };
+        let (view, vcx) = cx.add_window_view(|window, cx| Gallery::new(&opts, window, cx));
+        vcx.update(|window, _| {
+            window.activate_window();
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        (view, vcx)
+    }
 
     #[test]
     fn hex_round_trips_theme_colors() {
@@ -585,5 +613,77 @@ mod tests {
         assert_eq!(hex_of(rgb(0x005EEB)), "#005EEB");
         let t = Theme::dark();
         assert_eq!(hex_of(t.colors.accent), "#00AAFF");
+    }
+
+    #[gpui::test]
+    fn renders_every_page_without_panicking(cx: &mut TestAppContext) {
+        let (view, vcx) = open_gallery(cx, Page::FIRST);
+        for page in Page::all() {
+            vcx.update(|window, cx| {
+                view.update(cx, |g, cx| g.set_page(page, cx));
+                window.refresh();
+            });
+            vcx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn tree_view_and_json_viewer_search_inputs_do_not_panic(cx: &mut TestAppContext) {
+        let tree_page = Page::from_id("tree-view").unwrap_or(Page::FIRST);
+        let json_page = Page::from_id("json-viewer").unwrap_or(Page::FIRST);
+
+        let (view, vcx) = open_gallery(cx, tree_page);
+        let tree_tf = vcx.update(|_, cx| {
+            view.update(cx, |g, _| {
+                g.state::<crate::pages::components::tree_view::TreeViewPageState>()
+                    .search
+                    .clone()
+            })
+        });
+        let tree_tf = tree_tf.unwrap_or_else(|| panic!("tree-view search field must exist"));
+        vcx.update(|_, cx| {
+            tree_tf.update(cx, |tf, cx| tf.set_text("crates", cx));
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            view.update(cx, |g, cx| g.set_page(json_page, cx));
+            window.refresh();
+        });
+        vcx.run_until_parked();
+
+        let json_tf = vcx.update(|_, cx| {
+            view.update(cx, |g, _| {
+                g.state::<crate::pages::components::json_viewer::JsonViewerPageState>()
+                    .search
+                    .clone()
+            })
+        });
+        let json_tf = json_tf.unwrap_or_else(|| panic!("json-viewer search field must exist"));
+        vcx.update(|_, cx| {
+            json_tf.update(cx, |tf, cx| tf.set_text("tokens", cx));
+        });
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn sidebar_scroll_wheel_over_nav_pill_scrolls_navbar(cx: &mut TestAppContext) {
+        let (view, vcx) = open_gallery(cx, Page::FIRST);
+        let pill_bounds = vcx
+            .debug_bounds("nav-button")
+            .unwrap_or_else(|| panic!("nav-button bounds missing"));
+        let before = vcx.read(|cx| view.read(cx).nav_scroll.offset().y);
+        vcx.simulate_event(ScrollWheelEvent {
+            position: pill_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-180.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        });
+        vcx.run_until_parked();
+        let after = vcx.read(|cx| view.read(cx).nav_scroll.offset().y);
+        assert!(
+            after < before,
+            "sidebar should scroll when wheeling over a nav Pill ({after:?} vs {before:?})"
+        );
     }
 }

@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, IntoElement, ParentElement, RenderOnce,
@@ -16,7 +16,7 @@ use mk_theme::{Radius, Rgba, Theme, rgb};
 
 use crate::button::ClickFn;
 use crate::focus;
-use crate::motion::reduced_motion;
+use crate::motion::{self, Enter, Stagger, reduced_motion};
 use mk_icons::{Icon, icon, icon_at};
 
 pub use gpui::UniformListScrollHandle;
@@ -45,6 +45,9 @@ pub struct VirtualList {
     row_height: f32,
     render: RowRenderer,
     scroll: Option<UniformListScrollHandle>,
+    enter_from: usize,
+    enter_started: Option<Instant>,
+    enter_stagger: Stagger,
 }
 
 impl VirtualList {
@@ -61,12 +64,40 @@ impl VirtualList {
             row_height,
             render: Box::new(render),
             scroll: None,
+            enter_from: 0,
+            enter_started: None,
+            enter_stagger: Stagger::FLOW,
         }
     }
 
     /// Keeps the scroll position in `handle` (also lets the caller `scroll_to_item`).
     pub fn track_scroll(mut self, handle: UniformListScrollHandle) -> Self {
         self.scroll = Some(handle);
+        self
+    }
+
+    /// Animates rows from `from_ix` onward with a staggered [`Enter::Rise`] starting at
+    /// `started`. With `None` (the default) all rows render statically with 0 frames.
+    ///
+    /// ```
+    /// use gpui::{IntoElement, ParentElement, div};
+    /// use mk_ui::{ListRow, VirtualList, motion::now};
+    ///
+    /// let list = VirtualList::new("rows", 5, ListRow::HEIGHT, |range, _, _| {
+    ///     range.map(|ix| div().child(format!("Row {ix}")).into_any_element()).collect()
+    /// })
+    /// .enter_from(3, Some(now()));
+    /// # let _ = list;
+    /// ```
+    pub fn enter_from(mut self, from_ix: usize, started: Option<Instant>) -> Self {
+        self.enter_from = from_ix;
+        self.enter_started = started;
+        self
+    }
+
+    /// Timing of the staggered entrance of new rows (defaults to [`Stagger::FLOW`]).
+    pub fn enter_stagger(mut self, stagger: Stagger) -> Self {
+        self.enter_stagger = stagger;
         self
     }
 }
@@ -81,11 +112,40 @@ impl RenderOnce for VirtualList {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let row_h = self.row_height;
         let render = self.render;
+        let enter_from = self.enter_from;
+        let enter_started = self.enter_started;
+        let enter_stagger = self.enter_stagger;
         let list = uniform_list(self.id, self.count, move |range, window, cx| {
+            let start_ix = range.start;
+            let active_start = enter_started.filter(|_| !reduced_motion());
+            let now_ts = active_start.map(|_| motion::now());
             render(range, window, cx)
                 .into_iter()
+                .enumerate()
                 // Every row gets exactly `row_h`, whatever the caller built.
-                .map(|row| div().w_full().h(px(row_h)).flex_none().child(row))
+                .map(|(offset, row)| {
+                    let ix = start_ix + offset;
+                    if let (Some(started), Some(now_ts)) = (active_start, now_ts)
+                        && ix >= enter_from
+                    {
+                        let rel = ix - enter_from;
+                        let elapsed = now_ts.saturating_duration_since(started);
+                        if !enter_stagger.is_done(elapsed, rel + 1) {
+                            return motion::enter_with(
+                                row,
+                                Enter::Rise,
+                                None,
+                                rel,
+                                enter_stagger,
+                                Some(started),
+                            )
+                            .w_full()
+                            .h(px(row_h))
+                            .flex_none();
+                        }
+                    }
+                    div().w_full().h(px(row_h)).flex_none().child(row)
+                })
                 .collect::<Vec<_>>()
         })
         .size_full();
@@ -472,7 +532,13 @@ impl RenderOnce for ListRow {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Context, Render, TestAppContext};
+
     use super::*;
+    use crate::motion::testing::{
+        FrameProbe, assert_idle, freeze_clock, reduced_motion_override, render_frame, settle,
+    };
+    use crate::testing::open_window;
 
     #[test]
     fn spinner_wave_cycles() {
@@ -483,5 +549,98 @@ mod tests {
                 assert!((1.0..=16.0).contains(&h));
             }
         }
+    }
+
+    struct ListHost {
+        theme: Theme,
+        count: usize,
+        enter_from: usize,
+        enter_started: Option<Instant>,
+    }
+
+    impl Render for ListHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = self.theme;
+            div().w(px(320.0)).h(px(360.0)).child(
+                VirtualList::new(
+                    "vl-test",
+                    self.count,
+                    ListRow::HEIGHT,
+                    move |range, _, _| {
+                        range
+                            .map(|ix| {
+                                ListRow::new(("vl-row", ix), &theme)
+                                    .title(format!("Row {ix}"))
+                                    .into_any_element()
+                            })
+                            .collect()
+                    },
+                )
+                .enter_from(self.enter_from, self.enter_started)
+                .h(px(ListRow::HEIGHT * 6.0)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn virtual_list_idle_without_enter_from(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (_view, vcx) = open_window(cx, |_, _| ListHost {
+            theme: Theme::dark(),
+            count: 5,
+            enter_from: 0,
+            enter_started: None,
+        });
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn virtual_list_new_rows_animate_and_settle_to_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| ListHost {
+            theme: Theme::dark(),
+            count: 2,
+            enter_from: 0,
+            enter_started: None,
+        });
+        assert_idle(vcx);
+
+        view.update(vcx, |h, cx| {
+            h.enter_from = h.count;
+            h.count += 3;
+            h.enter_started = Some(motion::now());
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0);
+        settle(vcx);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn virtual_list_reduced_motion_is_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| ListHost {
+            theme: Theme::dark(),
+            count: 2,
+            enter_from: 0,
+            enter_started: None,
+        });
+        assert_idle(vcx);
+
+        view.update(vcx, |h, cx| {
+            h.enter_from = h.count;
+            h.count += 3;
+            h.enter_started = Some(motion::now());
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        probe.assert_none("VirtualList under reduced motion");
+        assert_idle(vcx);
     }
 }

@@ -1,21 +1,29 @@
 //! `EmptyState`: the muted, centered "nothing here" block (icon, title, body, optional action).
 //! It is the shared form of "No changes" / "This is not a repository" style messages.
 
+use std::time::Instant;
+
 use gpui::{
-    AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString, Window, div, prelude::*,
-    px,
+    AnyElement, App, Div, IntoElement, ParentElement, RenderOnce, SharedString, Window, div,
+    prelude::*, px,
 };
+use mk_icons::{Icon, icon};
 use mk_theme::Theme;
 
-use mk_icons::{Icon, icon};
+use crate::motion::{self, Enter, Stagger};
 
 /// A centered message for an empty list or panel. Only the title is required.
 ///
-/// ```ignore
-/// EmptyState::new(&theme, "No changes")
+/// ```
+/// use mk_theme::Theme;
+/// use mk_ui::{Button, EmptyState, Icon, motion};
+///
+/// let theme = Theme::dark();
+/// let _empty = EmptyState::new(&theme, "No changes")
 ///     .icon(Icon::GitBranch)
 ///     .body("El arbol de trabajo esta limpio.")
-///     .action(Button::new("refresh", &theme, "Actualizar", ButtonKind::Tonal).on_click(|_, _, _| {}))
+///     .action(Button::tonal("refresh", &theme, "Actualizar").on_click(|_, _, _| {}))
+///     .entered_at(Some(motion::now()));
 /// ```
 #[derive(IntoElement)]
 pub struct EmptyState {
@@ -27,6 +35,8 @@ pub struct EmptyState {
     action: Option<AnyElement>,
     padding_y: f32,
     fill: bool,
+    entered_at: Option<Instant>,
+    stagger: Stagger,
 }
 
 impl EmptyState {
@@ -40,6 +50,8 @@ impl EmptyState {
             action: None,
             padding_y: 20.0,
             fill: false,
+            entered_at: None,
+            stagger: Stagger::FLOW,
         }
     }
 
@@ -78,12 +90,41 @@ impl EmptyState {
         self.fill = fill;
         self
     }
+
+    /// Animates each present part (icon, title, body, action) in with a staggered
+    /// [`Enter::Rise`] starting at `entered_at` (`None`, the default, renders statically with 0
+    /// animation frames).
+    pub fn entered_at(mut self, entered_at: Option<Instant>) -> Self {
+        self.entered_at = entered_at;
+        self
+    }
+
+    /// Sets the [`Stagger`] timing across present parts when [`entered_at`](Self::entered_at) is
+    /// `Some(_)` (default [`Stagger::FLOW`]).
+    pub fn stagger(mut self, stagger: Stagger) -> Self {
+        self.stagger = stagger;
+        self
+    }
 }
 
 impl RenderOnce for EmptyState {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let c = self.theme.colors;
         let ty = self.theme.typography;
+        let animate = self.entered_at.filter(|_| !motion::reduced_motion());
+        let stagger = self.stagger;
+        let mut step = 0_usize;
+
+        let mut wrap_part = |el: Div| -> AnyElement {
+            let ix = step;
+            step += 1;
+            match animate {
+                Some(t) => motion::enter_with(el, Enter::Rise, None, ix, stagger, Some(t))
+                    .into_any_element(),
+                None => el.into_any_element(),
+            }
+        };
+
         div()
             .w_full()
             .when(self.fill, |d| d.h_full().flex_1().justify_center())
@@ -95,18 +136,22 @@ impl RenderOnce for EmptyState {
             .gap(px(4.0))
             .font_family(ty.ui_family)
             .when_some(self.icon, |d, i| {
-                d.child(div().pb(px(8.0)).child(icon(i, self.icon_size, c.muted)))
+                d.child(wrap_part(div().pb(px(8.0)).child(icon(
+                    i,
+                    self.icon_size,
+                    c.muted,
+                ))))
             })
-            .child(
+            .child(wrap_part(
                 div()
                     .px(px(12.0))
                     .text_size(px(ty.ui_size_md))
                     .text_color(c.text)
                     .text_center()
                     .child(self.title),
-            )
+            ))
             .when_some(self.body, |d, body| {
-                d.child(
+                d.child(wrap_part(
                     div()
                         .px(px(12.0))
                         .max_w(px(320.0))
@@ -114,10 +159,134 @@ impl RenderOnce for EmptyState {
                         .text_color(c.muted)
                         .text_center()
                         .child(body),
-                )
+                ))
             })
             .when_some(self.action, |d, action| {
-                d.child(div().pt(px(12.0)).flex().justify_center().child(action))
+                d.child(wrap_part(
+                    div().pt(px(12.0)).flex().justify_center().child(action),
+                ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gpui::{Context, Render, TestAppContext};
+
+    use super::*;
+    use crate::Button;
+    use crate::layout_audit::{audit_scene, check_texts, measure};
+    use crate::layout_probe::{BoxKind, mark};
+    use crate::motion::testing::{
+        FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
+        settle,
+    };
+    use crate::testing::open_window;
+
+    struct Host {
+        entered_at: Option<Instant>,
+        stagger: Stagger,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            let empty = EmptyState::new(&t, "Sin cambios")
+                .icon(Icon::GitBranch)
+                .body("El árbol de trabajo está limpio.")
+                .action(Button::tonal("es-test-refresh", &t, "Actualizar").on_click(|_, _, _| {}))
+                .stagger(self.stagger)
+                .entered_at(self.entered_at);
+
+            mark(
+                div().w(px(460.0)).p(px(16.0)).child(empty),
+                BoxKind::Region,
+                "empty-root",
+                false,
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn idle_without_entered_at(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+
+        let probe = FrameProbe::start();
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            entered_at: None,
+            stagger: Stagger::FLOW,
+        });
+        probe.assert_none("EmptyState without entered_at");
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn staggered_entry_settles_to_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+
+        let (view, vcx) = open_window(cx, |_, _| Host {
+            entered_at: None,
+            stagger: Stagger::FLOW,
+        });
+        assert_idle(vcx);
+
+        let t0 = motion::now();
+        view.update(vcx, |h, cx| {
+            h.entered_at = Some(t0);
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0);
+
+        // 4 present parts with Stagger::FLOW (500 ms item, 50 ms gap -> 650 ms total).
+        advance(Duration::from_millis(600));
+        let late_probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(
+            late_probe.requested() > 0,
+            "4th staggered part should still be animating at 600 ms"
+        );
+
+        settle(vcx);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn reduced_motion_is_immediately_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let _clock = freeze_clock();
+        let t0 = motion::now();
+
+        let probe = FrameProbe::start();
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            entered_at: Some(t0),
+            stagger: Stagger::FLOW,
+        });
+        probe.assert_none("EmptyState under reduced motion");
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn empty_state_passes_layout_audit(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let (_view, vcx) = open_window(cx, |_, _| Host {
+            entered_at: None,
+            stagger: Stagger::FLOW,
+        });
+
+        for w in [320.0_f32, 480.0_f32] {
+            let frame = measure(vcx, w, 320.0);
+            assert!(frame.settled, "layout did not settle at {w}");
+            let mut bad = Vec::new();
+            let at = |what: &str| format!("w={w}: {what}");
+            check_texts(&at, &frame.texts, true, &mut bad);
+            audit_scene(&at, &frame, "empty-root", &["empty-root"], &mut bad);
+            assert!(bad.is_empty(), "{bad:?}");
+        }
     }
 }

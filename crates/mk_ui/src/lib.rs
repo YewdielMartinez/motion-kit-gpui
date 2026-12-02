@@ -17,15 +17,16 @@
 //!
 //! | Area | Components |
 //! |---|---|
-//! | Actions | [`Pill`] (`full_width` for nav lists), [`IconButton`], [`GhostButton`], [`Button`] ([`ButtonSize`], [`ButtonKind`] / [`ButtonVariant`]), [`ActionButton`] (`Button::action`), [`Chip`] ([`ChipKind`]) |
-//! | Inputs | [`TextField`] / [`TextArea`] (entity, IME, clipboard, undo/redo, [`FieldSize`]), [`Field`], [`Select`], [`Checkbox`], [`RadioGroup`], [`RadioCards`] ([`RadioCard`]), [`UndoHistory`] / [`History`] |
-//! | Icons | re-exported from [`mk_icons`]: [`Icon`] (+ [`Rotation`]), [`icon`] |
-//! | Feedback | [`DitherMeter`], [`Spinner`], [`StatusGlyph`], [`Tooltip`] ([`TooltipWrap`], [`TooltipTimer`]), [`Toaster`] / [`Toast`], [`ToastManager`] |
+//! | Actions | [`Pill`] (`full_width` for nav lists), [`IconButton`], [`GhostButton`], [`Button`] ([`ButtonSize`], [`ButtonKind`] / [`ButtonVariant`]), [`ActionButton`] (`Button::action`), [`LoadingButton`] ([`LoadingState`]), [`Chip`] ([`ChipKind`]), [`CopyButton`] ([`CopyFeedback`]), [`SidebarToggle`] ([`SidebarToggleVariant`]) |
+//! | Inputs | [`TextField`] / [`TextArea`] (entity, IME, clipboard, undo/redo, [`FieldSize`]), [`Field`], [`Select`], [`Checkbox`], [`RadioGroup`], [`RadioCards`] ([`RadioCard`]), [`NumberStepper`], [`UndoHistory`] / [`History`] |
+//! | Icons | re-exported from [`mk_icons`]: [`Icon`] (+ [`Rotation`]), [`IconSet`], [`icon`], [`icon_in`], [`icon_rotated`], [`icon_rotated_in`], [`icon_set`], [`set_icon_set`], plus [`AnimatedCheck`] |
+//! | Feedback | [`DitherMeter`], [`Progress`] ([`ProgressKind`], [`ProgressTone`]), [`Skeleton`] ([`SkeletonKind`], [`SkeletonAnimation`]), [`SaveStatus`] ([`SavePhase`]), [`AsyncState`] ([`AsyncPhase`]), [`FadeIn`], [`Spinner`], [`StatusGlyph`], [`StatusDot`], [`StatusPill`], [`StatusTone`], [`NotificationBell`], [`Tooltip`] ([`TooltipWrap`], [`TooltipTimer`]), [`Toaster`] / [`Toast`], [`ToastManager`] |
+//! | Data | [`TreeView`] ([`TreeNode`], [`FlatTreeRow`], [`CheckState`]), [`FileExplorer`] ([`FileEntry`], [`FileViewMode`]), [`JsonViewer`] ([`JsonValue`], [`parse_json`]), [`CodeBlock`], [`Timeline`] ([`TimelineItem`], [`TimelineTone`]), [`ActivityFeed`] ([`ActivityItem`]), [`Heatmap`] ([`HeatmapDay`], [`HeatmapPalette`]), [`Sparkline`], [`StatCard`] ([`TrendDirection`]) |
 //! | Settings | [`SettingRow`], [`SegmentedControl`], [`Tabs`] ([`TabItem`], [`TabsVariant`]), [`Toggle`], [`Slider`], [`RangeSlider`], [`SwatchRow`] |
-//! | Overlays | [`Popover`], [`Positioned`] ([`positioner`]), [`Menu`], [`ContextMenu`], [`Dialog`], [`Drawer`] |
+//! | Overlays | [`Popover`], [`Positioned`] ([`positioner`]), [`Menu`], [`ContextMenu`], [`Dialog`], [`Drawer`], [`CommandPalette`] ([`CommandItem`], [`CommandGroup`], [`fuzzy_match`]) |
 //! | Text | [`SelectableText`] + [`SelectionGroup`] (drag, word and paragraph selection, `Ctrl+C`, `Ctrl+A`, links) |
 //! | Lists | [`VirtualList`], [`ListRow`], [`RadioRow`], [`FocusCard`], [`EmptyState`], [`DropZone`] |
-//! | Layout | [`SectionLabel`], [`Card`], [`MeasuredWidth`] + [`WidthClass`] |
+//! | Layout | [`Toolbar`] ([`ToolbarItem`]), [`Breadcrumb`] ([`BreadcrumbItem`]), [`ScrollArea`] ([`ScrollAxis`]), [`Resizable`] ([`ResizablePane`], [`SplitDirection`]), [`SplitView`], [`Pagination`], [`StepIndicator`] + [`Steps`] ([`StepItem`], [`StepLayout`]), [`SectionLabel`], [`Card`], [`Disclosure`], [`Accordion`] ([`AccordionMode`], [`AccordionItem`]), [`MeasuredWidth`] + [`WidthClass`] |
 //! | Motion | [`motion`] (all of it; the main items are also at the crate root): values [`Tween`], [`SpringValue`], [`Stagger`]; element effects [`press_squash`], [`shake`], [`ring_pulse`], [`enter`] / [`exit`] ([`Enter`], [`Exit`]), [`collapse`]; text [`RollingText`], [`TweenNumber`], [`NumberFormat`]; origin [`SlideIndicator`] ([`IndicatorMotion`]), [`Morph`]; canvas [`Burst`], [`DrawPath`], [`Confetti`]; plus [`state_layer`], [`DISABLED_OPACITY`], [`elevation`], [`reduced_motion`] / [`set_motion_preference`] |
 //! | Tests | [`testing`], [`layout_audit`] (feature `test-support`) |
 //!
@@ -54,41 +55,71 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod action_button;
+pub mod activity_feed;
+pub mod animated_check;
+pub mod async_state;
+pub mod breadcrumb;
 mod button;
 mod checkbox;
 mod chip;
+pub mod code_block;
+pub mod command_palette;
 pub mod context_menu;
+pub mod copy_button;
 pub mod dialog;
+pub mod disclosure;
 pub mod drawer;
 mod drop_zone;
 mod empty_state;
+pub mod fade_in;
 mod field;
+pub mod file_explorer;
 pub mod focus;
+pub mod heatmap;
+pub mod json_viewer;
 #[cfg(any(test, feature = "test-support"))]
 pub mod layout_audit;
 pub mod layout_probe;
 mod list;
+pub mod loading_button;
 mod measure;
 pub mod menu;
 mod meter;
 pub mod motion;
+pub mod notification_bell;
+pub mod number_stepper;
+pub mod pagination;
 mod pill;
 mod popover;
 pub mod positioner;
+pub mod progress;
+pub mod resizable;
 mod rows;
+pub mod save_status;
+pub mod scroll_area;
 mod segmented;
 mod select;
 pub mod selectable;
 mod setting_row;
+pub mod sidebar_toggle;
+pub mod skeleton;
 mod slider;
+pub mod sparkline;
+pub mod split_view;
+pub mod stat_card;
+pub mod status;
+pub mod steps;
 mod surface;
 mod swatch;
 mod tabs;
 pub mod text_field;
+pub mod timeline;
 pub mod toast;
 pub mod toast_manager;
 mod toggle;
+pub mod toolbar;
 pub mod tooltip;
+pub mod tree_view;
 pub mod undo_history;
 
 /// Test-only log of which overlays were rendered visible in the last frame: gpui never clears the
@@ -121,34 +152,74 @@ mod tests;
 mod text_layout_tests;
 
 pub use action_button::{ActionButton, ActionSize};
+pub use activity_feed::{ActivityFeed, ActivityItem, group_activities_by_day};
+pub use animated_check::{ANIMATED_CHECK_DURATION, AnimatedCheck, animated_check_done_at};
+pub use async_state::{ASYNC_TRANSITION_DURATION, AsyncPhase, AsyncState, async_transition_at};
+pub use breadcrumb::{Breadcrumb, BreadcrumbItem, BreadcrumbSlot, collapse_breadcrumb_indices};
 pub use button::{Button, ButtonKind, ButtonSize, ButtonVariant, GhostButton, IconButton};
 pub use checkbox::{Checkbox, RadioCard, RadioCards, RadioGroup};
 pub use chip::{Chip, ChipKind};
+pub use code_block::CodeBlock;
+pub use command_palette::{
+    CommandCancel as CommandPaletteCancel, CommandGroup, CommandItem, CommandPalette, FuzzyMatch,
+    fuzzy_match,
+};
 pub use context_menu::ContextMenu;
+pub use copy_button::{COPY_REVERT_DURATION, CopyButton, CopyFeedback};
 pub use dialog::{Cancel as DialogCancel, Dialog, DialogSize, DialogVariant};
+pub use disclosure::{
+    Accordion, AccordionItem, AccordionMode, DISCLOSURE_BODY_DURATION, DISCLOSURE_CHEVRON_DURATION,
+    Disclosure, disclosure_chevron_radians_at, disclosure_progress_at, toggle_multi, toggle_single,
+};
 pub use drawer::{Cancel as DrawerCancel, Drawer, DrawerSide, DrawerSize};
 pub use drop_zone::{DropZone, debug_forced as drop_debug_forced};
 pub use empty_state::EmptyState;
+pub use fade_in::{FadeIn, fade_in_done_at};
 pub use field::Field;
+pub use file_explorer::{FileEntry, FileExplorer, FileViewMode, file_entries_to_tree};
 pub use focus::{FocusNext, FocusPrev, InputModality, debug_force_focus_ring, input_modality};
+pub use heatmap::{Heatmap, HeatmapDay, HeatmapPalette, heatmap_level, heatmap_level_color};
+pub use json_viewer::{JsonParseError, JsonValue, JsonViewer, json_to_tree, parse_json};
 pub use list::{ListRow, RowStatus, Spinner, StatusGlyph, UniformListScrollHandle, VirtualList};
+pub use loading_button::{
+    ERROR_SHAKE_DURATION, LOADING_WIDTH_DURATION, LoadingButton, LoadingState,
+};
 pub use measure::{MeasuredWidth, WidthClass, WindowClass, is_narrow};
 pub use menu::{Menu, MenuAction, MenuDensity, MenuItem};
 pub use meter::DitherMeter;
-pub use mk_icons::{self, Icon, RotatedIcon, Rotation, icon, icon_at, icon_rotated};
+pub use mk_icons::{
+    self, Icon, IconSet, IconSize, RotatedIcon, Rotation, icon, icon_at, icon_in, icon_rotated,
+    icon_rotated_in, icon_set, set_icon_set,
+};
 pub use motion::{
     Burst, Confetti, DISABLED_OPACITY, DrawPath, Enter, Exit, IndicatorMotion, Interaction, Morph,
     MotionPreference, NumberFormat, RollingText, SlideIndicator, SpringValue, Stagger, Tween,
     TweenNumber, collapse, elevation, enter, exit, press_squash, reduced_motion, ring_pulse,
     set_motion_preference, set_reduced_motion, shake, state_layer,
 };
+pub use notification_bell::{
+    BELL_RING_DURATION, NotificationBell, bell_angle_radians_at, bell_ripple_at,
+};
+pub use number_stepper::{NumberStepper, clamp_step_value};
+pub use pagination::{PageSlot, Pagination, pagination_items};
 pub use pill::{Pill, PillSize};
 pub use popover::{Cancel as PopoverCancel, Placement, Popover, SHEET_BELOW_WIDTH};
 pub use positioner::{
     Align, PositionRequest, Positioned, ResolvedPosition, Side, clamp_to_bounds,
     effective_viewport, resolve_position, resolve_side, side_origin,
 };
+pub use progress::{
+    PROGRESS_INDETERMINATE_PERIOD_MS, Progress, ProgressKind, ProgressTone,
+    progress_indeterminate_bar_at, progress_indeterminate_ring_at,
+};
+pub use resizable::{
+    Resizable, ResizablePane, SplitDirection, clamp_pane_ratios, normalize_ratios,
+};
 pub use rows::{FocusCard, RADIO_CONTEXT, RADIO_ROLE, RadioNext, RadioPrev, RadioRow};
+pub use save_status::{SavePhase, SaveStatus};
+pub use scroll_area::{
+    ScrollArea, ScrollAxis, ScrollHandle, scroll_offset_from_track, scrollbar_thumb_metrics,
+};
 pub use segmented::{Segment, SegmentedControl};
 pub use select::{Select, SelectEvent, SelectOption};
 pub use selectable::{
@@ -156,7 +227,22 @@ pub use selectable::{
     line_range, word_range,
 };
 pub use setting_row::{RowGeometry, SETTING_ROW_GAP, SettingRow};
+pub use sidebar_toggle::{
+    BURGER_DURATION, BURGER_STAGGER, CROSSFADE_DURATION, SidebarToggle, SidebarToggleVariant,
+    burger_bars_at, crossfade_at,
+};
+pub use skeleton::{
+    SKELETON_SHIMMER_PERIOD_MS, Skeleton, SkeletonAnimation, SkeletonKind, skeleton_shimmer_at,
+};
 pub use slider::{RangeSlider, Slider};
+pub use sparkline::{SPARKLINE_DRAW_DURATION, Sparkline, sparkline_points};
+pub use split_view::SplitView;
+pub use stat_card::{StatCard, TrendDirection};
+pub use status::{STATUS_PULSE_PERIOD_MS, StatusDot, StatusPill, StatusTone, status_pulse_at};
+pub use steps::{
+    STEP_TRANSITION_DURATION, StepDirection, StepIndicator, StepItem, StepLayout, StepState, Steps,
+    step_connector_progress_at, step_slide_offset_at,
+};
 pub use surface::{Card, CardTone, SectionLabel, glass_hover, glass_selected, glass_tint};
 pub use swatch::{SwatchRow, contrast};
 pub use tabs::{TabItem, Tabs, TabsVariant};
@@ -164,10 +250,20 @@ pub use text_field::{
     EnterMode, FieldSize, Nav, TextArea, TextBuf, TextChange, TextField, TextFieldAlt,
     TextFieldEvent,
 };
+pub use timeline::{
+    TIMELINE_DRAW_DURATION, Timeline, TimelineItem, TimelineTone, timeline_line_progress_at,
+};
 pub use toast::{Toast, ToastAction, ToastPlacement, ToastTone, Toaster};
 pub use toast_manager::{ToastConfig, ToastEntry, ToastManager, ToastPhase};
 pub use toggle::Toggle;
+pub use toolbar::{
+    TOOLBAR_SLIME_DURATION, TOOLBAR_SLIME_LAG, Toolbar, ToolbarItem, ToolbarOrientation,
+    slime_bounds_at,
+};
 pub use tooltip::{Tooltip, TooltipTimer, TooltipWrap};
+pub use tree_view::{
+    CheckState, FlatTreeRow, TreeNode, TreeView, flatten_tree, toggle_check_subtree,
+};
 pub use undo_history::{EditIntent, History, UndoHistory};
 
 /// Marker: [`init`] already ran for this app.
@@ -195,6 +291,8 @@ pub fn init(cx: &mut gpui::App) {
     menu::bind_keys(cx);
     dialog::bind_keys(cx);
     drawer::bind_keys(cx);
+    resizable::bind_keys(cx);
+    command_palette::bind_keys(cx);
     rows::bind_keys(cx);
     selectable::bind_keys(cx);
 }
