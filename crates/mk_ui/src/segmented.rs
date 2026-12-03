@@ -9,13 +9,16 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ElementId, IntoElement, RenderOnce, Rgba, SharedString, Window, actions, div, prelude::*,
-    px,
+    App, ElementId, IntoElement, MouseButton, RenderOnce, Rgba, SharedString, Window, actions,
+    canvas, div, prelude::*, px,
 };
 use mk_theme::{Radius, Theme};
 
+use crate::button::{is_squashing, press_state};
 use crate::focus;
-use crate::motion::{DISABLED_OPACITY, IndicatorMotion, Interaction, SlideIndicator, state_layer};
+use crate::motion::{
+    self, DISABLED_OPACITY, IndicatorMotion, Interaction, SlideIndicator, state_layer,
+};
 use mk_icons::{Icon, icon};
 
 type IndexFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
@@ -222,17 +225,20 @@ impl RenderOnce for SegmentedControl {
                 let on_change_click = on_change.clone();
                 let seg_id = ElementId::NamedInteger(id.clone(), ix as u64);
                 let focus = focusable.then(|| focus::handle(window, cx, &seg_id));
+                let ps_entity = press_state(window, cx, &seg_id);
+                let ps_val = *ps_entity.read(cx);
+                let squashing = is_squashing(ps_val, interactive);
 
-                let mut el = div()
-                    .id(seg_id.clone())
-                    .relative()
-                    .occlude()
-                    .h(px(28.0))
+                let inner_id = ElementId::NamedChild(Box::new(seg_id.clone()), "seg-inner".into());
+                let inner = div()
+                    .id(inner_id)
+                    .when(squashing.is_some(), |d| d.size_full())
+                    .when(squashing.is_none(), |d| {
+                        d.h(px(28.0)).flex_shrink().min_w(px(0.0))
+                    })
                     .px(px(pad))
                     // A segment is as wide as its label and the label never wraps; in a row that is
                     // too narrow the segments shrink together and cut their label with an ellipsis.
-                    .flex_shrink()
-                    .min_w(px(0.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .flex()
@@ -242,8 +248,6 @@ impl RenderOnce for SegmentedControl {
                     .gap(px(6.0))
                     .rounded_full()
                     .text_color(fg)
-                    .child(indicator.item(ix))
-                    .when(interactive, |d| d.cursor_pointer())
                     .when(interactive && !selected, |d| {
                         d.hover(move |s| s.bg(hover_bg).text_color(c.text))
                             .active(move |s| s.bg(press_bg))
@@ -257,6 +261,54 @@ impl RenderOnce for SegmentedControl {
                             .whitespace_nowrap()
                             .child(seg.label),
                     );
+
+                let body = if let Some(sz) = squashing {
+                    motion::press_squash(inner, sz, ps_val.pressed_at).into_any_element()
+                } else {
+                    inner.into_any_element()
+                };
+
+                let ps_down = ps_entity.clone();
+                let mut el = div()
+                    .id(seg_id.clone())
+                    .relative()
+                    .occlude()
+                    .h(px(28.0))
+                    .flex()
+                    .flex_shrink()
+                    .min_w(px(0.0))
+                    .rounded_full()
+                    .child(indicator.item(ix))
+                    .child(body)
+                    .when(interactive, |d| {
+                        d.cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                ps_down.update(cx, |s, _| s.pressed_at = Some(motion::now()));
+                                window.refresh();
+                            })
+                    });
+
+                if squashing.is_none() {
+                    let ps_measure = ps_entity;
+                    el = el.child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                ps_measure.update(cx, |s, _| s.last_size = Some(bounds.size));
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    );
+                    if interactive
+                        && !motion::reduced_motion()
+                        && motion::squash_running(ps_val.pressed_at, motion::now())
+                    {
+                        motion::request_frame(window);
+                    }
+                }
                 if interactive && let Some(f) = on_change_click {
                     el = el.on_click(move |_, window, cx| f(ix, window, cx));
                 }
@@ -482,5 +534,38 @@ mod tests {
         check_texts(&at, &frame.texts, true, &mut bad);
         audit_scene(&at, &frame, "stage", &["stage"], &mut bad);
         assert!(bad.is_empty(), "layout audit failures:\n{}", bad.join("\n"));
+    }
+
+    #[gpui::test]
+    fn segment_press_squash_animates_without_changing_outer_bounds(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let last = Rc::new(Cell::new(None));
+        let (_view, vcx) = testing::open_window(cx, |_, _| SegHost {
+            selected: 0,
+            disabled: false,
+            last_changed: last,
+        });
+        assert_idle(vcx);
+
+        let rest = testing::bounds_of(vcx, "seg-test-1").unwrap().size;
+        let pos = testing::bounds_of(vcx, "seg-test-1").unwrap().center();
+        vcx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::none());
+        render_frame(vcx);
+        advance(crate::motion::PRESS_DOWN);
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(
+            probe.requested() > 0,
+            "segment press_squash requests frames"
+        );
+        assert_eq!(
+            testing::bounds_of(vcx, "seg-test-1").unwrap().size,
+            rest,
+            "outer segment box keeps resting size for SlideIndicator"
+        );
+        vcx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::none());
+        settle(vcx);
+        assert_idle(vcx);
     }
 }

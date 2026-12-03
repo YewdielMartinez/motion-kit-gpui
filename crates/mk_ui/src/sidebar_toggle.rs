@@ -170,6 +170,41 @@ struct ToggleMotionState {
     initialized: bool,
     last_open: bool,
     toggled_at: Option<Instant>,
+    origin_bars: Option<[(f32, f32, f32); 3]>,
+}
+
+fn burger_bars_from_origin(
+    origin: [(f32, f32, f32); 3],
+    open: bool,
+    started: Instant,
+    at: Instant,
+) -> [(f32, f32, f32); 3] {
+    let target = if open {
+        BURGER_OPEN_POSES
+    } else {
+        BURGER_CLOSED_POSES
+    };
+    if motion::reduced_motion() {
+        return target;
+    }
+    let elapsed = at.saturating_duration_since(started);
+    let dur_secs = BURGER_DURATION.as_secs_f32();
+    let mut out = [(0.0_f32, 0.0_f32, 1.0_f32); 3];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let delay = BURGER_STAGGER.saturating_mul(i as u32);
+        let raw_t = if elapsed <= delay {
+            0.0
+        } else {
+            ((elapsed - delay).as_secs_f32() / dur_secs).clamp(0.0, 1.0)
+        };
+        let eased = ease::SIENA.solve(raw_t);
+        *slot = (
+            motion::lerp(origin[i].0, target[i].0, eased),
+            motion::lerp(origin[i].1, target[i].1, eased),
+            motion::lerp(origin[i].2, target[i].2, eased),
+        );
+    }
+    out
 }
 
 fn motion_key(id: &ElementId) -> ElementId {
@@ -314,7 +349,13 @@ impl SidebarToggle {
         self
     }
 
-    fn render_content(&self, toggled_at: Option<Instant>, at: Instant, fg: Rgba) -> AnyElement {
+    fn render_content(
+        &self,
+        toggled_at: Option<Instant>,
+        origin_bars: Option<[(f32, f32, f32); 3]>,
+        at: Instant,
+        fg: Rgba,
+    ) -> AnyElement {
         let icon_px = f32::from(self.icon_size);
         match self.variant {
             SidebarToggleVariant::Crossfade => {
@@ -363,7 +404,12 @@ impl SidebarToggle {
                     .into_any_element()
             }
             SidebarToggleVariant::Burger => {
-                let bars = burger_bars_at(self.open, toggled_at, at);
+                let bars = match (origin_bars, toggled_at) {
+                    (Some(origin), Some(start)) => {
+                        burger_bars_from_origin(origin, self.open, start, at)
+                    }
+                    _ => burger_bars_at(self.open, toggled_at, at),
+                };
                 let color: Hsla = fg.into();
                 canvas(
                     |_, _, _| (),
@@ -387,33 +433,59 @@ impl RenderOnce for SidebarToggle {
         let interactive = enabled && self.on_toggle.is_some();
         let id = self.id.clone();
 
+        let at = motion::now();
         let motion_entity = window.use_keyed_state(motion_key(&id), cx, |_, _| ToggleMotionState {
             initialized: false,
             last_open: self.open,
             toggled_at: None,
+            origin_bars: None,
         });
-        let active_toggled_at = if self.toggled_at_set {
-            motion_entity.update(cx, |s, _| {
+        let (active_toggled_at, origin_bars) = motion_entity.update(cx, |s, _| {
+            if !s.initialized {
                 s.initialized = true;
                 s.last_open = self.open;
-                s.toggled_at = self.toggled_at;
-            });
-            self.toggled_at
-        } else {
-            motion_entity.update(cx, |s, _| {
-                if !s.initialized {
-                    s.initialized = true;
+                s.toggled_at = if self.toggled_at_set {
+                    self.toggled_at
+                } else {
+                    None
+                };
+                s.origin_bars = None;
+            } else {
+                let changed_open = s.last_open != self.open;
+                let changed_explicit = self.toggled_at_set && s.toggled_at != self.toggled_at;
+                if changed_open || changed_explicit {
+                    if self.variant == SidebarToggleVariant::Burger
+                        && !motion::reduced_motion()
+                        && is_running_at(self.variant, s.toggled_at, at)
+                        && let Some(prev_start) = s.toggled_at
+                    {
+                        let current = match s.origin_bars {
+                            Some(origin) => {
+                                burger_bars_from_origin(origin, s.last_open, prev_start, at)
+                            }
+                            None => burger_bars_at(s.last_open, Some(prev_start), at),
+                        };
+                        s.origin_bars = Some(current);
+                    } else {
+                        s.origin_bars = None;
+                    }
                     s.last_open = self.open;
+                    s.toggled_at = if self.toggled_at_set {
+                        self.toggled_at
+                    } else {
+                        Some(at)
+                    };
+                } else if !self.toggled_at_set
+                    && s.toggled_at.is_some()
+                    && !is_running_at(self.variant, s.toggled_at, at)
+                {
                     s.toggled_at = None;
-                } else if s.last_open != self.open {
-                    s.last_open = self.open;
-                    s.toggled_at = Some(motion::now());
+                    s.origin_bars = None;
                 }
-                s.toggled_at
-            })
-        };
+            }
+            (s.toggled_at, s.origin_bars)
+        });
 
-        let at = motion::now();
         if is_running_at(self.variant, active_toggled_at, at) {
             motion::request_frame(window);
         }
@@ -427,7 +499,7 @@ impl RenderOnce for SidebarToggle {
             a: motion::PRESS_LAYER,
             ..fg
         };
-        let content = self.render_content(active_toggled_at, at, fg);
+        let content = self.render_content(active_toggled_at, origin_bars, at, fg);
 
         let focus = (interactive && self.focusable).then(|| focus::handle(window, cx, &id));
         let ps_entity = press_state(window, cx, &id);

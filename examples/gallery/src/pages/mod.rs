@@ -57,6 +57,14 @@ pub const FORCED_RINGS: &[&str] = &[
     "save-retry-focus",
     "async-retry-focus",
     "disc-focus",
+    "tp-focus-1",
+    "cs-focus",
+    "ca-focus",
+    "cf-focus",
+    "cpk-focus",
+    "ch-focus",
+    "ctt-focus",
+    "rm-focus",
 ];
 
 /// Paragraphs of the selectable text demo.

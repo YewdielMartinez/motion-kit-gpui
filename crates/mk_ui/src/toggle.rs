@@ -260,26 +260,41 @@ impl RenderOnce for Toggle {
             let anim_up = anim.clone();
             let anim_up_out = anim;
             el = el
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    anim_down.update(cx, |s, cx| {
-                        if s.set_press(true) {
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    let changed = anim_down.update(cx, |s, cx| {
+                        let changed = s.set_press(true);
+                        if changed {
                             cx.notify();
                         }
+                        changed
                     });
+                    if changed {
+                        window.refresh();
+                    }
                 })
-                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                    anim_up.update(cx, |s, cx| {
-                        if s.set_press(false) {
+                .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                    let changed = anim_up.update(cx, |s, cx| {
+                        let changed = s.set_press(false);
+                        if changed {
                             cx.notify();
                         }
+                        changed
                     });
+                    if changed {
+                        window.refresh();
+                    }
                 })
-                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                    anim_up_out.update(cx, |s, cx| {
-                        if s.set_press(false) {
+                .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                    let changed = anim_up_out.update(cx, |s, cx| {
+                        let changed = s.set_press(false);
+                        if changed {
                             cx.notify();
                         }
+                        changed
                     });
+                    if changed {
+                        window.refresh();
+                    }
                 });
             if let Some(f) = self.on_change {
                 el = el.on_click(move |_, w, cx| f(!on, w, cx));

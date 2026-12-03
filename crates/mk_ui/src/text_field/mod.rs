@@ -36,19 +36,20 @@ mod element;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, ScrollWheelEvent, SharedString, Subscription, UTF16Selection, Window,
-    div, prelude::*, px,
+    Pixels, Point, Render, Rgba, ScrollWheelEvent, SharedString, Subscription, UTF16Selection,
+    Window, div, prelude::*, px,
 };
 use mk_theme::{Radius, Theme, tokens::type_scale};
 
 pub use buf::{TextBuf, clean, middle_ellipsis};
 pub(crate) use element::{Laid, SingleLayout};
 
+use crate::motion::{Tween, duration, ease};
 use crate::undo_history::{EditIntent, UndoHistory};
 
 /// The mask drawn for each char of a password field.
@@ -259,6 +260,9 @@ pub struct TextField {
     ime_snapshot: Option<ImeSnapshot>,
     shook_at: Option<Instant>,
     painted: bool,
+    bg_tween: Tween<Rgba>,
+    ring_tween: Tween<Rgba>,
+    visual_init: bool,
     // Layout of the last frame (single line).
     single: Option<SingleLayout>,
     // Layout of the last frame (area).
@@ -305,6 +309,9 @@ impl TextField {
             ime_snapshot: None,
             shook_at: None,
             painted: false,
+            bg_tween: Tween::new(theme.colors.surface_3),
+            ring_tween: Tween::new(theme.colors.surface_3),
+            visual_init: false,
             single: None,
             laid: Rc::new(RefCell::new(None)),
             scroll: Rc::new(Cell::new(px(0.0))),
@@ -631,6 +638,7 @@ impl TextField {
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         if self.theme != theme {
             self.theme = theme;
+            self.visual_init = false;
             cx.notify();
         }
     }
@@ -1260,7 +1268,7 @@ impl Render for TextField {
             (overflowing && !self.password).then(|| SharedString::from(self.buf.text.clone()));
         let id = ElementId::from(("ui-kit-text-field", cx.entity_id().as_u64() as usize));
         let invalid = self.is_invalid();
-        let bg = if invalid {
+        let target_bg = if invalid {
             mk_theme::rgb(roles.error_soft)
         } else {
             c.surface_3
@@ -1270,12 +1278,26 @@ impl Render for TextField {
         } else {
             c.text
         };
-        let border_color = if invalid {
+        let target_border = if invalid {
             c.error
         } else if focused {
             ring
         } else {
-            bg
+            target_bg
+        };
+        let (bg, border_color) = if !self.chrome {
+            self.visual_init = true;
+            (target_bg, target_border)
+        } else if !self.visual_init {
+            self.visual_init = true;
+            self.bg_tween.set(target_bg);
+            self.ring_tween.set(target_border);
+            (target_bg, target_border)
+        } else {
+            self.bg_tween.to(target_bg, duration::FAST, ease::FLOW);
+            self.ring_tween
+                .to(target_border, Duration::from_millis(200), ease::FLOW);
+            (self.bg_tween.tick(window), self.ring_tween.tick(window))
         };
 
         let mut field = div()
@@ -1508,3 +1530,52 @@ impl Render for TextField {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ring_motion_tests {
+    use std::time::Duration;
+
+    use gpui::{Context, Entity, IntoElement, Render, TestAppContext, Window, div, px};
+    use mk_theme::Theme;
+
+    use super::*;
+    use crate::motion::testing::{
+        FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
+        settle,
+    };
+    use crate::testing;
+
+    struct RingHost(Entity<TextField>);
+
+    impl Render for RingHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(300.0)).p(px(12.0)).child(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn focus_ring_and_bg_ease_smoothly_and_settle_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = testing::open_window(cx, |_, cx| {
+            RingHost(cx.new(|cx| TextField::new(Theme::dark(), cx)))
+        });
+        assert_idle(vcx);
+
+        let field = view.read_with(vcx, |h, _| h.0.clone());
+        field.update_in(vcx, |f, window, _| f.focus(window));
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0, "focusing eases the 2 px ring");
+
+        advance(Duration::from_millis(100));
+        render_frame(vcx);
+        settle(vcx);
+        assert_idle(vcx);
+
+        // Reduced motion skips ring transition.
+        let _rm = reduced_motion_override(true);
+        field.update(vcx, |f, cx| f.set_invalid(true, cx));
+        assert_idle(vcx);
+    }
+}

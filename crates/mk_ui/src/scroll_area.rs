@@ -11,14 +11,14 @@
 //!   overlay hitboxes so dragging responds immediately from the first pixel with zero drag
 //!   threshold.
 //! - Clicking [`ScrollArea::to_top`] glides `offset.y` smoothly back to `px(0.0)` with [`Tween`]
-//!   (`ease::SIGNATURE`, [`motion::duration::BASE`]) or jumps at once under [`motion::reduced_motion`];
-//!   wheel scrolling or dragging interrupts the glide immediately.
+//!   (`ease::SIGNATURE`, `600 ms`) or jumps at once under [`motion::reduced_motion`];
+//!   wheel scrolling, clicking, key presses, or dragging interrupts the glide immediately.
 
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Div, ElementId,
-    Hitbox, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent,
+    Hitbox, HitboxBehavior, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, RenderOnce, Rgba, ScrollWheelEvent,
     SharedString, Size, StyleRefinement, Styled, Window, canvas, div, linear_color_stop,
     linear_gradient, point, prelude::*, px, quad, size, transparent_black,
@@ -28,7 +28,7 @@ use mk_theme::{Theme, motion::ease};
 
 use crate::button::{is_squashing, press_state};
 use crate::focus;
-use crate::motion::{self, Enter, Interaction, Tween, elevation, state_layer};
+use crate::motion::{self, Enter, Exit, Interaction, Tween, elevation, state_layer};
 
 pub use gpui::ScrollHandle;
 
@@ -43,7 +43,9 @@ const MIN_THUMB: f32 = 24.0;
 const FADE_DEPTH: f32 = 24.0;
 const DEFAULT_TO_TOP_THRESHOLD: f32 = 120.0;
 const TO_TOP_SIZE: f32 = 40.0;
-const HOVER_TRANSITION: Duration = Duration::from_millis(150);
+const BAR_FADE_DURATION: Duration = Duration::from_millis(200);
+const THUMB_SWELL_DURATION: Duration = Duration::from_millis(350);
+const GLIDE_DURATION: Duration = Duration::from_millis(600);
 
 /// Which axes a [`ScrollArea`] allows scrolling along.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -191,10 +193,13 @@ struct ScrollUiState {
     h_rail_hovered: bool,
     drag: Option<DragSession>,
     bar_opacity: Tween<f32>,
+    v_rail_opacity: Tween<f32>,
+    h_rail_opacity: Tween<f32>,
     v_thumb_thickness: Tween<f32>,
     h_thumb_thickness: Tween<f32>,
     to_top_visible: bool,
     to_top_entered_at: Option<Instant>,
+    to_top_leaving_at: Option<Instant>,
     scroll_tween: Option<Tween<f32>>,
     scroll_tween_last_y: Option<f32>,
 }
@@ -207,10 +212,13 @@ impl ScrollUiState {
             h_rail_hovered: false,
             drag: None,
             bar_opacity: Tween::new(if always_show { 1.0 } else { 0.0 }),
+            v_rail_opacity: Tween::new(0.0),
+            h_rail_opacity: Tween::new(0.0),
             v_thumb_thickness: Tween::new(THUMB_REST_THICKNESS),
             h_thumb_thickness: Tween::new(THUMB_REST_THICKNESS),
             to_top_visible: false,
             to_top_entered_at: None,
+            to_top_leaving_at: None,
             scroll_tween: None,
             scroll_tween_last_y: None,
         }
@@ -229,22 +237,34 @@ impl ScrollUiState {
             self.bar_opacity.set(1.0);
         } else {
             self.bar_opacity
-                .to(target_opacity, HOVER_TRANSITION, ease::FLOW);
+                .to(target_opacity, BAR_FADE_DURATION, ease::FLOW);
         }
-        let target_v = if self.v_rail_hovered || dragging_v {
+        let v_active = self.v_rail_hovered || dragging_v;
+        let h_active = self.h_rail_hovered || dragging_h;
+        self.v_rail_opacity.to(
+            if v_active { 1.0 } else { 0.0 },
+            BAR_FADE_DURATION,
+            ease::FLOW,
+        );
+        self.h_rail_opacity.to(
+            if h_active { 1.0 } else { 0.0 },
+            BAR_FADE_DURATION,
+            ease::FLOW,
+        );
+        let target_v = if v_active {
             THUMB_HOVER_THICKNESS
         } else {
             THUMB_REST_THICKNESS
         };
         self.v_thumb_thickness
-            .to(target_v, HOVER_TRANSITION, ease::SWATCH);
-        let target_h = if self.h_rail_hovered || dragging_h {
+            .to(target_v, THUMB_SWELL_DURATION, ease::SWATCH);
+        let target_h = if h_active {
             THUMB_HOVER_THICKNESS
         } else {
             THUMB_REST_THICKNESS
         };
         self.h_thumb_thickness
-            .to(target_h, HOVER_TRANSITION, ease::SWATCH);
+            .to(target_h, THUMB_SWELL_DURATION, ease::SWATCH);
     }
 }
 
@@ -519,25 +539,41 @@ impl RenderOnce for ScrollArea {
             && matches!(axis, ScrollAxis::Vertical | ScrollAxis::Both)
             && effective_y > f32::from(self.to_top_threshold);
 
-        let (to_top_entered_at, has_h_overflow) = ui_state.update(cx, |s, _| {
-            if always_show && s.bar_opacity.target() < 1.0 {
-                s.bar_opacity.set(1.0);
-            }
-            if show_to_top && !s.to_top_visible {
-                s.to_top_visible = true;
-                s.to_top_entered_at = if motion::reduced_motion() {
-                    None
-                } else {
-                    Some(motion::now())
-                };
-            } else if !show_to_top && s.to_top_visible {
-                s.to_top_visible = false;
-                s.to_top_entered_at = None;
-            }
-            let has_h = matches!(axis, ScrollAxis::Horizontal | ScrollAxis::Both)
-                && f32::from(handle.max_offset().width) > 0.5;
-            (s.to_top_entered_at, has_h)
-        });
+        let (to_top_mounted, to_top_entered_at, to_top_leaving_at, has_h_overflow) = ui_state
+            .update(cx, |s, _| {
+                if always_show && s.bar_opacity.target() < 1.0 {
+                    s.bar_opacity.set(1.0);
+                }
+                if show_to_top && (!s.to_top_visible || s.to_top_leaving_at.is_some()) {
+                    s.to_top_visible = true;
+                    s.to_top_leaving_at = None;
+                    s.to_top_entered_at = if motion::reduced_motion() {
+                        None
+                    } else {
+                        Some(motion::now())
+                    };
+                } else if !show_to_top && s.to_top_visible {
+                    s.to_top_entered_at = None;
+                    if motion::reduced_motion() {
+                        s.to_top_visible = false;
+                        s.to_top_leaving_at = None;
+                    } else if s.to_top_leaving_at.is_none() {
+                        s.to_top_leaving_at = Some(motion::now());
+                    }
+                }
+                if s.to_top_leaving_at.is_some() && motion::exit_done(s.to_top_leaving_at) {
+                    s.to_top_visible = false;
+                    s.to_top_leaving_at = None;
+                }
+                let has_h = matches!(axis, ScrollAxis::Horizontal | ScrollAxis::Both)
+                    && f32::from(handle.max_offset().width) > 0.5;
+                (
+                    s.to_top_visible,
+                    s.to_top_entered_at,
+                    s.to_top_leaving_at,
+                    has_h,
+                )
+            });
 
         let vp_style = split_viewport_style(self.base.style());
         let vp_id = ElementId::NamedChild(
@@ -602,24 +638,36 @@ impl RenderOnce for ScrollArea {
                     );
                 }
 
-                let (alpha, v_thick, h_thick, dragging_axis, v_hovered, h_hovered) = state_paint
-                    .update(cx, |s, _| {
-                        let a = if always_show {
-                            1.0
-                        } else {
-                            s.bar_opacity.tick(window)
-                        };
-                        let vt = s.v_thumb_thickness.tick(window);
-                        let ht = s.h_thumb_thickness.tick(window);
-                        (
-                            a,
-                            vt,
-                            ht,
-                            s.drag.map(|d| d.axis),
-                            s.v_rail_hovered,
-                            s.h_rail_hovered,
-                        )
-                    });
+                let (
+                    alpha,
+                    v_rail_alpha,
+                    h_rail_alpha,
+                    v_thick,
+                    h_thick,
+                    dragging_axis,
+                    v_hovered,
+                    h_hovered,
+                ) = state_paint.update(cx, |s, _| {
+                    let a = if always_show {
+                        1.0
+                    } else {
+                        s.bar_opacity.tick(window)
+                    };
+                    let vr = s.v_rail_opacity.tick(window).clamp(0.0, 1.0);
+                    let hr = s.h_rail_opacity.tick(window).clamp(0.0, 1.0);
+                    let vt = s.v_thumb_thickness.tick(window);
+                    let ht = s.h_thumb_thickness.tick(window);
+                    (
+                        a,
+                        vr,
+                        hr,
+                        vt,
+                        ht,
+                        s.drag.map(|d| d.axis),
+                        s.v_rail_hovered,
+                        s.h_rail_hovered,
+                    )
+                });
 
                 if alpha > 0.005 {
                     paint_scrollbars(
@@ -629,6 +677,8 @@ impl RenderOnce for ScrollArea {
                         prepaint.h_bar,
                         &c,
                         alpha,
+                        v_rail_alpha,
+                        h_rail_alpha,
                         v_thick,
                         h_thick,
                         dragging_axis,
@@ -824,7 +874,7 @@ impl RenderOnce for ScrollArea {
                     }
                 });
 
-                let st_wheel = state_paint;
+                let st_wheel = state_paint.clone();
                 window.on_mouse_event(move |ev: &ScrollWheelEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture || !vp_bounds.contains(&ev.position) {
                         return;
@@ -845,17 +895,33 @@ impl RenderOnce for ScrollArea {
                         window.refresh();
                     }
                 });
+
+                let st_key_cancel = state_paint;
+                window.on_key_event(move |_: &KeyDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let cancelled = st_key_cancel.update(cx, |s, _| {
+                        let had = s.scroll_tween.take().is_some();
+                        s.scroll_tween_last_y = None;
+                        had
+                    });
+                    if cancelled {
+                        window.refresh();
+                    }
+                });
             },
         )
         .absolute()
         .inset_0();
 
-        let to_top_btn = show_to_top.then(|| {
+        let to_top_btn = to_top_mounted.then(|| {
             build_to_top_button(
                 &self.id,
                 &theme,
                 has_h_overflow,
                 to_top_entered_at,
+                to_top_leaving_at,
                 handle,
                 ui_state,
                 window,
@@ -1000,6 +1066,8 @@ fn paint_scrollbars(
     h_bar: Option<AxisBarMetrics>,
     c: &mk_theme::Colors,
     alpha: f32,
+    v_rail_alpha: f32,
+    h_rail_alpha: f32,
     v_thick: f32,
     h_thick: f32,
     dragging_axis: Option<DragAxis>,
@@ -1008,23 +1076,25 @@ fn paint_scrollbars(
 ) {
     if let Some(bar) = v_bar {
         let dragging = dragging_axis == Some(DragAxis::Vertical);
-        let track_alpha = if dragging || v_hovered { 0.14 } else { 0.05 } * alpha;
-        let track_color = Rgba {
-            a: track_alpha,
-            ..c.outline
-        };
-        let track_left = vp_bounds.right() - px(TRACK_INSET_EDGE + TRACK_THICKNESS);
-        window.paint_quad(quad(
-            Bounds::new(
-                point(track_left, px(bar.track_start)),
-                size(px(TRACK_THICKNESS), px(bar.track_len)),
-            ),
-            Corners::all(px(TRACK_THICKNESS * 0.5)),
-            track_color,
-            px(0.0),
-            transparent_black(),
-            BorderStyle::Solid,
-        ));
+        let track_alpha = 0.08 * v_rail_alpha * alpha;
+        if track_alpha > 0.002 {
+            let track_color = Rgba {
+                a: track_alpha,
+                ..c.text
+            };
+            let track_left = vp_bounds.right() - px(TRACK_INSET_EDGE + TRACK_THICKNESS);
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(track_left, px(bar.track_start)),
+                    size(px(TRACK_THICKNESS), px(bar.track_len)),
+                ),
+                Corners::all(px(TRACK_THICKNESS * 0.5)),
+                track_color,
+                px(0.0),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
 
         let thumb_color = if dragging {
             Rgba {
@@ -1033,13 +1103,13 @@ fn paint_scrollbars(
             }
         } else if v_hovered {
             Rgba {
-                a: 0.78 * alpha,
-                ..c.muted
+                a: 0.48 * alpha,
+                ..c.text
             }
         } else {
             Rgba {
-                a: 0.50 * alpha,
-                ..c.muted
+                a: 0.32 * alpha,
+                ..c.text
             }
         };
         let center_x = vp_bounds.right() - px(TRACK_INSET_EDGE + TRACK_THICKNESS * 0.5);
@@ -1061,23 +1131,25 @@ fn paint_scrollbars(
 
     if let Some(bar) = h_bar {
         let dragging = dragging_axis == Some(DragAxis::Horizontal);
-        let track_alpha = if dragging || h_hovered { 0.14 } else { 0.05 } * alpha;
-        let track_color = Rgba {
-            a: track_alpha,
-            ..c.outline
-        };
-        let track_top = vp_bounds.bottom() - px(TRACK_INSET_EDGE + TRACK_THICKNESS);
-        window.paint_quad(quad(
-            Bounds::new(
-                point(px(bar.track_start), track_top),
-                size(px(bar.track_len), px(TRACK_THICKNESS)),
-            ),
-            Corners::all(px(TRACK_THICKNESS * 0.5)),
-            track_color,
-            px(0.0),
-            transparent_black(),
-            BorderStyle::Solid,
-        ));
+        let track_alpha = 0.08 * h_rail_alpha * alpha;
+        if track_alpha > 0.002 {
+            let track_color = Rgba {
+                a: track_alpha,
+                ..c.text
+            };
+            let track_top = vp_bounds.bottom() - px(TRACK_INSET_EDGE + TRACK_THICKNESS);
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(px(bar.track_start), track_top),
+                    size(px(bar.track_len), px(TRACK_THICKNESS)),
+                ),
+                Corners::all(px(TRACK_THICKNESS * 0.5)),
+                track_color,
+                px(0.0),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
 
         let thumb_color = if dragging {
             Rgba {
@@ -1086,13 +1158,13 @@ fn paint_scrollbars(
             }
         } else if h_hovered {
             Rgba {
-                a: 0.78 * alpha,
-                ..c.muted
+                a: 0.48 * alpha,
+                ..c.text
             }
         } else {
             Rgba {
-                a: 0.50 * alpha,
-                ..c.muted
+                a: 0.32 * alpha,
+                ..c.text
             }
         };
         let center_y = vp_bounds.bottom() - px(TRACK_INSET_EDGE + TRACK_THICKNESS * 0.5);
@@ -1119,6 +1191,7 @@ fn build_to_top_button(
     theme: &Theme,
     has_h_overflow: bool,
     entered_at: Option<Instant>,
+    leaving_at: Option<Instant>,
     handle: ScrollHandle,
     ui_state: gpui::Entity<ScrollUiState>,
     window: &mut Window,
@@ -1127,12 +1200,14 @@ fn build_to_top_button(
     let c = theme.colors;
     let to_top_id_str = format!("{root_id}-to-top");
     let to_top_id = ElementId::from(SharedString::from(to_top_id_str.clone()));
-    let focus_handle = focus::handle(window, cx, &to_top_id);
+    let leaving = leaving_at.is_some();
+    let focus_handle = (!leaving).then(|| focus::handle(window, cx, &to_top_id));
 
     let ps_entity = press_state(window, cx, &to_top_id);
     let ps_val = *ps_entity.read(cx);
-    let squashing = is_squashing(ps_val, true);
+    let squashing = is_squashing(ps_val, !leaving);
     let pop_active = !motion::reduced_motion()
+        && !leaving
         && entered_at.is_some_and(|start| {
             !Enter::Pop
                 .timing()
@@ -1145,7 +1220,7 @@ fn build_to_top_button(
     let btn_size = size(px(TO_TOP_SIZE), px(TO_TOP_SIZE));
 
     let ps_down = ps_entity;
-    let el = div()
+    let mut el = div()
         .id(to_top_id.clone())
         .occlude()
         .when(squashing.is_some() || pop_active, |d| d.size_full())
@@ -1161,36 +1236,40 @@ fn build_to_top_button(
         .border_1()
         .border_color(c.outline_soft)
         .shadow(elevation::shadow(theme))
-        .cursor_pointer()
-        .hover(move |s| s.bg(bg_hover))
-        .active(move |s| s.bg(bg_press))
-        .child(icon(Icon::ToTop, 16.0, c.text))
-        .on_click(move |_, window, cx| {
-            let cur = handle.offset();
-            if motion::reduced_motion() {
-                handle.set_offset(point(cur.x, px(0.0)));
-                ui_state.update(cx, |s, _| {
-                    s.scroll_tween = None;
-                    s.scroll_tween_last_y = None;
+        .child(icon(Icon::ToTop, 16.0, c.text));
+
+    if !leaving {
+        el = el
+            .cursor_pointer()
+            .hover(move |s| s.bg(bg_hover))
+            .active(move |s| s.bg(bg_press))
+            .on_click(move |_, window, cx| {
+                let cur = handle.offset();
+                if motion::reduced_motion() {
+                    handle.set_offset(point(cur.x, px(0.0)));
+                    ui_state.update(cx, |s, _| {
+                        s.scroll_tween = None;
+                        s.scroll_tween_last_y = None;
+                    });
+                    window.refresh();
+                } else {
+                    let mut tw = Tween::new(f32::from(cur.y));
+                    tw.to(0.0, GLIDE_DURATION, ease::SIGNATURE);
+                    ui_state.update(cx, |s, _| {
+                        s.scroll_tween = Some(tw);
+                        s.scroll_tween_last_y = Some(f32::from(cur.y));
+                    });
+                    window.refresh();
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                ps_down.update(cx, |s, _| {
+                    s.pressed_at = Some(motion::now());
+                    s.last_size = Some(btn_size);
                 });
                 window.refresh();
-            } else {
-                let mut tw = Tween::new(f32::from(cur.y));
-                tw.to(0.0, motion::duration::BASE, ease::SIGNATURE);
-                ui_state.update(cx, |s, _| {
-                    s.scroll_tween = Some(tw);
-                    s.scroll_tween_last_y = Some(f32::from(cur.y));
-                });
-                window.refresh();
-            }
-        })
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            ps_down.update(cx, |s, _| {
-                s.pressed_at = Some(motion::now());
-                s.last_size = Some(btn_size);
             });
-            window.refresh();
-        });
+    }
 
     let el = crate::layout_probe::mark(
         el,
@@ -1200,7 +1279,7 @@ fn build_to_top_button(
     );
     let wired = focus::wire(
         el,
-        Some(focus_handle),
+        focus_handle,
         &to_top_id,
         TO_TOP_SIZE * 0.5,
         theme.focus_ring(),
@@ -1210,13 +1289,17 @@ fn build_to_top_button(
     } else {
         wired.into_any_element()
     };
-    let popped = motion::enter_sized(pressed, Enter::Pop, btn_size, 0, entered_at);
+    let animated = if leaving {
+        motion::exit(pressed, Exit::Down, leaving_at)
+    } else {
+        motion::enter_sized(pressed, Enter::Pop, btn_size, 0, entered_at)
+    };
 
     div()
         .absolute()
         .right(px(20.0))
         .bottom(px(if has_h_overflow { 22.0 } else { 16.0 }))
-        .child(popped)
+        .child(animated)
         .into_any_element()
 }
 

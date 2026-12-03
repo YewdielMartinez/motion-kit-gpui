@@ -50,21 +50,23 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, Context, Corners, DispatchPhase, Div, Edges, ElementId,
-    FocusHandle, FontWeight, Global, IntoElement, Modifiers, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, Subscription, Window, actions,
-    canvas, deferred, div, prelude::*, px, quad, transparent_black,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, Context, Corners, DispatchPhase, Display,
+    Div, Edges, Element, ElementId, FocusHandle, FontWeight, Global, GlobalElementId,
+    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Modifiers, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, Position, RenderOnce, Rgba, ScrollHandle,
+    SharedString, Size, Style, Subscription, Window, actions, canvas, deferred, div, point,
+    prelude::*, px, quad, size, transparent_black,
 };
 use mk_icons::{Icon, icon};
-use mk_theme::{Radius, Theme, motion::ease};
+use mk_theme::{Radius, Theme};
 
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
 use crate::motion::{
-    self, DISABLED_OPACITY, Enter, Interaction, Pose, Stagger, elevation, enter_pose,
+    self, DISABLED_OPACITY, Enter, Interaction, Morph, Pose, Stagger, elevation, enter_pose,
     reduced_motion, state_layer,
 };
-use crate::positioner::{Align, Positioned, ResolvedPosition, Side};
+use crate::positioner::{Align, PositionRequest, ResolvedPosition, Side, resolve_position};
 
 actions!(
     mk_menu,
@@ -89,13 +91,9 @@ pub const CONTEXT: &str = "MkMenu";
 
 /// Type-ahead resets after this much silence.
 const TYPEAHEAD_RESET: Duration = Duration::from_millis(800);
-/// Duration of the panel container's `POP` entrance.
-const PANEL_POP_DURATION: Duration = Duration::from_millis(350);
-/// Distance (px) the panel travels from the anchor edge during `POP` entrance.
-const PANEL_TRAVEL: f32 = 6.0;
 /// Gap (px) between the trigger and the menu panel.
 const MENU_OFFSET: f32 = 6.0;
-/// Viewport clearance (px) passed to [`Positioned`].
+/// Viewport clearance (px) passed to [`resolve_position`].
 const VIEWPORT_MARGIN: f32 = 8.0;
 /// Maximum panel height (px) before vertical scrolling engages.
 const MENU_MAX_HEIGHT: f32 = 360.0;
@@ -406,6 +404,7 @@ pub(crate) fn step_menu_index(
 
 /// Shared floating menu surface style (`c.surface_2`, 1 px `c.outline_soft`, `Radius::MD` 16 px,
 /// `elevation::shadow`). Reusable by `Select` and `ContextMenu`.
+#[allow(dead_code)]
 pub(crate) fn menu_panel_style(theme: &Theme, min_width: f32, max_width: f32) -> Div {
     let c = theme.colors;
     let ty = theme.typography;
@@ -446,6 +445,9 @@ pub(crate) struct MenuList {
     keyboard_nav: bool,
     opened_at: Option<Instant>,
     entrance_side: Side,
+    content_opacity: f32,
+    animate_items: bool,
+    occlude: bool,
     focus: Option<FocusHandle>,
     scroll: Option<ScrollHandle>,
     on_highlight: Option<HighlightFn>,
@@ -471,6 +473,9 @@ impl MenuList {
             keyboard_nav: false,
             opened_at: None,
             entrance_side: Side::Bottom,
+            content_opacity: 1.0,
+            animate_items: true,
+            occlude: true,
             focus: None,
             scroll: None,
             on_highlight: None,
@@ -522,6 +527,21 @@ impl MenuList {
         self
     }
 
+    pub(crate) fn content_opacity(mut self, opacity: f32) -> Self {
+        self.content_opacity = opacity.clamp(0.0, 1.0);
+        self
+    }
+
+    pub(crate) fn animate_items(mut self, animate: bool) -> Self {
+        self.animate_items = animate;
+        self
+    }
+
+    pub(crate) fn occlude(mut self, occlude: bool) -> Self {
+        self.occlude = occlude;
+        self
+    }
+
     pub(crate) fn focus(mut self, handle: FocusHandle) -> Self {
         self.focus = Some(handle);
         self
@@ -561,6 +581,7 @@ impl MenuList {
 /// Transparent canvas that records the panel's bounds and dismisses on any mouse press outside
 /// both the panel and the trigger (capture phase, so nothing underneath swallows it). Put it as a
 /// child of the panel.
+#[allow(dead_code)]
 pub(crate) fn outside_press_overlay(
     panel_bounds: Rc<Cell<Bounds<Pixels>>>,
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -843,31 +864,18 @@ impl RenderOnce for MenuList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         ensure_menu_keys(cx);
         let theme = self.theme;
+        let c = theme.colors;
+        let ty = theme.typography;
         let density = self.density;
 
         let elapsed = self
             .opened_at
             .map(|s| motion::now().saturating_duration_since(s));
-        let (panel_opacity, panel_dx, panel_dy) = match elapsed {
-            Some(el) if !reduced_motion() && el < PANEL_POP_DURATION => {
-                let p = (el.as_secs_f32() / PANEL_POP_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-                let e = ease::POP.solve(p);
-                let travel = PANEL_TRAVEL * (1.0 - e);
-                let (dx, dy) = match self.entrance_side {
-                    Side::Bottom => (0.0, -travel),
-                    Side::Top => (0.0, travel),
-                    Side::Right => (-travel, 0.0),
-                    Side::Left => (travel, 0.0),
-                };
-                (e.clamp(0.0, 1.0), dx, dy)
-            }
-            _ => (1.0, 0.0, 0.0),
-        };
 
-        let total_anim = Stagger::MENU
-            .total(self.items.len())
-            .max(PANEL_POP_DURATION);
-        let anim_running = !reduced_motion() && elapsed.is_some_and(|el| el < total_anim);
+        let n = self.items.len();
+        let total_anim = Stagger::MENU.total(n);
+        let anim_running =
+            self.animate_items && !reduced_motion() && elapsed.is_some_and(|el| el < total_anim);
 
         let row_env = RowEnv {
             highlighted: self.highlighted,
@@ -876,10 +884,15 @@ impl RenderOnce for MenuList {
             on_select: self.on_select.as_ref(),
             ..RowEnv::for_items(&theme, density, &self.items, &self.item_id_prefix)
         };
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(self.items.len());
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(n);
         for (ix, item) in self.items.iter().enumerate() {
+            let stagger_ix = if self.entrance_side == Side::Top {
+                n - 1 - ix
+            } else {
+                ix
+            };
             let pose = match elapsed {
-                Some(el) => enter_pose(Enter::Pop, ix, Stagger::MENU, el),
+                Some(el) => enter_pose(Enter::Pop, stagger_ix, Stagger::MENU, el),
                 None => Pose::REST,
             };
             rows.push(menu_item_row(&row_env, ix, item, pose));
@@ -893,6 +906,9 @@ impl RenderOnce for MenuList {
             .overflow_y_scroll()
             .flex()
             .flex_col()
+            .when(self.content_opacity < 1.0, |d| {
+                d.opacity(self.content_opacity)
+            })
             .children(rows);
         if let Some(scroll) = &self.scroll {
             list_box = list_box.track_scroll(scroll);
@@ -917,15 +933,19 @@ impl RenderOnce for MenuList {
             })
             .collect();
 
-        let mut panel =
-            menu_panel_style(&theme, self.min_width, self.max_width)
-                .id(self.id)
-                .relative()
-                .left(px(panel_dx))
-                .top(px(panel_dy))
-                .opacity(panel_opacity)
-                .key_context(CONTEXT)
-                .when_some(self.focus, |d, f| d.track_focus(&f))
+        let mut panel = div()
+            .id(self.id)
+            .min_w(px(self.min_width))
+            .max_w(px(self.max_width))
+            .p(px(4.0))
+            .font_family(ty.ui_family)
+            .text_color(c.text)
+            .text_size(px(ty.ui_size_md))
+            .flex()
+            .flex_col()
+            .when(self.occlude, |d| d.occlude())
+            .key_context(CONTEXT)
+            .when_some(self.focus, |d, f| d.track_focus(&f))
                 .on_action({
                     let items = items_arc.clone();
                     let on_hl = self.on_highlight.clone();
@@ -995,7 +1015,7 @@ impl RenderOnce for MenuList {
                         };
                         let hit = {
                             let mut t = typeahead.borrow_mut();
-                            let now = Instant::now();
+                            let now = motion::now();
                             if t.last
                                 .is_none_or(|l| now.duration_since(l) > TYPEAHEAD_RESET)
                             {
@@ -1113,12 +1133,14 @@ impl MenuEscWatch {
 }
 
 struct MenuState {
+    morph: Morph,
     was_open: bool,
     opened_at: Option<Instant>,
     highlighted: Option<usize>,
     keyboard_nav: bool,
     resolved_side: Rc<Cell<Side>>,
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    panel_size: Rc<Cell<Option<Size<Pixels>>>>,
     panel_bounds: Rc<Cell<Bounds<Pixels>>>,
     panel_focus: FocusHandle,
     prev_focus: Rc<RefCell<Option<FocusHandle>>>,
@@ -1128,12 +1150,15 @@ struct MenuState {
 impl MenuState {
     fn new(cx: &mut Context<Self>, preferred_side: Side) -> Self {
         Self {
+            morph: Morph::new()
+                .with_durations(motion::MENU_OPEN_DURATION, motion::MENU_CLOSE_DURATION),
             was_open: false,
             opened_at: None,
             highlighted: None,
             keyboard_nav: false,
             resolved_side: Rc::new(Cell::new(preferred_side)),
             trigger_bounds: Rc::new(Cell::new(None)),
+            panel_size: Rc::new(Cell::new(None)),
             panel_bounds: Rc::new(Cell::new(Bounds::default())),
             panel_focus: cx.focus_handle().tab_stop(false),
             prev_focus: Rc::new(RefCell::new(None)),
@@ -1142,8 +1167,289 @@ impl MenuState {
     }
 }
 
+pub(crate) struct MorphMenuPrepaint {
+    panel_rect: Bounds<Pixels>,
+    hit_bounds: Bounds<Pixels>,
+    radii: Corners<Pixels>,
+    surface_alpha: f32,
+    shadow_alpha: f32,
+    face_alpha: f32,
+}
+
+pub(crate) struct MorphMenuElement {
+    pub(crate) inner: AnyElement,
+    pub(crate) morph: Morph,
+    pub(crate) open: bool,
+    pub(crate) preferred_side: Side,
+    pub(crate) align: Align,
+    pub(crate) offset: Pixels,
+    pub(crate) margin: Pixels,
+    pub(crate) anchor: Option<Bounds<Pixels>>,
+    pub(crate) trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) panel_size: Rc<Cell<Option<Size<Pixels>>>>,
+    pub(crate) panel_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) resolved_side: Rc<Cell<Side>>,
+    pub(crate) final_radius: f32,
+    pub(crate) origin_radius: Option<f32>,
+    pub(crate) origin_color: Option<Rgba>,
+    pub(crate) theme: Theme,
+    pub(crate) on_dismiss: Option<MenuDismissFn>,
+}
+
+impl IntoElement for MorphMenuElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for MorphMenuElement {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = MorphMenuPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let inner_layout_id = self.inner.request_layout(window, cx);
+        let style = Style {
+            position: Position::Absolute,
+            display: Display::Flex,
+            ..Style::default()
+        };
+        let layout_id = window.request_layout(style, [inner_layout_id], cx);
+        (layout_id, inner_layout_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        inner_layout_id: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let inner_bounds = window.layout_bounds(*inner_layout_id);
+        let measured_size = inner_bounds.size;
+        let popup_size = if self.open {
+            self.panel_size.set(Some(measured_size));
+            measured_size
+        } else {
+            self.panel_size.get().unwrap_or(measured_size)
+        };
+
+        let trigger = self.trigger_bounds.get();
+        let anchor_opt = self.anchor.or(trigger);
+        let anchor =
+            anchor_opt.unwrap_or_else(|| Bounds::new(bounds.origin, size(px(0.0), px(0.0))));
+        let morph_origin = anchor_opt
+            .filter(|b| f32::from(b.size.width) >= 4.0 && f32::from(b.size.height) >= 4.0);
+
+        let viewport = Bounds {
+            origin: Point::default(),
+            size: window.viewport_size(),
+        };
+        let client_inset = window.client_inset().unwrap_or(px(0.0));
+        let req = PositionRequest::new(anchor, popup_size, viewport)
+            .preferred_side(self.preferred_side)
+            .align(self.align)
+            .offset(self.offset)
+            .margin(self.margin)
+            .flip(true)
+            .clamp(true)
+            .frame_insets(Edges::all(client_inset));
+        let resolved = resolve_position(&req);
+        self.resolved_side.set(resolved.side);
+        let final_bounds = resolved.bounds(popup_size);
+        self.panel_bounds.set(final_bounds);
+
+        let frame = self
+            .morph
+            .surface_tick(window, morph_origin, final_bounds);
+        let (raw_rect, progress, face_opacity, surface_opacity) = match frame {
+            Some(f) => (f.rect, f.progress, f.face_opacity, f.surface_opacity),
+            None => (morph_origin.unwrap_or(final_bounds), 0.0, 0.0, 0.0),
+        };
+        let panel_rect = Bounds::new(
+            point(raw_rect.origin.x.round(), raw_rect.origin.y.round()),
+            size(
+                raw_rect.size.width.round(),
+                raw_rect.size.height.round(),
+            ),
+        );
+
+        let start_r = match morph_origin {
+            Some(orig) => self
+                .origin_radius
+                .unwrap_or_else(|| (f32::from(orig.size.height) * 0.5).min(self.final_radius)),
+            None => self.origin_radius.unwrap_or(self.final_radius),
+        };
+        let r = motion::lerp(start_r, self.final_radius, progress).max(0.0);
+        let radii = Corners::all(px(r)).clamp_radii_for_quad_size(panel_rect.size);
+
+        let hit_bounds = panel_rect.union(&final_bounds);
+        if self.open {
+            window.insert_hitbox(panel_rect, HitboxBehavior::BlockMouse);
+        }
+
+        let content_origin = match morph_origin {
+            Some(orig) => {
+                let cw = orig.size.width.min(final_bounds.size.width);
+                let ch = orig.size.height.min(final_bounds.size.height);
+                let clamped_left = (orig.origin.x - final_bounds.origin.x)
+                    .clamp(px(0.0), (final_bounds.size.width - cw).max(px(0.0)));
+                let clamped_top = (orig.origin.y - final_bounds.origin.y)
+                    .clamp(px(0.0), (final_bounds.size.height - ch).max(px(0.0)));
+                let t_inv = (1.0 - progress).max(0.0);
+                point(
+                    panel_rect.origin.x + ((orig.size.width - cw) * 0.5 - clamped_left) * t_inv,
+                    panel_rect.origin.y + ((orig.size.height - ch) * 0.5 - clamped_top) * t_inv,
+                )
+            }
+            None => {
+                let c = panel_rect.center();
+                point(
+                    c.x - final_bounds.size.width * 0.5,
+                    c.y - final_bounds.size.height * 0.5,
+                )
+            }
+        };
+        let delta = content_origin - inner_bounds.origin;
+        let delta = point(delta.x.round(), delta.y.round());
+
+        if self.open {
+            window.with_content_mask(Some(ContentMask { bounds: panel_rect }), |window| {
+                window.with_element_offset(delta, |window| {
+                    self.inner.prepaint(window, cx);
+                });
+            });
+        } else {
+            // Prevent hitboxes inside the shrinking menu from catching clicks while closing.
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: Bounds::default(),
+                }),
+                |window| {
+                    window.with_element_offset(delta, |window| {
+                        self.inner.prepaint(window, cx);
+                    });
+                },
+            );
+        }
+
+        let shadow_alpha = (progress * surface_opacity).clamp(0.0, 1.0);
+        let face_alpha = if self.origin_color.is_some() {
+            (face_opacity * surface_opacity).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        MorphMenuPrepaint {
+            panel_rect,
+            hit_bounds,
+            radii,
+            surface_alpha: surface_opacity,
+            shadow_alpha,
+            face_alpha,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _inner_layout_id: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let rect = prepaint.panel_rect;
+        let c = self.theme.colors;
+        if rect.size.width > px(0.0) && rect.size.height > px(0.0) {
+            if prepaint.shadow_alpha > 0.001 {
+                let mut shadows = elevation::shadow(&self.theme);
+                if prepaint.shadow_alpha < 1.0 {
+                    for s in &mut shadows {
+                        s.color.a *= prepaint.shadow_alpha;
+                    }
+                }
+                window.paint_shadows(rect, prepaint.radii, &shadows);
+            }
+            if prepaint.surface_alpha > 0.001 {
+                let bg = Rgba {
+                    a: c.surface_2.a * prepaint.surface_alpha,
+                    ..c.surface_2
+                };
+                window.paint_quad(gpui::fill(rect, bg).corner_radii(prepaint.radii));
+            }
+            window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
+                self.inner.paint(window, cx);
+            });
+            if prepaint.face_alpha > 0.001
+                && let Some(fc) = self.origin_color
+            {
+                let face_bg = Rgba {
+                    a: fc.a * prepaint.face_alpha,
+                    ..fc
+                };
+                window.paint_quad(gpui::fill(rect, face_bg).corner_radii(prepaint.radii));
+            }
+            if prepaint.surface_alpha > 0.001 {
+                let border = Rgba {
+                    a: c.outline_soft.a * prepaint.surface_alpha,
+                    ..c.outline_soft
+                };
+                window.paint_quad(quad(
+                    rect,
+                    prepaint.radii,
+                    transparent_black(),
+                    Edges::all(px(1.0)),
+                    border,
+                    BorderStyle::Solid,
+                ));
+            }
+        }
+
+        if self.open
+            && let Some(dismiss) = self.on_dismiss.clone()
+        {
+            let hit_bounds = prepaint.hit_bounds;
+            let ignore_trigger = if self.anchor.is_some() {
+                None
+            } else {
+                Some(self.trigger_bounds.clone())
+            };
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture
+                    && !hit_bounds.contains(&ev.position)
+                    && !ignore_trigger
+                        .as_ref()
+                        .and_then(|tb| tb.get())
+                        .is_some_and(|tb| tb.contains(&ev.position))
+                {
+                    dismiss(window, cx);
+                }
+            });
+        }
+    }
+}
+
 /// Anchored floating option list with keyboard navigation, automatic viewport flipping/clamping,
-/// click-outside and `Esc` dismissal, and staggered `POP` entrance.
+/// click-outside and `Esc` dismissal, and physical-origin morph + staggered `POP` entrance.
 ///
 /// The caller owns `open: bool`, toggling it from the trigger's click handler and resetting it to
 /// `false` in [`Menu::on_dismiss`].
@@ -1160,6 +1466,8 @@ pub struct Menu {
     max_width: f32,
     esc_interceptor: bool,
     anchor: Option<Bounds<Pixels>>,
+    origin_color: Option<Rgba>,
+    origin_radius: Option<f32>,
     fill: bool,
     items: Vec<MenuItem>,
     on_dismiss: Option<MenuDismissFn>,
@@ -1181,6 +1489,8 @@ impl Menu {
             max_width: 320.0,
             esc_interceptor: true,
             anchor: None,
+            origin_color: None,
+            origin_radius: None,
             fill: false,
             items: Vec::new(),
             on_dismiss: None,
@@ -1236,6 +1546,18 @@ impl Menu {
         self
     }
 
+    /// Opener fill color for morph color handover (`face_opacity`).
+    pub fn origin_color(mut self, color: Option<Rgba>) -> Self {
+        self.origin_color = color;
+        self
+    }
+
+    /// Opener corner radius in logical px for morph radius interpolation.
+    pub fn origin_radius(mut self, radius: Option<f32>) -> Self {
+        self.origin_radius = radius;
+        self
+    }
+
     /// Opens the panel at fixed window bounds instead of next to the trigger (a context menu at
     /// the pointer is a zero-size anchor). A press on the trigger then dismisses like any press
     /// outside the panel.
@@ -1273,13 +1595,17 @@ impl RenderOnce for Menu {
         let state =
             window.use_keyed_state(state_id, cx, |_, cx| MenuState::new(cx, preferred_side));
 
+        let at = motion::now();
         let currently_focused = window.focused(cx);
+        let focus_in_panel = state.read(cx).panel_focus.contains_focused(window, cx);
         let (
+            morph_state,
             opened_at,
             highlighted,
             keyboard_nav,
             resolved_side_cell,
             trigger_bounds_cell,
+            panel_size_cell,
             panel_bounds_cell,
             panel_focus,
             prev_focus_cell,
@@ -1287,7 +1613,8 @@ impl RenderOnce for Menu {
         ) = state.update(cx, |s, _| {
             if self.open && !s.was_open {
                 s.was_open = true;
-                s.opened_at = Some(motion::now());
+                s.opened_at = Some(at);
+                s.morph.open_at(at);
                 s.highlighted = None;
                 s.keyboard_nav = false;
                 s.resolved_side.set(preferred_side);
@@ -1296,10 +1623,21 @@ impl RenderOnce for Menu {
                 window.focus(&s.panel_focus);
             } else if !self.open && s.was_open {
                 s.was_open = false;
-                s.opened_at = None;
+                s.morph.close_at(at);
                 s.highlighted = None;
                 s.keyboard_nav = false;
-                *s.prev_focus.borrow_mut() = None;
+                if focus_in_panel {
+                    if let Some(prev) = s.prev_focus.borrow_mut().take() {
+                        window.focus(&prev);
+                    } else {
+                        window.blur();
+                    }
+                } else {
+                    *s.prev_focus.borrow_mut() = None;
+                }
+            }
+            if !self.open && !s.morph.is_visible_at(at) {
+                s.opened_at = None;
             }
             if let Some(ix) = s.highlighted
                 && !self.items.get(ix).is_some_and(MenuItem::is_selectable)
@@ -1307,17 +1645,21 @@ impl RenderOnce for Menu {
                 s.highlighted = None;
             }
             (
+                s.morph,
                 s.opened_at,
                 s.highlighted,
                 s.keyboard_nav,
                 s.resolved_side.clone(),
                 s.trigger_bounds.clone(),
+                s.panel_size.clone(),
                 s.panel_bounds.clone(),
                 s.panel_focus.clone(),
                 s.prev_focus.clone(),
                 s.scroll.clone(),
             )
         });
+
+        let visible = self.open || morph_state.is_visible_at(at);
 
         if self.open && self.esc_interceptor {
             let esc_id = ElementId::NamedChild(Box::new(base_id.clone()), "esc".into());
@@ -1347,23 +1689,27 @@ impl RenderOnce for Menu {
                     .size_full(),
             );
 
-        let panel = self.open.then(|| {
+        let panel = visible.then(|| {
             let anchor_opt = self.anchor.or_else(|| trigger_bounds_cell.get());
-            if anchor_opt.is_none() {
+            if self.open && anchor_opt.is_none() {
                 window.refresh();
             }
-            let anchor = anchor_opt.unwrap_or_default();
 
-            let click_outside_trigger = if self.anchor.is_some() {
-                Rc::new(Cell::new(None))
-            } else {
-                trigger_bounds_cell.clone()
-            };
-            let outside_overlay = outside_press_overlay(
-                panel_bounds_cell.clone(),
-                click_outside_trigger,
-                self.on_dismiss.clone(),
-            );
+            let dismiss_cancel = self.on_dismiss.clone();
+            let pf_cancel = panel_focus.clone();
+            let prev_cancel = prev_focus_cell.clone();
+            let on_dismiss: MenuDismissFn = Rc::new(move |window, cx| {
+                if pf_cancel.contains_focused(window, cx) {
+                    if let Some(prev) = prev_cancel.borrow_mut().take() {
+                        window.focus(&prev);
+                    } else {
+                        window.blur();
+                    }
+                }
+                if let Some(d) = &dismiss_cancel {
+                    d(window, cx);
+                }
+            });
 
             let state_hl = state.clone();
             let on_highlight: HighlightFn = Rc::new(move |ix, by_kb, _, cx| {
@@ -1403,22 +1749,6 @@ impl RenderOnce for Menu {
                 }
             });
 
-            let dismiss_cancel = self.on_dismiss.clone();
-            let pf_cancel = panel_focus.clone();
-            let prev_cancel = prev_focus_cell.clone();
-            let on_dismiss: MenuDismissFn = Rc::new(move |window, cx| {
-                if pf_cancel.contains_focused(window, cx) {
-                    if let Some(prev) = prev_cancel.borrow_mut().take() {
-                        window.focus(&prev);
-                    } else {
-                        window.blur();
-                    }
-                }
-                if let Some(d) = &dismiss_cancel {
-                    d(window, cx);
-                }
-            });
-
             let dismiss_tab = self.on_dismiss.clone();
             let prev_tab = prev_focus_cell.clone();
             let on_tab: TabFn = Rc::new(move |is_prev, window, cx| {
@@ -1435,8 +1765,13 @@ impl RenderOnce for Menu {
                 }
             });
 
+            let content_opacity = if self.open {
+                1.0
+            } else {
+                morph_state.content_opacity_at(at)
+            };
             let panel_id = ElementId::NamedChild(Box::new(base_id.clone()), "panel".into());
-            let list = MenuList::new(panel_id, &self.theme, self.items)
+            let mut list = MenuList::new(panel_id, &self.theme, self.items)
                 .item_id_prefix(base_id.clone())
                 .density(self.density)
                 .min_width(self.min_width)
@@ -1444,24 +1779,37 @@ impl RenderOnce for Menu {
                 .highlighted(highlighted, keyboard_nav)
                 .opened_at(opened_at)
                 .entrance_side(resolved_side_cell.get())
-                .focus(panel_focus)
+                .content_opacity(content_opacity)
+                .animate_items(self.open)
+                .occlude(self.open)
                 .scroll(scroll)
                 .on_highlight(on_highlight)
                 .on_select(on_select)
-                .on_dismiss(on_dismiss)
-                .on_tab(on_tab)
-                .extra_overlay(outside_overlay);
+                .on_dismiss(on_dismiss.clone())
+                .on_tab(on_tab);
+            if self.open {
+                list = list.focus(panel_focus);
+            }
 
-            let side_cell = resolved_side_cell;
-            deferred(
-                Positioned::new(anchor)
-                    .preferred_side(self.side)
-                    .align(self.align)
-                    .offset(px(MENU_OFFSET))
-                    .margin(px(VIEWPORT_MARGIN))
-                    .on_position(move |pos: ResolvedPosition| side_cell.set(pos.side))
-                    .child(list),
-            )
+            deferred(MorphMenuElement {
+                inner: list.into_any_element(),
+                morph: morph_state,
+                open: self.open,
+                preferred_side: self.side,
+                align: self.align,
+                offset: px(MENU_OFFSET),
+                margin: px(VIEWPORT_MARGIN),
+                anchor: self.anchor,
+                trigger_bounds: trigger_bounds_cell,
+                panel_size: panel_size_cell,
+                panel_bounds: panel_bounds_cell,
+                resolved_side: resolved_side_cell,
+                final_radius: Radius::MD,
+                origin_radius: self.origin_radius,
+                origin_color: self.origin_color,
+                theme: self.theme,
+                on_dismiss: self.open.then_some(on_dismiss),
+            })
             .with_priority(1)
         });
 
@@ -1671,11 +2019,14 @@ mod tests {
         );
 
         // Re-open and click outside (far corner of the window).
-        testing::click_id(vcx, "m-trigger");
+        press(vcx, "tab enter");
         assert!(view.read_with(vcx, |h, _| h.open));
         testing::click_at(vcx, gpui::point(px(700.0), px(500.0)));
         vcx.run_until_parked();
         assert!(!view.read_with(vcx, |h, _| h.open));
+        // Outside click also restores focus to trigger so Enter re-opens immediately.
+        press(vcx, "enter");
+        assert!(view.read_with(vcx, |h, _| h.open));
     }
 
     #[gpui::test]
@@ -1800,5 +2151,58 @@ mod tests {
         check_texts(&at, &frame.texts, true, &mut bad);
         audit_scene(&at, &frame, "menu-panel", &["menu-panel"], &mut bad);
         assert!(bad.is_empty(), "layout audit failed: {bad:#?}");
+    }
+
+    #[gpui::test]
+    fn menu_morph_grows_from_trigger_folds_back_on_close_and_settles_idle(
+        cx: &mut TestAppContext,
+    ) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_host(cx, false, false);
+        assert_idle(vcx);
+
+        let trigger = testing::bounds_of(vcx, "m-trigger").expect("trigger");
+        testing::click_id(vcx, "m-trigger");
+        assert!(view.read_with(vcx, |h, _| h.open));
+
+        // Frame 0: morph starts at trigger origin.
+        let panel_start = testing::bounds_of(vcx, "menu-panel").expect("panel start");
+        assert!(
+            (panel_start.origin.x - trigger.origin.x).abs() < px(2.0)
+                && (panel_start.origin.y - trigger.origin.y).abs() < px(2.0),
+            "menu morph starts at trigger origin: {panel_start:?} vs {trigger:?}"
+        );
+
+        // Halfway through 450 ms open, panel is travelling toward final position.
+        crate::motion::testing::advance(Duration::from_millis(200));
+        render_frame(vcx);
+        let panel_mid = testing::bounds_of(vcx, "menu-panel").expect("panel mid");
+        assert_ne!(panel_mid.origin.y, panel_start.origin.y);
+
+        // Settle open -> zero idle frames.
+        settle(vcx);
+        assert_idle(vcx);
+        let panel_open = testing::bounds_of(vcx, "menu-panel").expect("panel open");
+        assert!(panel_open.top() >= trigger.bottom());
+
+        // Dismiss via Esc -> model closes immediately, panel stays visible while folding (320 ms),
+        // then unmounts and reaches zero idle frames.
+        press(vcx, "escape");
+        vcx.run_until_parked();
+        assert!(!view.read_with(vcx, |h, _| h.open));
+        crate::motion::testing::advance(Duration::from_millis(120));
+        render_frame(vcx);
+        assert!(
+            testing::bounds_of(vcx, "menu-panel").is_some(),
+            "menu panel stays visible while folding back into trigger"
+        );
+
+        settle(vcx);
+        assert_idle(vcx);
+        assert!(
+            testing::bounds_of(vcx, "menu-panel").is_none(),
+            "menu panel unmounts once morph close lands"
+        );
     }
 }

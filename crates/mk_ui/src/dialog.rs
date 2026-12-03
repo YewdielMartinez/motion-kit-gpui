@@ -4,8 +4,10 @@
 //! Parity notes vs web (`dialog.css` / `dialog/engine.ts`):
 //! - Web uses native `<dialog>` top-layer and `backdrop-filter: blur(4px)`. GPUI has no per-element
 //!   backdrop blur, so the backdrop paints `theme.colors.scrim` faded in lockstep with the surface.
-//! - Desktop durations use `450 ms` open (`duration::BASE`) and `250 ms` close (`duration::FAST`)
-//!   with `Morph` (`SIGNATURE` / `CLOSE`) or `Sheet` (`ease::SHEET` / `ease::CLOSE`).
+//! - Desktop Morph uses `700 ms` open (`DIALOG_OPEN_DURATION`) and `500 ms` close
+//!   (`DIALOG_CLOSE_DURATION`) with `300 ms` opener color handover (`SURFACE_COLOR_DURATION`) and
+//!   `Morph` (`SIGNATURE` / `CLOSE`); Sheet uses `duration::BASE` / `duration::FAST` with
+//!   `ease::SHEET` / `ease::CLOSE`.
 //! - Web drag-to-dismiss, shared-element text flight, and floating lift are omitted here; width is
 //!   clamped to `viewport.width - 32` and the body scrolls with a `ScrollHandle`.
 //!
@@ -24,10 +26,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ContentMask, Context, Corners, Edges, Element, ElementId,
-    Entity, FocusHandle, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Modifiers,
-    MouseButton, ParentElement, Pixels, Position, RenderOnce, ScrollHandle, SharedString, Style,
-    Subscription, Window, actions, deferred, div, point, prelude::*, px, quad, relative,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, Context, Corner, Corners, Edges, Element,
+    ElementId, Entity, FocusHandle, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
+    Modifiers, MouseButton, ParentElement, Pixels, Position, RenderOnce, ScrollHandle,
+    SharedString, Style, Subscription, Window, actions, anchored, deferred, div, point, prelude::*,
+    px, quad, relative,
 };
 use mk_icons::Icon;
 use mk_theme::{Radius, Rgba, Theme, tokens};
@@ -108,6 +111,8 @@ pub struct Dialog {
     theme: Theme,
     open: bool,
     origin: Option<Bounds<Pixels>>,
+    origin_color: Option<Rgba>,
+    origin_radius: Option<f32>,
     variant: DialogVariant,
     size: DialogSize,
     size_set: bool,
@@ -131,6 +136,8 @@ impl Dialog {
             theme: *theme,
             open: false,
             origin: None,
+            origin_color: None,
+            origin_radius: None,
             variant: DialogVariant::default(),
             size: DialogSize::default(),
             size_set: false,
@@ -156,6 +163,18 @@ impl Dialog {
     /// Physical trigger bounds in window coordinates for [`DialogVariant::Morph`].
     pub fn origin(mut self, origin: Option<Bounds<Pixels>>) -> Self {
         self.origin = origin;
+        self
+    }
+
+    /// Opener fill color for [`DialogVariant::Morph`] color handover (`face_opacity`).
+    pub fn origin_color(mut self, color: Option<Rgba>) -> Self {
+        self.origin_color = color;
+        self
+    }
+
+    /// Opener corner radius in logical px for [`DialogVariant::Morph`] radius interpolation.
+    pub fn origin_radius(mut self, radius: Option<f32>) -> Self {
+        self.origin_radius = radius;
         self
     }
 
@@ -236,6 +255,7 @@ impl ParentElement for Dialog {
 struct DialogState {
     morph: Morph,
     sheet: Tween<f32>,
+    backdrop: Tween<f32>,
     was_open: bool,
     focus: FocusHandle,
     prev_focus: Option<FocusHandle>,
@@ -266,8 +286,10 @@ impl DialogState {
         });
 
         Self {
-            morph: Morph::new().with_durations(motion::duration::BASE, motion::duration::FAST),
+            morph: Morph::new()
+                .with_durations(motion::DIALOG_OPEN_DURATION, motion::DIALOG_CLOSE_DURATION),
             sheet: Tween::new(0.0),
+            backdrop: Tween::new(0.0),
             was_open: false,
             focus,
             prev_focus: None,
@@ -278,7 +300,14 @@ impl DialogState {
         }
     }
 
-    fn sync(&mut self, open: bool, variant: DialogVariant, window: &mut Window, cx: &mut App) {
+    fn sync(
+        &mut self,
+        open: bool,
+        variant: DialogVariant,
+        at: std::time::Instant,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         self.open_flag.set(open);
         if open && !self.was_open {
             let current = window.focused(cx);
@@ -286,11 +315,13 @@ impl DialogState {
                 self.prev_focus = current;
             }
             window.focus(&self.focus);
+            self.backdrop
+                .to_at(1.0, motion::DIALOG_CLOSE_DURATION, motion::ease::SIGNATURE, at);
             match variant {
-                DialogVariant::Morph => self.morph.open(),
+                DialogVariant::Morph => self.morph.open_at(at),
                 DialogVariant::Sheet => {
                     self.sheet
-                        .to(1.0, motion::duration::BASE, motion::ease::SHEET);
+                        .to_at(1.0, motion::duration::BASE, motion::ease::SHEET, at);
                 }
             }
         } else if !open && self.was_open {
@@ -299,11 +330,13 @@ impl DialogState {
             } else if self.focus.contains_focused(window, cx) {
                 window.blur();
             }
+            self.backdrop
+                .to_at(0.0, motion::DIALOG_CLOSE_DURATION, motion::ease::CLOSE, at);
             match variant {
-                DialogVariant::Morph => self.morph.close(),
+                DialogVariant::Morph => self.morph.close_at(at),
                 DialogVariant::Sheet => {
                     self.sheet
-                        .to(0.0, motion::duration::FAST, motion::ease::CLOSE);
+                        .to_at(0.0, motion::duration::FAST, motion::ease::CLOSE, at);
                 }
             }
         }
@@ -367,6 +400,8 @@ enum SurfaceMotion {
     Morph {
         state: Morph,
         origin: Option<Bounds<Pixels>>,
+        origin_color: Option<Rgba>,
+        origin_radius: Option<f32>,
         final_radius: f32,
     },
     Sheet {
@@ -377,6 +412,7 @@ enum SurfaceMotion {
 
 struct DialogSurfaceElement {
     state_entity: Entity<DialogState>,
+    open: bool,
     motion: SurfaceMotion,
     theme: Theme,
     child: AnyElement,
@@ -389,6 +425,10 @@ struct DialogSurfaceLayout {
 struct DialogSurfacePrepaint {
     rect: Bounds<Pixels>,
     radii: Corners<Pixels>,
+    surface_alpha: f32,
+    shadow_alpha: f32,
+    face_color: Option<Rgba>,
+    face_alpha: f32,
 }
 
 impl IntoElement for DialogSurfaceElement {
@@ -439,60 +479,118 @@ impl Element for DialogSurfaceElement {
         let child_bounds = window.layout_bounds(layout.child_layout);
         let vp = window.viewport_size();
 
-        let (rect, radii, delta) = match self.motion {
-            SurfaceMotion::Morph {
-                state,
-                origin,
-                final_radius,
-            } => {
-                let final_x = ((vp.width - child_bounds.size.width) * 0.5).max(px(0.0));
-                let final_y = ((vp.height - child_bounds.size.height) * 0.5).max(px(0.0));
-                let final_bounds = Bounds::new(point(final_x, final_y), child_bounds.size);
+        let (rect, radii, delta, surface_alpha, shadow_alpha, face_color, face_alpha) =
+            match self.motion {
+                SurfaceMotion::Morph {
+                    state,
+                    origin,
+                    origin_color,
+                    origin_radius,
+                    final_radius,
+                } => {
+                    let final_x = ((vp.width - child_bounds.size.width) * 0.5).max(px(0.0));
+                    let final_y = ((vp.height - child_bounds.size.height) * 0.5).max(px(0.0));
+                    let final_bounds = Bounds::new(point(final_x, final_y), child_bounds.size);
 
-                let frame = state.tick(window, origin, final_bounds);
-                // Keep state entity synchronized if Morph completed, though Morph is read-only in tick.
-                let _ = &self.state_entity;
+                    let frame = state.surface_tick(window, origin, final_bounds);
+                    let _ = &self.state_entity;
 
-                let (rect, progress) = match frame {
-                    Some(f) => (f.rect, f.progress),
-                    None => (final_bounds, 0.0),
-                };
-                let start_r = origin
-                    .map(|b| (f32::from(b.size.height) * 0.5).min(Radius::MD))
-                    .unwrap_or(final_radius);
-                let r = motion::lerp(start_r, final_radius, progress).max(0.0);
-                let delta = rect.center() - child_bounds.center();
-                let delta = point(delta.x.round(), delta.y.round());
-                (rect, Corners::all(px(r)), delta)
-            }
-            SurfaceMotion::Sheet {
-                state,
-                final_radius,
-            } => {
-                let final_x = ((vp.width - child_bounds.size.width) * 0.5).max(px(0.0));
-                let final_y = (vp.height - child_bounds.size.height).max(px(0.0));
-                let progress = state.tick(window).clamp(0.0, 1.0);
-                let offset_y = child_bounds.size.height * (1.0 - progress);
-                let rect = Bounds::new(point(final_x, final_y + offset_y), child_bounds.size);
-                let radii = Corners {
-                    top_left: px(final_radius),
-                    top_right: px(final_radius),
-                    bottom_right: px(0.0),
-                    bottom_left: px(0.0),
-                };
-                let delta = rect.origin - child_bounds.origin;
-                let delta = point(delta.x.round(), delta.y.round());
-                (rect, radii, delta)
-            }
+                    let (rect, progress, face_opacity, surface_opacity) = match frame {
+                        Some(f) => (f.rect, f.progress, f.face_opacity, f.surface_opacity),
+                        None => (origin.unwrap_or(final_bounds), 0.0, 0.0, 0.0),
+                    };
+                    let start_r = match origin {
+                        Some(orig) => origin_radius
+                            .unwrap_or_else(|| (f32::from(orig.size.height) * 0.5).min(final_radius)),
+                        None => origin_radius.unwrap_or(final_radius),
+                    };
+                    let r = motion::lerp(start_r, final_radius, progress).max(0.0);
+                    let radii = Corners::all(px(r)).clamp_radii_for_quad_size(rect.size);
+
+                    // `shapeOf` alignment: anchor the child's clamped opener region to `rect` so
+                    // corners near the trigger grow outward instead of pulling the header off-clip.
+                    let content_origin = match origin {
+                        Some(orig) => {
+                            let cw = orig.size.width.min(final_bounds.size.width);
+                            let ch = orig.size.height.min(final_bounds.size.height);
+                            let clamped_left = (orig.origin.x - final_bounds.origin.x)
+                                .clamp(px(0.0), (final_bounds.size.width - cw).max(px(0.0)));
+                            let clamped_top = (orig.origin.y - final_bounds.origin.y)
+                                .clamp(px(0.0), (final_bounds.size.height - ch).max(px(0.0)));
+                            let t_inv = (1.0 - progress).max(0.0);
+                            point(
+                                rect.origin.x
+                                    + ((orig.size.width - cw) * 0.5 - clamped_left) * t_inv,
+                                rect.origin.y
+                                    + ((orig.size.height - ch) * 0.5 - clamped_top) * t_inv,
+                            )
+                        }
+                        None => {
+                            let c = rect.center();
+                            point(
+                                c.x - child_bounds.size.width * 0.5,
+                                c.y - child_bounds.size.height * 0.5,
+                            )
+                        }
+                    };
+                    let delta = content_origin - child_bounds.origin;
+                    let delta = point(delta.x.round(), delta.y.round());
+                    let shadow_alpha = (progress * surface_opacity).clamp(0.0, 1.0);
+                    let face_alpha = if origin_color.is_some() {
+                        (face_opacity * surface_opacity).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (
+                        rect,
+                        radii,
+                        delta,
+                        surface_opacity,
+                        shadow_alpha,
+                        origin_color,
+                        face_alpha,
+                    )
+                }
+                SurfaceMotion::Sheet {
+                    state,
+                    final_radius,
+                } => {
+                    let final_x = ((vp.width - child_bounds.size.width) * 0.5).max(px(0.0));
+                    let final_y = (vp.height - child_bounds.size.height).max(px(0.0));
+                    let progress = state.tick(window).clamp(0.0, 1.0);
+                    let offset_y = child_bounds.size.height * (1.0 - progress);
+                    let rect = Bounds::new(point(final_x, final_y + offset_y), child_bounds.size);
+                    let radii = Corners {
+                        top_left: px(final_radius),
+                        top_right: px(final_radius),
+                        bottom_right: px(0.0),
+                        bottom_left: px(0.0),
+                    };
+                    let delta = rect.origin - child_bounds.origin;
+                    let delta = point(delta.x.round(), delta.y.round());
+                    (rect, radii, delta, 1.0, progress, None, 0.0)
+                }
+            };
+
+        let prepaint_mask = if self.open {
+            rect
+        } else {
+            Bounds::default()
         };
-
-        window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
+        window.with_content_mask(Some(ContentMask { bounds: prepaint_mask }), |window| {
             window.with_element_offset(delta, |window| {
                 self.child.prepaint(window, cx);
             });
         });
 
-        DialogSurfacePrepaint { rect, radii }
+        DialogSurfacePrepaint {
+            rect,
+            radii,
+            surface_alpha,
+            shadow_alpha,
+            face_color,
+            face_alpha,
+        }
     }
 
     fn paint(
@@ -506,16 +604,25 @@ impl Element for DialogSurfaceElement {
         cx: &mut App,
     ) {
         let c = self.theme.colors;
-        let shadows = elevation::shadow(&self.theme);
-        window.paint_shadows(prepaint.rect, prepaint.radii, &shadows);
-        window.paint_quad(quad(
-            prepaint.rect,
-            prepaint.radii,
-            c.surface_2,
-            Edges::all(px(1.0)),
-            c.outline_soft,
-            BorderStyle::Solid,
-        ));
+        if prepaint.rect.size.width <= px(0.0) || prepaint.rect.size.height <= px(0.0) {
+            return;
+        }
+        if prepaint.shadow_alpha > 0.001 {
+            let mut shadows = elevation::shadow(&self.theme);
+            if prepaint.shadow_alpha < 1.0 {
+                for s in &mut shadows {
+                    s.color.a *= prepaint.shadow_alpha;
+                }
+            }
+            window.paint_shadows(prepaint.rect, prepaint.radii, &shadows);
+        }
+        if prepaint.surface_alpha > 0.001 {
+            let bg = Rgba {
+                a: c.surface_2.a * prepaint.surface_alpha,
+                ..c.surface_2
+            };
+            window.paint_quad(gpui::fill(prepaint.rect, bg).corner_radii(prepaint.radii));
+        }
         window.with_content_mask(
             Some(ContentMask {
                 bounds: prepaint.rect,
@@ -524,6 +631,29 @@ impl Element for DialogSurfaceElement {
                 self.child.paint(window, cx);
             },
         );
+        if prepaint.face_alpha > 0.001
+            && let Some(fc) = prepaint.face_color
+        {
+            let face_bg = Rgba {
+                a: fc.a * prepaint.face_alpha,
+                ..fc
+            };
+            window.paint_quad(gpui::fill(prepaint.rect, face_bg).corner_radii(prepaint.radii));
+        }
+        if prepaint.surface_alpha > 0.001 {
+            let border = Rgba {
+                a: c.outline_soft.a * prepaint.surface_alpha,
+                ..c.outline_soft
+            };
+            window.paint_quad(quad(
+                prepaint.rect,
+                prepaint.radii,
+                gpui::transparent_black(),
+                Edges::all(px(1.0)),
+                border,
+                BorderStyle::Solid,
+            ));
+        }
     }
 }
 
@@ -534,30 +664,39 @@ impl RenderOnce for Dialog {
         let state_entity = window.use_keyed_state(state_id, cx, DialogState::new);
 
         let at = motion::now();
-        let (morph_state, sheet_state, dialog_focus, scroll_handle, last_tab_forward) =
-            state_entity.update(cx, |s, cx| {
-                s.sync(self.open, self.variant, window, cx);
-                (
-                    s.morph,
-                    s.sheet,
-                    s.focus.clone(),
-                    s.scroll.clone(),
-                    s.last_tab_forward.clone(),
-                )
-            });
+        let (
+            morph_state,
+            sheet_state,
+            backdrop_state,
+            dialog_focus,
+            scroll_handle,
+            last_tab_forward,
+        ) = state_entity.update(cx, |s, cx| {
+            s.sync(self.open, self.variant, at, window, cx);
+            (
+                s.morph,
+                s.sheet,
+                s.backdrop,
+                s.focus.clone(),
+                s.scroll.clone(),
+                s.last_tab_forward.clone(),
+            )
+        });
 
-        let visible = match self.variant {
+        let surface_visible = match self.variant {
             DialogVariant::Morph => morph_state.is_visible_at(at),
             DialogVariant::Sheet => {
                 self.open || sheet_state.is_running_at(at) || sheet_state.value_at(at) > 0.0
             }
         };
+        let visible = surface_visible || backdrop_state.is_running_at(at);
 
         #[cfg(test)]
         crate::render_log::note(&self.id, visible);
         if !visible {
             return div().into_any_element();
         }
+        let backdrop_progress = backdrop_state.tick(window).clamp(0.0, 1.0);
 
         if self.open {
             let watch = window.use_keyed_state(
@@ -583,12 +722,9 @@ impl RenderOnce for Dialog {
         let vp_w = f32::from(vp.width);
         let vp_h = f32::from(vp.height);
 
-        let (progress, content_opacity) = match self.variant {
-            DialogVariant::Morph => (
-                morph_state.progress_at(at),
-                morph_state.content_opacity_at(at),
-            ),
-            DialogVariant::Sheet => (sheet_state.value_at(at).clamp(0.0, 1.0), 1.0),
+        let content_opacity = match self.variant {
+            DialogVariant::Morph => morph_state.content_opacity_at(at),
+            DialogVariant::Sheet => 1.0,
         };
 
         let target_w = match self.variant {
@@ -768,6 +904,8 @@ impl RenderOnce for Dialog {
             DialogVariant::Morph => SurfaceMotion::Morph {
                 state: morph_state,
                 origin: self.origin,
+                origin_color: self.origin_color,
+                origin_radius: self.origin_radius,
                 final_radius,
             },
             DialogVariant::Sheet => SurfaceMotion::Sheet {
@@ -778,6 +916,7 @@ impl RenderOnce for Dialog {
 
         let surface = DialogSurfaceElement {
             state_entity,
+            open: self.open,
             motion: surface_motion,
             theme: self.theme,
             child: surface_content,
@@ -791,7 +930,7 @@ impl RenderOnce for Dialog {
             .absolute()
             .inset_0()
             .bg(Rgba {
-                a: c.scrim.a * progress,
+                a: c.scrim.a * backdrop_progress,
                 ..c.scrim
             })
             .when(self.open, |d| {
@@ -814,7 +953,14 @@ impl RenderOnce for Dialog {
             .child(backdrop)
             .child(surface);
 
-        deferred(overlay).with_priority(10).into_any_element()
+        deferred(
+            anchored()
+                .position(point(px(0.0), px(0.0)))
+                .anchor(Corner::TopLeft)
+                .child(overlay),
+        )
+        .with_priority(10)
+        .into_any_element()
     }
 }
 
@@ -833,7 +979,7 @@ mod tests {
     use super::*;
     use crate::Button;
     use crate::motion::testing::{
-        assert_idle, freeze_clock, reduced_motion_override, render_frame, settle,
+        FrameProbe, assert_idle, freeze_clock, reduced_motion_override, render_frame, settle,
     };
     use crate::testing::{self, press};
 
@@ -842,6 +988,8 @@ mod tests {
         variant: DialogVariant,
         size: DialogSize,
         origin: Option<Bounds<Pixels>>,
+        origin_color: Option<Rgba>,
+        origin_radius: Option<f32>,
         close_on_backdrop: bool,
         close_on_esc: bool,
         with_footer: bool,
@@ -860,6 +1008,8 @@ mod tests {
                 variant: DialogVariant::Morph,
                 size: DialogSize::Md,
                 origin: None,
+                origin_color: None,
+                origin_radius: None,
                 close_on_backdrop: true,
                 close_on_esc: true,
                 with_footer: true,
@@ -886,6 +1036,7 @@ mod tests {
                 .id("dlg-open-btn")
                 .debug_selector(|| "dlg-open-btn".to_string())
                 .track_focus(&self.trigger_focus)
+                .w(px(96.0))
                 .px(px(12.0))
                 .py(px(6.0))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -908,6 +1059,8 @@ mod tests {
             let mut dlg = Dialog::new("dlg", &t)
                 .open(self.open)
                 .origin(self.origin)
+                .origin_color(self.origin_color)
+                .origin_radius(self.origin_radius)
                 .variant(self.variant)
                 .size(self.size)
                 .close_on_backdrop(self.close_on_backdrop)
@@ -991,16 +1144,16 @@ mod tests {
         let origin = view.read_with(vcx, |v, _| v.origin).unwrap();
         let b_start = testing::bounds_of(vcx, "dlg").unwrap();
         assert!(
-            (b_start.center().x - origin.center().x).abs() < px(2.0)
-                && (b_start.center().y - origin.center().y).abs() < px(2.0),
-            "morph starts centered at trigger origin"
+            (b_start.origin.x - origin.origin.x).abs() < px(2.0)
+                && (b_start.origin.y - origin.origin.y).abs() < px(2.0),
+            "morph aligns top-left with trigger origin via shapeOf clamping: {b_start:?} vs {origin:?}"
         );
 
-        // Advance halfway through open (450 ms).
-        crate::motion::testing::advance(Duration::from_millis(225));
+        // Advance past 450 ms into open (700 ms total): still animating.
+        crate::motion::testing::advance(Duration::from_millis(500));
         render_frame(vcx);
         let b_mid = testing::bounds_of(vcx, "dlg").unwrap();
-        assert_ne!(b_mid.center(), b_start.center());
+        assert_ne!(b_mid.origin, b_start.origin);
 
         // Settle open: 0 frames at rest.
         settle(vcx);
@@ -1008,12 +1161,16 @@ mod tests {
         let b_open = testing::bounds_of(vcx, "dlg").unwrap();
         assert_eq!(f32::from(b_open.size.width), 440.0);
 
-        // Close via Esc: restores focus to trigger immediately, animates back to origin, then settles idle.
+        // Close via Esc: restores focus to trigger immediately, animates back to origin over 500 ms.
         press(vcx, "escape");
         vcx.run_until_parked();
         assert!(testing::is_focused(vcx, &trigger_focus));
-        // Still visible during the 250 ms close animation.
-        assert!(testing::bounds_of(vcx, "dlg").is_some());
+        crate::motion::testing::advance(Duration::from_millis(300));
+        render_frame(vcx);
+        assert!(
+            testing::bounds_of(vcx, "dlg").is_some(),
+            "still visible 300 ms into 500 ms close animation"
+        );
 
         settle(vcx);
         assert_idle(vcx);
@@ -1171,5 +1328,94 @@ mod tests {
             f32::from(tall_b.size.height) <= max_h + 1.0,
             "tall dialog clamps to max_h"
         );
+    }
+
+    #[gpui::test]
+    fn dialog_fallback_without_origin_fades_and_settles_idle(cx: &mut TestAppContext) {
+        let _clock = freeze_clock();
+        let _motion = reduced_motion_override(false);
+        let (view, vcx) = testing::open_window(cx, |_, cx| DialogHarness::new(cx));
+        assert_idle(vcx);
+
+        view.update(vcx, |h, cx| {
+            h.origin = None;
+            h.open = true;
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(
+            probe.requested() > 0,
+            "fallback morph + backdrop must animate"
+        );
+
+        settle(vcx);
+        assert_idle(vcx);
+        let b = testing::bounds_of(vcx, "dlg").unwrap();
+        assert_eq!(f32::from(b.size.width), 440.0);
+
+        view.update(vcx, |h, cx| {
+            h.open = false;
+            cx.notify();
+        });
+        render_frame(vcx);
+        settle(vcx);
+        assert_idle(vcx);
+        assert!(!crate::render_log::visible("dlg"));
+    }
+
+    struct NestedDialogHost {
+        open: bool,
+    }
+
+    impl Render for NestedDialogHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            let c = t.colors;
+            let this = cx.entity();
+            div().size_full().pl(px(180.0)).pt(px(140.0)).child(
+                Dialog::new("nested-dlg", &t)
+                    .open(self.open)
+                    .origin(Some(Bounds::new(
+                        point(px(200.0), px(160.0)),
+                        size(px(110.0), px(36.0)),
+                    )))
+                    .origin_color(Some(c.accent))
+                    .origin_radius(Some(18.0))
+                    .title("Nested")
+                    .on_close(move |_, cx| {
+                        this.update(cx, |s, cx| {
+                            s.open = false;
+                            cx.notify();
+                        });
+                    })
+                    .child("Anchored full-viewport backdrop"),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn dialog_backdrop_covers_full_viewport_when_nested_in_offset_container(
+        cx: &mut TestAppContext,
+    ) {
+        let _clock = freeze_clock();
+        let _motion = reduced_motion_override(false);
+        let (view, vcx) = testing::open_window(cx, |_, _| NestedDialogHost { open: true });
+        settle(vcx);
+        assert_idle(vcx);
+
+        let vp = vcx.update(|w, _| w.viewport_size());
+        let backdrop = testing::bounds_of(vcx, "nested-dlg-backdrop").unwrap();
+        assert_eq!(backdrop.origin, point(px(0.0), px(0.0)));
+        assert_eq!(backdrop.size, vp);
+
+        view.update(vcx, |h, cx| {
+            h.open = false;
+            cx.notify();
+        });
+        render_frame(vcx);
+        settle(vcx);
+        assert_idle(vcx);
+        assert!(!crate::render_log::visible("nested-dlg"));
     }
 }

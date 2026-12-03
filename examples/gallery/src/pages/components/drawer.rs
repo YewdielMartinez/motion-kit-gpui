@@ -111,8 +111,8 @@ pub fn render(
         .dividers(dividers)
         .title(p.tr("Panel de filtros", "Filter panel"))
         .description(p.tr(
-            "Entra desde su borde con SHEET (450 ms) y sale con CLOSE (250 ms).",
-            "Slides from its edge with SHEET (450 ms) and exits with CLOSE (250 ms).",
+            "Entra desde su borde con SHEET (560 ms); los paneles laterales cierran con power3.in (448 ms) y Bottom con SHEET (560 ms).",
+            "Slides in from its edge with SHEET (560 ms); side panels exit with power3.in (448 ms) and Bottom exits with SHEET (560 ms).",
         ))
         .on_close(move |_, cx| {
             this_close.update(cx, |g, cx| {
@@ -141,8 +141,8 @@ pub fn render(
                     "On desktop it floats with an 8 px inset and 24 px radius; below 680 px it snaps flush to the edge.",
                 ))
                 .child(p.tr(
-                    "En Bottom las esquinas inferiores quedan rectas y el ancho se centra hasta 720 px.",
-                    "Bottom drawers square their bottom corners and center up to 720 px wide.",
+                    "En Bottom las esquinas inferiores quedan rectas y el ancho se centra hasta 480 / 640 / 800 px según el tamaño (Sm / Md / Lg).",
+                    "Bottom drawers square their bottom corners and center up to 480 / 640 / 800 px wide by size (Sm / Md / Lg).",
                 )),
         );
 
@@ -150,8 +150,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Panel acoplado a un borde (Left, Right o Bottom) con curva SHEET al abrir y CLOSE al cerrar. Cierra con Esc o clic fuera y devuelve el foco.",
-            "Edge-docked sheet panel (Left, Right, or Bottom) with SHEET open and CLOSE exit curves. Esc or backdrop click closes and restores focus.",
+            "Panel acoplado a un borde (Left, Right o Bottom) con curva SHEET al abrir y cierre power3.in en laterales o SHEET en Bottom. Cierra con Esc o clic fuera y devuelve el foco.",
+            "Edge-docked sheet panel (Left, Right, or Bottom) with SHEET open and power3.in side / SHEET bottom exit curves. Esc or backdrop click closes and restores focus.",
         ),
         vec![p.example(
             p.tr("Left, Right y Bottom", "Left, Right, and Bottom"),

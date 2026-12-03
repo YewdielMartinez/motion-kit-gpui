@@ -1,7 +1,7 @@
 //! breadcrumb page.
 
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
-use mk_ui::{Breadcrumb, BreadcrumbItem, Icon};
+use mk_ui::{Breadcrumb, BreadcrumbItem, Button, Icon};
 
 use crate::app::Gallery;
 use crate::pages::P;
@@ -9,6 +9,7 @@ use crate::pages::P;
 #[derive(Clone, Default)]
 struct BreadcrumbPageState {
     depth: usize,
+    alt_route: bool,
     last_clicked: Option<usize>,
     expanded: bool,
 }
@@ -23,7 +24,7 @@ pub fn render(
     let c = t.colors;
     let st = g.state::<BreadcrumbPageState>().clone();
 
-    let all_items = [
+    let main_items = [
         BreadcrumbItem::new(p.tr("Inicio", "Home")).icon(Icon::Home),
         BreadcrumbItem::new(p.tr("Espacio", "Workspace")).icon(Icon::Folder),
         BreadcrumbItem::new("motion-kit-gpui"),
@@ -31,18 +32,79 @@ pub fn render(
         BreadcrumbItem::new("mk_ui"),
         BreadcrumbItem::new("breadcrumb.rs"),
     ];
-    let depth = st.depth.clamp(3, all_items.len());
-    let active_items: Vec<BreadcrumbItem> = all_items[..depth].to_vec();
+    let alt_items = [
+        BreadcrumbItem::new(p.tr("Inicio", "Home")).icon(Icon::Home),
+        BreadcrumbItem::new(p.tr("Diseño", "Design")).icon(Icon::Layers),
+        BreadcrumbItem::new("tokens"),
+        BreadcrumbItem::new(p.tr("Paletas", "Palettes")),
+        BreadcrumbItem::new(p.tr("Movimiento", "Motion")),
+        BreadcrumbItem::new("reflow.rs"),
+    ];
+    let source = if st.alt_route { &alt_items } else { &main_items };
+    let depth = if st.depth == 0 {
+        3
+    } else {
+        st.depth.clamp(2, source.len())
+    };
+    let active_items: Vec<BreadcrumbItem> = source[..depth].to_vec();
 
     let this_sel = p.this.clone();
     let basic = Breadcrumb::new("bc-basic", t, active_items).on_select(move |ix, _, cx| {
         this_sel.update(cx, |g, cx| {
             let s = g.state::<BreadcrumbPageState>();
-            s.depth = (ix + 1).max(3);
+            s.depth = (ix + 1).max(2);
             s.last_clicked = Some(ix);
             cx.notify();
         });
     });
+
+    let this_deepen = p.this.clone();
+    let this_route = p.this.clone();
+    let this_reset = p.this.clone();
+    let dynamic_controls = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(
+            Button::tonal("bc-btn-deepen", t, p.tr("Profundizar", "Deepen"))
+                .disabled(depth >= source.len())
+                .on_click(move |_, _, cx| {
+                    this_deepen.update(cx, |g, cx| {
+                        let s = g.state::<BreadcrumbPageState>();
+                        let cur = if s.depth == 0 { 3 } else { s.depth };
+                        s.depth = (cur + 1).min(6);
+                        cx.notify();
+                    });
+                }),
+        )
+        .child(
+            Button::secondary("bc-btn-route", t, p.tr("Cambiar ruta", "Switch route")).on_click(
+                move |_, _, cx| {
+                    this_route.update(cx, |g, cx| {
+                        let s = g.state::<BreadcrumbPageState>();
+                        s.alt_route = !s.alt_route;
+                        if s.depth == 0 {
+                            s.depth = 4;
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+        )
+        .child(
+            Button::ghost("bc-btn-reset", t, p.tr("Restablecer", "Reset")).on_click(
+                move |_, _, cx| {
+                    this_reset.update(cx, |g, cx| {
+                        let s = g.state::<BreadcrumbPageState>();
+                        s.depth = 3;
+                        s.alt_route = false;
+                        s.last_clicked = None;
+                        cx.notify();
+                    });
+                },
+            ),
+        );
 
     let this_exp = p.this.clone();
     let this_col_sel = p.this.clone();
@@ -71,6 +133,8 @@ pub fn render(
             cx.notify();
         });
     });
+
+    let this_refold = p.this.clone();
 
     let responsive = div()
         .w_full()
@@ -144,16 +208,23 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Ruta de navegación jerárquica. Los niveles anteriores son enlaces con hover y foco; la página actual (último elemento) es estática; los niveles intermedios se pliegan en \"…\" con max_visible o responsive_collapse.",
-            "Hierarchical path navigation. Preceding levels are interactive links with hover and focus; the current page (last item) is static; middle levels fold into \"…\" via max_visible or responsive_collapse.",
+            "Ruta de navegación jerárquica con FLIP Reflow (620 ms, Ease::Ratio(0.52)). Los enlaces subrayan desde la izquierda en 250 ms (ease::WIPE); la página actual es semibold estática; los niveles intermedios se pliegan en \"…\" y se despliegan desde la izquierda (-12 px).",
+            "Hierarchical path navigation with FLIP Reflow (620 ms, Ease::Ratio(0.52)). Links underline from the left in 250 ms (ease::WIPE); the current page is static semibold; middle levels fold into \"…\" and expand in place from the left (-12 px).",
         ),
         vec![
             p.example(
-                p.tr("Ruta interactiva", "Interactive path"),
-                None,
-                div().flex().flex_col().gap(px(8.0)).child(basic).when_some(
-                    st.last_clicked,
-                    |d, ix| {
+                p.tr("Ruta interactiva y Reflow en vivo", "Interactive path & live Reflow"),
+                Some(p.tr(
+                    "Profundiza o cambia la ruta para ver el prefijo compartido deslizarse y los niveles nuevos entrar desde la derecha (+12 px).",
+                    "Deepen or switch route to watch shared prefix segments glide while new ones slide in from the right (+12 px).",
+                )),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(dynamic_controls)
+                    .child(basic)
+                    .when_some(st.last_clicked, |d, ix| {
                         d.child(
                             div()
                                 .text_size(px(12.0))
@@ -163,17 +234,37 @@ pub fn render(
                                     p.tr("Último nivel activado", "Last activated level")
                                 )),
                         )
-                    },
-                ),
+                    }),
                 None,
             ),
             p.example(
                 p.tr("Plegado intermedio (max_visible = 4)", "Middle collapse (max_visible = 4)"),
                 Some(p.tr(
-                    "Pulsa \"…\" para desplegar los niveles ocultos en su sitio.",
-                    "Click \"…\" to reveal the collapsed middle levels in place.",
+                    "Pulsa \"…\" para desplegar los niveles ocultos desde la izquierda mientras el final se desliza con FLIP.",
+                    "Click \"…\" to reveal hidden middle levels from the left while the tail glides with FLIP.",
                 )),
-                div().flex().child(collapsed),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(div().flex().child(collapsed))
+                    .when(st.expanded, |d| {
+                        d.child(
+                            div().flex().child(
+                                Button::ghost(
+                                    "bc-btn-refold",
+                                    t,
+                                    p.tr("Volver a plegar", "Fold again"),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    this_refold.update(cx, |g, cx| {
+                                        g.state::<BreadcrumbPageState>().expanded = false;
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                        )
+                    }),
                 Some("breadcrumb"),
             ),
             p.example(

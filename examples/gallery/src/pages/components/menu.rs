@@ -48,6 +48,8 @@ pub fn render(
         .open(basic_open)
         .side(Side::Bottom)
         .align(Align::Start)
+        .origin_color(Some(t.selected_fill()))
+        .origin_radius(Some(14.0))
         .on_dismiss({
             let this = this.clone();
             move |_, cx| {
@@ -136,6 +138,8 @@ pub fn render(
         .density(MenuDensity::Compact)
         .side(Side::Bottom)
         .align(Align::End)
+        .origin_color(Some(t.selected_fill()))
+        .origin_radius(Some(18.0))
         .on_dismiss({
             let this = this.clone();
             move |_, cx| {
@@ -183,6 +187,8 @@ pub fn render(
         .open(states_open)
         .side(Side::Bottom)
         .align(Align::Start)
+        .origin_color(Some(t.selected_fill()))
+        .origin_radius(Some(14.0))
         .on_dismiss({
             let this = this.clone();
             move |_, cx| {

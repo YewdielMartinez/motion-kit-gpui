@@ -1,16 +1,24 @@
 //! `EmptyState`: the muted, centered "nothing here" block (icon, title, body, optional action).
 //! It is the shared form of "No changes" / "This is not a repository" style messages.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Div, IntoElement, ParentElement, RenderOnce, SharedString, Window, div,
-    prelude::*, px,
+    prelude::*, px, size,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::Theme;
 
 use crate::motion::{self, Enter, Stagger};
+
+/// Default staggered entrance for [`EmptyState`] (`450 ms` per part, `60 ms` apart, matching web
+/// `empty-state`).
+pub const EMPTY_STATE_STAGGER: Stagger = Stagger::new(
+    Duration::from_millis(450),
+    Duration::from_millis(60),
+    Duration::ZERO,
+);
 
 /// A centered message for an empty list or panel. Only the title is required.
 ///
@@ -51,7 +59,7 @@ impl EmptyState {
             padding_y: 20.0,
             fill: false,
             entered_at: None,
-            stagger: Stagger::FLOW,
+            stagger: EMPTY_STATE_STAGGER,
         }
     }
 
@@ -91,16 +99,16 @@ impl EmptyState {
         self
     }
 
-    /// Animates each present part (icon, title, body, action) in with a staggered
-    /// [`Enter::Rise`] starting at `entered_at` (`None`, the default, renders statically with 0
-    /// animation frames).
+    /// Animates each present part (icon, title, body, action) in with a staggered entrance
+    /// (`Enter::Pop` on icon, `Enter::Rise` on text/action, `60 ms` apart by default) starting at
+    /// `entered_at` (`None`, the default, renders statically with 0 animation frames).
     pub fn entered_at(mut self, entered_at: Option<Instant>) -> Self {
         self.entered_at = entered_at;
         self
     }
 
     /// Sets the [`Stagger`] timing across present parts when [`entered_at`](Self::entered_at) is
-    /// `Some(_)` (default [`Stagger::FLOW`]).
+    /// `Some(_)` (default [`EMPTY_STATE_STAGGER`] = `450 ms` item, `60 ms` apart).
     pub fn stagger(mut self, stagger: Stagger) -> Self {
         self.stagger = stagger;
         self
@@ -115,15 +123,18 @@ impl RenderOnce for EmptyState {
         let stagger = self.stagger;
         let mut step = 0_usize;
 
-        let mut wrap_part = |el: Div| -> AnyElement {
-            let ix = step;
-            step += 1;
-            match animate {
-                Some(t) => motion::enter_with(el, Enter::Rise, None, ix, stagger, Some(t))
-                    .into_any_element(),
-                None => el.into_any_element(),
-            }
-        };
+        let mut wrap_part =
+            |el: Div, kind: Enter, box_size: Option<gpui::Size<gpui::Pixels>>| -> AnyElement {
+                let ix = step;
+                step += 1;
+                match animate {
+                    Some(t) => motion::enter_with(el, kind, box_size, ix, stagger, Some(t))
+                        .into_any_element(),
+                    None => el.into_any_element(),
+                }
+            };
+
+        let icon_box = size(px(self.icon_size), px(self.icon_size + 8.0));
 
         div()
             .w_full()
@@ -136,11 +147,17 @@ impl RenderOnce for EmptyState {
             .gap(px(4.0))
             .font_family(ty.ui_family)
             .when_some(self.icon, |d, i| {
-                d.child(wrap_part(div().pb(px(8.0)).child(icon(
-                    i,
-                    self.icon_size,
-                    c.muted,
-                ))))
+                d.child(wrap_part(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .pb(px(8.0))
+                        .child(icon(i, self.icon_size, c.muted)),
+                    Enter::Pop,
+                    Some(icon_box),
+                ))
             })
             .child(wrap_part(
                 div()
@@ -149,6 +166,8 @@ impl RenderOnce for EmptyState {
                     .text_color(c.text)
                     .text_center()
                     .child(self.title),
+                Enter::Rise,
+                None,
             ))
             .when_some(self.body, |d, body| {
                 d.child(wrap_part(
@@ -159,11 +178,15 @@ impl RenderOnce for EmptyState {
                         .text_color(c.muted)
                         .text_center()
                         .child(body),
+                    Enter::Rise,
+                    None,
                 ))
             })
             .when_some(self.action, |d, action| {
                 d.child(wrap_part(
                     div().pt(px(12.0)).flex().justify_center().child(action),
+                    Enter::Rise,
+                    None,
                 ))
             })
     }
@@ -268,6 +291,38 @@ mod tests {
             stagger: Stagger::FLOW,
         });
         probe.assert_none("EmptyState under reduced motion");
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn default_stagger_is_60ms_and_settles_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        assert_eq!(EMPTY_STATE_STAGGER.gap, Duration::from_millis(60));
+
+        let (view, vcx) = open_window(cx, |_, _| Host {
+            entered_at: None,
+            stagger: EMPTY_STATE_STAGGER,
+        });
+        assert_idle(vcx);
+
+        let t0 = motion::now();
+        view.update(vcx, |h, cx| {
+            h.entered_at = Some(t0);
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0);
+
+        // 4 parts: 450 ms + 3 * 60 ms = 630 ms total.
+        advance(Duration::from_millis(600));
+        let late_probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(late_probe.requested() > 0);
+
+        advance(Duration::from_millis(30));
+        render_frame(vcx);
         assert_idle(vcx);
     }
 

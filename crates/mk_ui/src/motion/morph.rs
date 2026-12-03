@@ -37,10 +37,36 @@ pub fn morph_rect(from: Bounds<Pixels>, to: Bounds<Pixels>, t: f32) -> Bounds<Pi
 /// screen (the web fallback, `0.92 -> 1`).
 pub const FALLBACK_SCALE: f32 = 0.92;
 
+/// Dialog morph open duration (`700 ms`, web `TIMING.dialog.open`).
+pub const DIALOG_OPEN_DURATION: Duration = Duration::from_millis(700);
+/// Dialog morph close duration (`500 ms`, web `TIMING.dialog.close`).
+pub const DIALOG_CLOSE_DURATION: Duration = Duration::from_millis(500);
+/// Menu / select morph open duration (`450 ms`, desktop `duration::BASE`).
+pub const MENU_OPEN_DURATION: Duration = Duration::from_millis(450);
+/// Menu / select morph close duration (`320 ms`).
+pub const MENU_CLOSE_DURATION: Duration = Duration::from_millis(320);
+/// Opener color handover duration while morphing open (`300 ms`, web `TIMING.dialog.surfaceColor`).
+pub const SURFACE_COLOR_DURATION: Duration = Duration::from_millis(300);
+
 /// Share of the open duration the content takes to fade in (the shape travels the whole time).
 const CONTENT_IN: f32 = 0.6;
 /// Share of the close duration the content takes to fade out (it leaves before the shape lands).
 const CONTENT_OUT: f32 = 0.4;
+
+/// Extended frame for painting full web-parity morph surfaces (rect + content + color handover).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MorphSurfaceFrame {
+    pub rect: Bounds<Pixels>,
+    pub progress: f32,
+    pub content_opacity: f32,
+    /// Opacity of the opener-colored overlay (`face` handover): dissolves over `300 ms` on open and
+    /// returns toward `1.0` on close.
+    pub face_opacity: f32,
+    /// Overall surface opacity (`1.0` when opening with origin, `power3.in` fade when closing back
+    /// into origin, `progress` fade when opening without origin).
+    pub surface_opacity: f32,
+    pub is_closing: bool,
+}
 
 /// One frame of a [`Morph`]: where to paint the surface and how visible its content is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +138,7 @@ pub struct Morph {
     open: bool,
     shape: Tween<f32>,
     content: Tween<f32>,
+    face: Tween<f32>,
     open_dur: Duration,
     close_dur: Duration,
 }
@@ -129,6 +156,7 @@ impl Morph {
             open: false,
             shape: Tween::new(0.0),
             content: Tween::new(0.0),
+            face: Tween::new(1.0),
             open_dur: duration::BASE,
             close_dur: duration::BASE,
         }
@@ -146,6 +174,7 @@ impl Morph {
         self.open = true;
         self.shape.set(1.0);
         self.content.set(1.0);
+        self.face.set(0.0);
         self
     }
 
@@ -160,6 +189,8 @@ impl Morph {
         self.shape.to_at(1.0, self.open_dur, ease::SIGNATURE, at);
         self.content
             .to_at(1.0, self.open_dur.mul_f32(CONTENT_IN), ease::SIGNATURE, at);
+        self.face
+            .to_at(0.0, SURFACE_COLOR_DURATION, ease::SIGNATURE, at);
     }
 
     /// Closes (folds back into the trigger). No-op when already closed.
@@ -170,9 +201,11 @@ impl Morph {
     /// [`Morph::close`] at an explicit instant.
     pub fn close_at(&mut self, at: Instant) {
         self.open = false;
-        self.shape.to_at(0.0, self.close_dur, ease::CLOSE, at);
+        self.shape.to_at(0.0, self.close_dur, ease::SIGNATURE, at);
         self.content
             .to_at(0.0, self.close_dur.mul_f32(CONTENT_OUT), ease::CLOSE, at);
+        self.face
+            .to_at(1.0, self.close_dur, ease::SIGNATURE, at);
     }
 
     /// Opens or closes according to `open`.
@@ -202,7 +235,9 @@ impl Morph {
 
     /// Whether the shape or the content is still moving at `at` (a frame is needed).
     pub fn is_running_at(&self, at: Instant) -> bool {
-        self.shape.is_running_at(at) || self.content.is_running_at(at)
+        self.shape.is_running_at(at)
+            || self.content.is_running_at(at)
+            || self.face.is_running_at(at)
     }
 
     /// Shape progress at `at`: `0.0` at the trigger, `1.0` fully open.
@@ -213,6 +248,60 @@ impl Morph {
     /// Content opacity at `at` (`0..=1`).
     pub fn content_opacity_at(&self, at: Instant) -> f32 {
         self.content.value_at(at).clamp(0.0, 1.0)
+    }
+
+    /// Opener-color overlay opacity at `at` (`1 -> 0` on open, `0 -> 1` on close).
+    pub fn face_opacity_at(&self, at: Instant) -> f32 {
+        self.face.value_at(at).clamp(0.0, 1.0)
+    }
+
+    /// Full surface morph frame at `at`, or `None` once closed and landed.
+    pub fn surface_frame_at(
+        &self,
+        origin: Option<Bounds<Pixels>>,
+        final_bounds: Bounds<Pixels>,
+        at: Instant,
+    ) -> Option<MorphSurfaceFrame> {
+        self.is_visible_at(at).then(|| {
+            let progress = self.progress_at(at);
+            let is_closing = !self.open;
+            let surface_opacity = if origin.is_some() {
+                if is_closing {
+                    // Closing surface fades on power3.in as it folds back into the opener.
+                    (1.0 - (1.0 - progress).powi(3)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            } else {
+                progress.clamp(0.0, 1.0)
+            };
+            MorphSurfaceFrame {
+                rect: self.rect_at(origin, final_bounds, at),
+                progress,
+                content_opacity: self.content_opacity_at(at),
+                face_opacity: if origin.is_some() {
+                    self.face_opacity_at(at)
+                } else {
+                    0.0
+                },
+                surface_opacity,
+                is_closing,
+            }
+        })
+    }
+
+    /// For `render`: extended morph frame plus automatic frame request while moving.
+    pub fn surface_tick(
+        &self,
+        window: &Window,
+        origin: Option<Bounds<Pixels>>,
+        final_bounds: Bounds<Pixels>,
+    ) -> Option<MorphSurfaceFrame> {
+        let at = now();
+        if self.is_running_at(at) {
+            request_frame(window);
+        }
+        self.surface_frame_at(origin, final_bounds, at)
     }
 
     /// The surface's rect at `at`: from `origin` (the trigger's bounds) to `final_bounds`. With no

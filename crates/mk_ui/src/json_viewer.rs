@@ -10,21 +10,31 @@
 //!     .h(px(260.0))
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Div, ElementId, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString,
-    StyleRefinement, Styled, Window, div, prelude::*, px,
+    App, ClipboardItem, Context, Div, ElementId, FontWeight, HighlightStyle, IntoElement,
+    KeyDownEvent, ParentElement, RenderOnce, Rgba, SharedString, StyleRefinement, Styled,
+    StyledText, Transformation, Window, div, prelude::*, px, radians,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::Theme;
 
-use crate::copy_button::{CopyButton, CopyFeedback};
+use crate::button::ButtonSize;
+use crate::color_math::parse_color;
+use crate::copy_button::{COPY_REVERT_DURATION, CopyButton};
+use crate::disclosure::{DISCLOSURE_CHEVRON_DURATION, disclosure_chevron_radians_at};
 use crate::empty_state::EmptyState;
+use crate::focus;
 use crate::layout_probe::{self, BoxKind};
-use crate::motion::{Interaction, state_layer};
-use crate::tree_view::TreeNode;
+use crate::motion::{self, Interaction, state_layer};
+use crate::tree_view::{TreeNode, fold_text, highlight_match_ranges};
+
+const FLASH_DURATION: Duration = motion::duration::BASE;
+const ADDED_DURATION: Duration = Duration::from_millis(320);
+const ROW_HEIGHT: f32 = 28.0;
 
 type ToggleFn = Rc<dyn Fn(SharedString, bool, &mut Window, &mut App) + 'static>;
 type SelectFn = Rc<dyn Fn(SharedString, &mut Window, &mut App) + 'static>;
@@ -410,25 +420,38 @@ struct JsonRow {
     path: SharedString,
     key: SharedString,
     summary: SharedString,
+    copy_text: SharedString,
+    color_swatch: Option<Rgba>,
     kind: ValKind,
     depth: usize,
     has_children: bool,
     expanded: bool,
 }
 
-fn json_matches(key: &str, val: &JsonValue, q: &str) -> bool {
-    if q.is_empty() {
+fn copy_text_of(val: &JsonValue) -> SharedString {
+    match val {
+        JsonValue::String(s) => s.clone(),
+        _ => SharedString::from(val.to_pretty_string()),
+    }
+}
+
+fn json_matches(key: &str, val: &JsonValue, q_folded: &str) -> bool {
+    if q_folded.is_empty() {
         return true;
     }
-    if key.to_lowercase().contains(q) || value_summary(val).to_lowercase().contains(q) {
+    if fold_text(key).contains(q_folded)
+        || fold_text(value_summary(val).as_ref()).contains(q_folded)
+    {
         return true;
     }
     match val {
         JsonValue::Array(items) => items
             .iter()
             .enumerate()
-            .any(|(i, v)| json_matches(&format!("[{i}]"), v, q)),
-        JsonValue::Object(entries) => entries.iter().any(|(k, v)| json_matches(k.as_ref(), v, q)),
+            .any(|(i, v)| json_matches(&format!("[{i}]"), v, q_folded)),
+        JsonValue::Object(entries) => entries
+            .iter()
+            .any(|(k, v)| json_matches(k.as_ref(), v, q_folded)),
         _ => false,
     }
 }
@@ -439,10 +462,10 @@ fn flatten_json(
     val: &JsonValue,
     depth: usize,
     expanded: &HashSet<SharedString>,
-    q: &str,
+    q_folded: &str,
     out: &mut Vec<JsonRow>,
 ) {
-    if !json_matches(key.as_ref(), val, q) {
+    if !json_matches(key.as_ref(), val, q_folded) {
         return;
     }
     let path_ss = SharedString::from(path.clone());
@@ -454,11 +477,30 @@ fn flatten_json(
         JsonValue::Array(a) => (ValKind::Container, !a.is_empty()),
         JsonValue::Object(o) => (ValKind::Container, !o.is_empty()),
     };
-    let is_expanded = has_children && (!q.is_empty() || expanded.contains(&path_ss));
+    let color_swatch = match val {
+        JsonValue::String(s) => {
+            let trimmed = s.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if trimmed.starts_with('#')
+                || lower.starts_with("rgb(")
+                || lower.starts_with("rgba(")
+                || lower.starts_with("hsl(")
+                || lower.starts_with("hsla(")
+            {
+                parse_color(trimmed)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let is_expanded = has_children && (!q_folded.is_empty() || expanded.contains(&path_ss));
     out.push(JsonRow {
         path: path_ss,
         key,
         summary: value_summary(val),
+        copy_text: copy_text_of(val),
+        color_swatch,
         kind,
         depth,
         has_children,
@@ -474,7 +516,7 @@ fn flatten_json(
                         item,
                         depth + 1,
                         expanded,
-                        q,
+                        q_folded,
                         out,
                     );
                 }
@@ -487,13 +529,107 @@ fn flatten_json(
                         v,
                         depth + 1,
                         expanded,
-                        q,
+                        q_folded,
                         out,
                     );
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn collect_snapshot(
+    path: String,
+    val: &JsonValue,
+    leaves: &mut HashMap<SharedString, SharedString>,
+    keys: &mut HashSet<SharedString>,
+) {
+    let path_ss = SharedString::from(path.clone());
+    keys.insert(path_ss.clone());
+    match val {
+        JsonValue::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                collect_snapshot(format!("{path}[{i}]"), item, leaves, keys);
+            }
+        }
+        JsonValue::Object(entries) => {
+            for (k, v) in entries {
+                collect_snapshot(format!("{path}.{k}"), v, leaves, keys);
+            }
+        }
+        _ => {
+            leaves.insert(path_ss, value_summary(val));
+        }
+    }
+}
+
+#[derive(Default)]
+struct JsonViewerState {
+    copied_at: Option<Instant>,
+    copy_gen: u64,
+    row_copied: Option<(SharedString, Instant)>,
+    row_copy_gen: u64,
+    path_copied_at: Option<Instant>,
+    path_copy_gen: u64,
+    toggled_at: Option<Instant>,
+    toggled_path: Option<SharedString>,
+    prev_leaves: Option<HashMap<SharedString, SharedString>>,
+    prev_keys: HashSet<SharedString>,
+    flashes: HashMap<SharedString, Instant>,
+    added: HashMap<SharedString, Instant>,
+}
+
+impl JsonViewerState {
+    fn trigger_copy(&mut self, cx: &mut Context<Self>) {
+        self.copy_gen += 1;
+        let gen_now = self.copy_gen;
+        self.copied_at = Some(motion::now());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPY_REVERT_DURATION).await;
+            let _ = this.update(cx, |st, cx| {
+                if st.copy_gen == gen_now {
+                    st.copied_at = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_row_copy(&mut self, path: SharedString, cx: &mut Context<Self>) {
+        self.row_copy_gen += 1;
+        let gen_now = self.row_copy_gen;
+        self.row_copied = Some((path, motion::now()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPY_REVERT_DURATION).await;
+            let _ = this.update(cx, |st, cx| {
+                if st.row_copy_gen == gen_now {
+                    st.row_copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_path_copy(&mut self, cx: &mut Context<Self>) {
+        self.path_copy_gen += 1;
+        let gen_now = self.path_copy_gen;
+        self.path_copied_at = Some(motion::now());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPY_REVERT_DURATION).await;
+            let _ = this.update(cx, |st, cx| {
+                if st.path_copy_gen == gen_now {
+                    st.path_copied_at = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -509,6 +645,7 @@ pub struct JsonViewer {
     selected: Option<SharedString>,
     query: SharedString,
     copyable: bool,
+    focusable: bool,
     on_toggle: Option<ToggleFn>,
     on_select: Option<SelectFn>,
 }
@@ -527,6 +664,7 @@ impl JsonViewer {
             selected: None,
             query: SharedString::default(),
             copyable: true,
+            focusable: true,
             on_toggle: None,
             on_select: None,
         }
@@ -545,6 +683,7 @@ impl JsonViewer {
             selected: None,
             query: SharedString::default(),
             copyable: true,
+            focusable: true,
             on_toggle: None,
             on_select: None,
         }
@@ -570,6 +709,11 @@ impl JsonViewer {
         self
     }
 
+    pub fn focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
+    }
+
     pub fn on_toggle(
         mut self,
         f: impl Fn(SharedString, bool, &mut Window, &mut App) + 'static,
@@ -592,15 +736,150 @@ impl Styled for JsonViewer {
 
 impl RenderOnce for JsonViewer {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::ensure_init(cx);
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
+        let at = motion::now();
+        let reduced = motion::reduced_motion();
 
-        let copy_state = window.use_keyed_state(
-            ElementId::NamedChild(Box::new(self.id.clone()), SharedString::new_static("copy")),
+        let state_entity = window.use_keyed_state(
+            ElementId::NamedChild(Box::new(self.id.clone()), SharedString::new_static("state")),
             cx,
-            |_, _| CopyFeedback::default(),
+            |_, _| JsonViewerState::default(),
         );
+
+        let mut cur_leaves = HashMap::new();
+        let mut cur_keys = HashSet::new();
+        if let Ok(val) = &self.parsed {
+            collect_snapshot(
+                self.root_name.to_string(),
+                val,
+                &mut cur_leaves,
+                &mut cur_keys,
+            );
+        }
+
+        let (
+            copied_at,
+            active_row_copied,
+            path_copied_at,
+            toggled_at,
+            toggled_path,
+            flashes,
+            added,
+        ) = state_entity.update(cx, |st, _| {
+            if reduced {
+                st.flashes.clear();
+                st.added.clear();
+                st.toggled_at = None;
+                st.toggled_path = None;
+            } else {
+                st.flashes
+                    .retain(|_, started| at.saturating_duration_since(*started) < FLASH_DURATION);
+                st.added
+                    .retain(|_, started| at.saturating_duration_since(*started) < ADDED_DURATION);
+                if st
+                    .toggled_at
+                    .is_some_and(|s| at.saturating_duration_since(s) >= DISCLOSURE_CHEVRON_DURATION)
+                {
+                    st.toggled_at = None;
+                    st.toggled_path = None;
+                }
+            }
+
+            if self.parsed.is_ok() {
+                if let Some(prev_leaves) = &st.prev_leaves
+                    && !reduced
+                {
+                    for (path, summary) in &cur_leaves {
+                        if prev_leaves.get(path).is_some_and(|old| old != summary) {
+                            st.flashes.insert(path.clone(), at);
+                        }
+                    }
+                    for path in &cur_keys {
+                        if !st.prev_keys.contains(path) {
+                            st.added.insert(path.clone(), at);
+                        }
+                    }
+                }
+                st.prev_leaves = Some(cur_leaves);
+                st.prev_keys = cur_keys;
+            }
+
+            if st
+                .row_copied
+                .as_ref()
+                .is_some_and(|(_, t0)| at.saturating_duration_since(*t0) >= COPY_REVERT_DURATION)
+            {
+                st.row_copied = None;
+            }
+            if st
+                .copied_at
+                .is_some_and(|t0| at.saturating_duration_since(t0) >= COPY_REVERT_DURATION)
+            {
+                st.copied_at = None;
+            }
+            if st
+                .path_copied_at
+                .is_some_and(|t0| at.saturating_duration_since(t0) >= COPY_REVERT_DURATION)
+            {
+                st.path_copied_at = None;
+            }
+
+            (
+                st.copied_at,
+                st.row_copied.clone(),
+                st.path_copied_at,
+                st.toggled_at,
+                st.toggled_path.clone(),
+                st.flashes.clone(),
+                st.added.clone(),
+            )
+        });
+
+        let animating_flash = !reduced && (!flashes.is_empty() || !added.is_empty());
+        let animating_chevron = !reduced
+            && toggled_at
+                .is_some_and(|s| at.saturating_duration_since(s) < DISCLOSURE_CHEVRON_DURATION);
+        if animating_flash || animating_chevron {
+            motion::request_frame(window);
+        }
+
+        let q_folded = fold_text(self.query.trim());
+        let mut flat_rows = Vec::new();
+        if let Ok(val) = &self.parsed {
+            flatten_json(
+                self.root_name.to_string(),
+                self.root_name.clone(),
+                val,
+                0,
+                &self.expanded,
+                &q_folded,
+                &mut flat_rows,
+            );
+        }
+
+        let key_rows: Rc<Vec<(SharedString, SharedString, bool, bool)>> = Rc::new(
+            flat_rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.path.clone(),
+                        r.copy_text.clone(),
+                        r.has_children,
+                        r.expanded,
+                    )
+                })
+                .collect(),
+        );
+
+        let viewer_id = self.id.clone();
+        let hl_style = HighlightStyle {
+            color: Some(t.focus_ring().into()),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
 
         let body = match &self.parsed {
             Err(err) => div()
@@ -618,19 +897,8 @@ impl RenderOnce for JsonViewer {
                     err.offset, err.message
                 ))
                 .into_any_element(),
-            Ok(val) => {
-                let q = self.query.trim().to_lowercase();
-                let mut rows = Vec::new();
-                flatten_json(
-                    self.root_name.to_string(),
-                    self.root_name.clone(),
-                    val,
-                    0,
-                    &self.expanded,
-                    &q,
-                    &mut rows,
-                );
-                if rows.is_empty() {
+            Ok(_) => {
+                if flat_rows.is_empty() {
                     EmptyState::new(&t, "Sin coincidencias en el JSON")
                         .icon(Icon::Search)
                         .padding_y(16.0)
@@ -639,6 +907,8 @@ impl RenderOnce for JsonViewer {
                     let on_tog = self.on_toggle.clone();
                     let on_sel = self.on_select.clone();
                     let sel = self.selected.clone();
+                    let query_raw = self.query.clone();
+                    let copyable = self.copyable;
                     div()
                         .w_full()
                         .p(px(8.0))
@@ -647,18 +917,32 @@ impl RenderOnce for JsonViewer {
                         .gap(px(2.0))
                         .font_family(ty.mono_family)
                         .text_size(px(ty.mono_size))
-                        .children(rows.into_iter().enumerate().map(|(ix, row)| {
+                        .children(flat_rows.into_iter().enumerate().map(|(ix, row)| {
                             let is_sel = sel.as_ref().is_some_and(|s| s == &row.path);
-                            let bg = if is_sel {
+                            let mut bg = if is_sel {
                                 t.selected_fill()
                             } else {
-                                gpui::Rgba {
+                                Rgba {
                                     r: 0.0,
                                     g: 0.0,
                                     b: 0.0,
                                     a: 0.0,
                                 }
                             };
+                            if let Some(&started) = flashes.get(&row.path) {
+                                let p = motion::progress(started, FLASH_DURATION, at);
+                                let fade = (1.0 - p).clamp(0.0, 1.0);
+                                bg = if is_sel {
+                                    motion::lerp(t.selected_fill(), c.accent, 0.28 * fade)
+                                } else {
+                                    let sf = t.selected_fill();
+                                    Rgba {
+                                        a: sf.a * fade,
+                                        ..sf
+                                    }
+                                };
+                            }
+
                             let key_color = if is_sel { t.on_selected() } else { c.text };
                             let val_color = if is_sel {
                                 t.on_selected()
@@ -670,12 +954,22 @@ impl RenderOnce for JsonViewer {
                                     ValKind::Null | ValKind::Container => c.muted,
                                 }
                             };
-                            let hover_bg = state_layer(c.surface_1, c.text, Interaction::Hover);
+                            let hover_bg = state_layer(c.text, c.surface_1, Interaction::Hover);
                             let path_for_sel = row.path.clone();
                             let path_for_tog = row.path.clone();
                             let on_sel = on_sel.clone();
                             let on_tog = on_tog.clone();
+                            let st_tog = state_entity.clone();
                             let next_open = !row.expanded;
+
+                            let is_toggled_row = toggled_path
+                                .as_ref()
+                                .is_some_and(|tp| tp.as_ref() == row.path.as_ref());
+                            let angle = disclosure_chevron_radians_at(
+                                row.expanded,
+                                if is_toggled_row { toggled_at } else { None },
+                                at,
+                            );
 
                             let mut el = div()
                                 .id(ElementId::Name(SharedString::from(format!(
@@ -683,7 +977,7 @@ impl RenderOnce for JsonViewer {
                                     row.path
                                 ))))
                                 .w_full()
-                                .h(px(26.0))
+                                .h(px(ROW_HEIGHT))
                                 .px(px(6.0))
                                 .rounded(px(6.0))
                                 .bg(bg)
@@ -695,12 +989,15 @@ impl RenderOnce for JsonViewer {
                                 .gap(px(6.0))
                                 .pl(px(6.0 + row.depth as f32 * 16.0));
 
+                            if let Some(&started) = added.get(&row.path) {
+                                let p = motion::progress(started, ADDED_DURATION, at);
+                                let e = motion::ease::SIGNATURE.solve(p).clamp(0.0, 1.0);
+                                if e < 1.0 {
+                                    el = el.relative().left(px(8.0 * (1.0 - e))).opacity(e);
+                                }
+                            }
+
                             if row.has_children {
-                                let rot = if row.expanded {
-                                    mk_icons::Rotation::Deg90
-                                } else {
-                                    mk_icons::Rotation::None
-                                };
                                 el = el.child(
                                     div()
                                         .id(ElementId::Name(SharedString::from(format!(
@@ -712,45 +1009,135 @@ impl RenderOnce for JsonViewer {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(mk_icons::icon_rotated(
-                                            Icon::ChevronRight,
-                                            rot,
-                                            12.0,
-                                            c.muted,
-                                        ))
+                                        .child(
+                                            icon(Icon::ChevronRight, 12.0, c.muted)
+                                                .with_transformation(Transformation::rotate(
+                                                    radians(angle),
+                                                )),
+                                        )
                                         .on_click(move |_, window, cx| {
+                                            st_tog.update(cx, |st, _| {
+                                                st.toggled_at = Some(motion::now());
+                                                st.toggled_path = Some(path_for_tog.clone());
+                                            });
                                             if let Some(f) = &on_tog {
                                                 f(path_for_tog.clone(), next_open, window, cx);
                                             }
+                                            cx.stop_propagation();
                                         }),
                                 );
                             } else {
                                 el = el.child(div().size(px(16.0)).flex_none());
                             }
 
-                            el.child(
-                                div()
-                                    .flex_none()
-                                    .text_color(key_color)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .whitespace_nowrap()
-                                    .child(format!("{}:", row.key)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_color(val_color)
-                                    .child(row.summary),
-                            )
-                            .on_click(move |_, window, cx| {
-                                if let Some(f) = &on_sel {
-                                    f(path_for_sel.clone(), window, cx);
-                                }
-                            })
+                            let key_text = SharedString::from(format!("{}:", row.key));
+                            let key_ranges = if q_folded.is_empty() {
+                                Vec::new()
+                            } else {
+                                highlight_match_ranges(key_text.as_ref(), query_raw.as_ref())
+                            };
+                            let key_el = div()
+                                .flex_none()
+                                .text_color(key_color)
+                                .font_weight(FontWeight::MEDIUM)
+                                .whitespace_nowrap()
+                                .child(if key_ranges.is_empty() {
+                                    key_text.into_any_element()
+                                } else {
+                                    StyledText::new(key_text)
+                                        .with_highlights(
+                                            key_ranges.into_iter().map(|r| (r, hl_style)),
+                                        )
+                                        .into_any_element()
+                                });
+
+                            let val_ranges = if q_folded.is_empty() {
+                                Vec::new()
+                            } else {
+                                highlight_match_ranges(row.summary.as_ref(), query_raw.as_ref())
+                            };
+                            let val_text_el = div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(val_color)
+                                .child(if val_ranges.is_empty() {
+                                    row.summary.into_any_element()
+                                } else {
+                                    StyledText::new(row.summary)
+                                        .with_highlights(
+                                            val_ranges.into_iter().map(|r| (r, hl_style)),
+                                        )
+                                        .into_any_element()
+                                });
+
+                            let val_slot = div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when_some(row.color_swatch, |d, swatch| {
+                                    d.child(
+                                        div()
+                                            .size(px(12.0))
+                                            .flex_none()
+                                            .rounded(px(3.0))
+                                            .border_1()
+                                            .border_color(c.outline_soft)
+                                            .bg(swatch),
+                                    )
+                                })
+                                .child(val_text_el);
+
+                            let row_copy_btn = if copyable {
+                                let row_copy_id = ElementId::Name(SharedString::from(format!(
+                                    "{}-row-copy-{}",
+                                    viewer_id, row.path
+                                )));
+                                let path_for_copy = row.path.clone();
+                                let st_for_copy = state_entity.clone();
+                                let row_copied_at = active_row_copied
+                                    .as_ref()
+                                    .and_then(|(p, t0)| (p == &row.path).then_some(*t0));
+                                Some(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "{viewer_id}-row-copy-wrap-{ix}-{}",
+                                            row.path
+                                        ))))
+                                        .flex_none()
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .child(
+                                            CopyButton::new(row_copy_id, &t, row.copy_text)
+                                                .size(ButtonSize::Sm)
+                                                .focusable(false)
+                                                .copied_at(row_copied_at)
+                                                .on_copy(move |_, cx| {
+                                                    st_for_copy.update(cx, |st, cx| {
+                                                        st.trigger_row_copy(
+                                                            path_for_copy.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
+                                )
+                            } else {
+                                None
+                            };
+
+                            el.child(key_el)
+                                .child(val_slot)
+                                .children(row_copy_btn)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(f) = &on_sel {
+                                        f(path_for_sel.clone(), window, cx);
+                                    }
+                                })
                         }))
                         .into_any_element()
                 }
@@ -762,8 +1149,7 @@ impl RenderOnce for JsonViewer {
             .as_ref()
             .map(JsonValue::to_pretty_string)
             .unwrap_or_default();
-        let copied_at = copy_state.read(cx).copied_at;
-        let copy_entity = copy_state;
+        let copy_entity = state_entity.clone();
 
         let header = div()
             .w_full()
@@ -777,74 +1163,219 @@ impl RenderOnce for JsonViewer {
             .gap(px(8.0))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.text)
-                            .whitespace_nowrap()
-                            .child("JSON"),
-                    )
-                    .when_some(self.selected.clone(), |d, path| {
-                        d.child(
-                            div()
-                                .font_family(ty.mono_family)
-                                .text_size(px(11.0))
-                                .text_color(c.muted)
-                                .whitespace_nowrap()
-                                .child(path),
-                        )
-                    }),
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.text)
+                    .whitespace_nowrap()
+                    .child("JSON"),
             )
             .when(self.copyable && self.parsed.is_ok(), |d| {
                 d.child(
                     CopyButton::new(
-                        ElementId::NamedChild(
-                            Box::new(self.id.clone()),
-                            SharedString::new_static("copy-btn"),
-                        ),
+                        ElementId::Name(SharedString::from(format!("{}-copy-btn", self.id))),
                         &t,
                         pretty_text,
                     )
                     .copied_at(copied_at)
                     .on_copy(move |_, cx| {
-                        copy_entity.update(cx, |fb, cx| {
-                            fb.schedule_revert(cx);
+                        copy_entity.update(cx, |st, cx| {
+                            st.trigger_copy(cx);
                         });
                     }),
                 )
             });
 
-        layout_probe::mark(
+        let footer = self
+            .selected
+            .clone()
+            .filter(|_| self.parsed.is_ok())
+            .map(|path| {
+                let path_copy_id =
+                    ElementId::Name(SharedString::from(format!("{}-path-copy", self.id)));
+                let path_entity = state_entity.clone();
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .bg(c.surface_2)
+                    .border_t_1()
+                    .border_color(c.outline_soft)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(ty.mono_family)
+                            .text_size(px(ty.mono_size))
+                            .text_color(c.muted)
+                            .child(path.clone()),
+                    )
+                    .when(self.copyable, |d| {
+                        d.child(
+                            CopyButton::new(path_copy_id, &t, path)
+                                .size(ButtonSize::Sm)
+                                .copied_at(path_copied_at)
+                                .on_copy(move |_, cx| {
+                                    path_entity.update(cx, |st, cx| {
+                                        st.trigger_path_copy(cx);
+                                    });
+                                }),
+                        )
+                    })
+            });
+
+        let handle = if self.focusable {
+            Some(focus::handle(window, cx, &self.id))
+        } else {
+            None
+        };
+        let key_sel = self.selected.clone();
+        let key_on_select = self.on_select.clone();
+        let key_on_toggle = self.on_toggle.clone();
+        let key_state = state_entity;
+        let key_copyable = self.copyable;
+
+        let container = layout_probe::mark(
             self.base
-                .id(self.id)
+                .id(self.id.clone())
                 .rounded(px(12.0))
                 .bg(c.surface_1)
                 .border_1()
                 .border_color(c.outline_soft)
                 .overflow_hidden()
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    let rows = &*key_rows;
+                    if rows.is_empty() {
+                        return;
+                    }
+                    if key_copyable
+                        && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
+                        && ev.keystroke.key.eq_ignore_ascii_case("c")
+                    {
+                        if let Some(sel_path) = &key_sel
+                            && let Some((path, text, _, _)) =
+                                rows.iter().find(|(p, _, _, _)| p == sel_path)
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                            let path = path.clone();
+                            key_state.update(cx, |st, cx| {
+                                st.trigger_row_copy(path, cx);
+                            });
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+
+                    let cur_ix = key_sel
+                        .as_ref()
+                        .and_then(|sel| rows.iter().position(|(p, _, _, _)| p == sel));
+
+                    match ev.keystroke.key.as_str() {
+                        "down" => {
+                            let next = cur_ix.map(|i| (i + 1).min(rows.len() - 1)).unwrap_or(0);
+                            if let Some(f) = &key_on_select {
+                                f(rows[next].0.clone(), window, cx);
+                            }
+                            cx.stop_propagation();
+                        }
+                        "up" => {
+                            let prev = cur_ix
+                                .map(|i| i.saturating_sub(1))
+                                .unwrap_or(rows.len() - 1);
+                            if let Some(f) = &key_on_select {
+                                f(rows[prev].0.clone(), window, cx);
+                            }
+                            cx.stop_propagation();
+                        }
+                        "right" => {
+                            if let Some(i) = cur_ix {
+                                let (path, _, has_kids, exp) = &rows[i];
+                                if *has_kids && !*exp {
+                                    key_state.update(cx, |st, _| {
+                                        st.toggled_at = Some(motion::now());
+                                        st.toggled_path = Some(path.clone());
+                                    });
+                                    if let Some(f) = &key_on_toggle {
+                                        f(path.clone(), true, window, cx);
+                                    }
+                                } else if *has_kids
+                                    && *exp
+                                    && i + 1 < rows.len()
+                                    && let Some(f) = &key_on_select
+                                {
+                                    f(rows[i + 1].0.clone(), window, cx);
+                                }
+                            }
+                            cx.stop_propagation();
+                        }
+                        "left" => {
+                            if let Some(i) = cur_ix {
+                                let (path, _, has_kids, exp) = &rows[i];
+                                if *has_kids && *exp {
+                                    key_state.update(cx, |st, _| {
+                                        st.toggled_at = Some(motion::now());
+                                        st.toggled_path = Some(path.clone());
+                                    });
+                                    if let Some(f) = &key_on_toggle {
+                                        f(path.clone(), false, window, cx);
+                                    }
+                                }
+                            }
+                            cx.stop_propagation();
+                        }
+                        "enter" => {
+                            if let Some(i) = cur_ix {
+                                let (path, _, has_kids, exp) = &rows[i];
+                                if *has_kids {
+                                    let next_open = !*exp;
+                                    key_state.update(cx, |st, _| {
+                                        st.toggled_at = Some(motion::now());
+                                        st.toggled_path = Some(path.clone());
+                                    });
+                                    if let Some(f) = &key_on_toggle {
+                                        f(path.clone(), next_open, window, cx);
+                                    }
+                                } else if let Some(f) = &key_on_select {
+                                    f(path.clone(), window, cx);
+                                }
+                            }
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                })
                 .child(header)
-                .child(body),
+                .child(body)
+                .children(footer),
             BoxKind::Region,
             "json_viewer",
             false,
-        )
+        );
+
+        focus::wire(container, handle, &self.id, 12.0, t.focus_ring())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use gpui::{Context, TestAppContext};
     use mk_theme::Theme;
 
     use super::*;
     use crate::layout_audit::{audit_scene, check_texts, measure};
-    use crate::motion::testing::{assert_idle, reduced_motion_override};
-    use crate::testing::open_window;
+    use crate::motion::testing::{
+        FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
+    };
+    use crate::testing::{open_window, press};
 
     #[test]
     fn parse_json_handles_objects_arrays_escapes_and_errors() {
@@ -857,23 +1388,84 @@ mod tests {
         assert!(parse_json("{invalid").is_err());
     }
 
-    struct JsonHarness;
+    #[test]
+    fn color_swatches_detect_css_colors_and_ignore_plain_words() {
+        let val = parse_json(
+            r##"{"hex":"#00AAFF","rgb":"rgb(18, 22, 30)","hsl":"hsl(210 100% 50%)","word":"bad","mode":"dark"}"##,
+        )
+        .unwrap();
+        let mut expanded = HashSet::new();
+        expanded.insert(SharedString::from("$"));
+        let mut rows = Vec::new();
+        flatten_json(
+            "$".to_string(),
+            SharedString::new_static("$"),
+            &val,
+            0,
+            &expanded,
+            "",
+            &mut rows,
+        );
+        let swatch_of = |key: &str| {
+            rows.iter()
+                .find(|r| r.key.as_ref() == key)
+                .and_then(|r| r.color_swatch)
+        };
+        assert!(swatch_of("hex").is_some());
+        assert!(swatch_of("rgb").is_some());
+        assert!(swatch_of("hsl").is_some());
+        assert!(swatch_of("word").is_none());
+        assert!(swatch_of("mode").is_none());
+    }
 
-    impl gpui::Render for JsonHarness {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let theme = Theme::dark();
+    struct JsonHarness {
+        json: String,
+        expanded: HashSet<SharedString>,
+        selected: Option<SharedString>,
+        query: SharedString,
+    }
+
+    impl JsonHarness {
+        fn sample() -> Self {
             let mut expanded = HashSet::new();
             expanded.insert(SharedString::from("$"));
             expanded.insert(SharedString::from("$.meta"));
+            Self {
+                json: r##"{"name":"motion-kit","version":7,"ok":true,"accent":"#00AAFF","meta":{"theme":"dark","null_val":null}}"##.to_string(),
+                expanded,
+                selected: Some(SharedString::from("$.meta.theme")),
+                query: SharedString::default(),
+            }
+        }
+    }
+
+    impl gpui::Render for JsonHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::dark();
+            let this_tog = cx.entity();
+            let this_sel = cx.entity();
             layout_probe::mark(
                 div().size_full().p(px(12.0)).child(
-                    JsonViewer::parse(
-                        "jv-test",
-                        &theme,
-                        r#"{"name":"motion-kit","version":7,"ok":true,"meta":{"theme":"dark","null_val":null}}"#,
-                    )
-                    .expanded(expanded)
-                    .selected(Some(SharedString::from("$.meta.theme"))),
+                    JsonViewer::parse("jv-test", &theme, &self.json)
+                        .expanded(self.expanded.clone())
+                        .selected(self.selected.clone())
+                        .query(self.query.clone())
+                        .on_toggle(move |path, open, _, cx| {
+                            this_tog.update(cx, |s, cx| {
+                                if open {
+                                    s.expanded.insert(path);
+                                } else {
+                                    s.expanded.remove(&path);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .on_select(move |path, _, cx| {
+                            this_sel.update(cx, |s, cx| {
+                                s.selected = Some(path);
+                                cx.notify();
+                            });
+                        }),
                 ),
                 BoxKind::Region,
                 "root",
@@ -885,13 +1477,77 @@ mod tests {
     #[gpui::test]
     fn json_viewer_is_idle_and_passes_layout_audit(cx: &mut TestAppContext) {
         let _r = reduced_motion_override(false);
-        let (_, vcx) = open_window(cx, |_, _| JsonHarness);
+        let (_, vcx) = open_window(cx, |_, _| JsonHarness::sample());
         assert_idle(vcx);
-        let frame = measure(vcx, 560.0, 320.0);
+        let frame = measure(vcx, 560.0, 420.0);
         let mut bad = Vec::new();
         let at = |s: &str| s.to_string();
         check_texts(&at, &frame.texts, true, &mut bad);
         audit_scene(&at, &frame, "root", &["root"], &mut bad);
         assert!(bad.is_empty(), "layout issues: {bad:?}");
+    }
+
+    #[gpui::test]
+    fn json_viewer_flashes_on_value_change_and_respects_reduced_motion(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| JsonHarness::sample());
+        assert_idle(vcx);
+
+        let probe = FrameProbe::start();
+        view.update(vcx, |s, cx| {
+            s.json = r##"{"name":"motion-kit","version":8,"ok":true,"accent":"#00AAFF","meta":{"theme":"oled","null_val":null},"extra":123}"##.to_string();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(probe.requested() > 0, "value flash must request frames");
+
+        advance(Duration::from_millis(200));
+        let mid = FrameProbe::start();
+        render_frame(vcx);
+        assert!(mid.requested() > 0, "flash still active at 200 ms");
+
+        advance(Duration::from_millis(260));
+        assert_idle(vcx);
+
+        // Under reduced motion, value updates jump with 0 frames.
+        let _r_off = reduced_motion_override(true);
+        let red_probe = FrameProbe::start();
+        view.update(vcx, |s, cx| {
+            s.json = r##"{"name":"motion-kit","version":9,"ok":true,"accent":"#00AAFF","meta":{"theme":"light","null_val":null}}"##.to_string();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        red_probe.assert_none("value flash under reduced motion");
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn json_viewer_ctrl_c_copies_selected_row_and_search_passes_audit(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| JsonHarness::sample());
+        assert_idle(vcx);
+
+        press(vcx, "tab ctrl-c");
+        let clip = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|i| i.text()));
+        assert_eq!(clip.as_deref(), Some("dark"));
+
+        advance(COPY_REVERT_DURATION + Duration::from_millis(50));
+        assert_idle(vcx);
+
+        view.update(vcx, |s, cx| {
+            s.query = SharedString::from("accent");
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert_idle(vcx);
+
+        let frame = measure(vcx, 560.0, 360.0);
+        let mut bad = Vec::new();
+        let at = |s: &str| s.to_string();
+        check_texts(&at, &frame.texts, true, &mut bad);
+        audit_scene(&at, &frame, "root", &["root"], &mut bad);
+        assert!(bad.is_empty(), "search layout issues: {bad:?}");
     }
 }

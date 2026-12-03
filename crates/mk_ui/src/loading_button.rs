@@ -1,6 +1,6 @@
 //! Async action button with [`LoadingState`] transitions (`Idle` -> `Loading` -> `Success` /
 //! `Error`), smooth width easing, [`AnimatedCheck`] draw-in on success, and 300 ms
-//! [`motion::shake_with`] on error.
+//! [`motion::shake_with`] + [`DrawPath`] cross on error.
 
 use std::time::{Duration, Instant};
 
@@ -17,13 +17,36 @@ use crate::button::{ButtonKind, ButtonSize, ButtonVariant, ClickFn, is_squashing
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
 use crate::list::Spinner;
-use crate::motion::{self, Interaction, Tween};
+use crate::motion::{self, DrawPath, Interaction, Tween};
 
 /// Duration of the smooth width transition between states (`250 ms`, `ease::SIGNATURE`).
 pub const LOADING_WIDTH_DURATION: Duration = motion::duration::FAST;
 
 /// Duration of the error shake (`300 ms`, matching form-field shake so rest settles in 300 ms).
 pub const ERROR_SHAKE_DURATION: Duration = motion::SHAKE_FIELD_DURATION;
+
+const ERROR_CROSS_L1: [[f32; 2]; 2] = [[7.5, 7.5], [16.5, 16.5]];
+const ERROR_CROSS_L2: [[f32; 2]; 2] = [[16.5, 7.5], [7.5, 16.5]];
+
+fn animated_error_cross(fg: Rgba, started: Option<Instant>, at: Instant) -> AnyElement {
+    let drawing = !motion::reduced_motion()
+        && started.is_some_and(|s| at.saturating_duration_since(s) < ERROR_SHAKE_DURATION);
+    if drawing {
+        return div()
+            .relative()
+            .flex_none()
+            .size(px(16.0))
+            .child(
+                DrawPath::new(24.0, 24.0, fg)
+                    .polyline(&ERROR_CROSS_L1[..])
+                    .polyline(&ERROR_CROSS_L2[..])
+                    .width(px(2.0))
+                    .animate(started, ERROR_SHAKE_DURATION, ease::WIPE),
+            )
+            .into_any_element();
+    }
+    icon(Icon::Close, 16.0, fg).into_any_element()
+}
 
 /// Lifecycle state of a [`LoadingButton`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -146,7 +169,7 @@ impl LoadingButton {
         self
     }
 
-    /// Label shown alongside [`Icon::Alert`] during [`LoadingState::Error`] (falls back to
+    /// Label shown alongside [`Icon::Close`] during [`LoadingState::Error`] (falls back to
     /// `"Error"` when omitted).
     #[must_use]
     pub fn error_label(mut self, label: impl Into<SharedString>) -> Self {
@@ -386,7 +409,11 @@ impl RenderOnce for LoadingButton {
                     .animate_from(self.state_changed_at)
                     .into_any_element(),
             ),
-            LoadingState::Error => Some(icon(Icon::Alert, 16.0, fg).into_any_element()),
+            LoadingState::Error => Some(animated_error_cross(
+                fg,
+                self.state_changed_at,
+                motion::now(),
+            )),
         };
 
         let probe_label = if active_label.is_empty() {

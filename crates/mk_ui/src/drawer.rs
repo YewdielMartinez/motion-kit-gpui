@@ -1,12 +1,14 @@
-//! `Drawer`: edge-docked sheet panel (`Left`, `Right`, or `Bottom`) with `SHEET` / `CLOSE`
+//! `Drawer`: edge-docked sheet panel (`Left`, `Right`, or `Bottom`) with `SHEET` / `power3.in`
 //! motion, backdrop scrim, Esc dismissal, focus restoration, and keyboard focus trapping.
 //!
-//! Parity notes vs web (`drawer.css` / `drawer/engine.ts`):
+//! Parity notes vs web (`drawer.css` / `dialog/engine.ts`):
 //! - Web builds `mk-drawer` on `<dialog>` with `inset: 8px` floating panels and `border-radius`
 //!   24 px (`Radius::LG`), squaring outer edges on narrow viewports (`< 680 px`) and bottom corners
-//!   on `Bottom` drawers. GPUI reproduces the same geometry and clamps extents to the viewport.
-//! - Open uses `duration::BASE` (450 ms) with `ease::SHEET`; close uses `duration::FAST` (250 ms)
-//!   with `ease::CLOSE`. Drag-to-dismiss on `Bottom` drawers is omitted.
+//!   on `Bottom` drawers (`480 / 640 / 800 px` max width by size). GPUI anchors the overlay to
+//!   `(0, 0)` in window space and reproduces the same geometry, clamping extents to the viewport.
+//! - Open uses `560 ms` with `ease::SHEET`; side panels close in `448 ms` (`0.8×`) with cubic
+//!   ease-in (`power3.in`), and `Bottom` closes in `560 ms` with `ease::SHEET`. Drag-to-dismiss on
+//!   `Bottom` drawers is omitted.
 //!
 //! ```ignore
 //! Drawer::new("filters", &theme)
@@ -21,18 +23,19 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ElementId, FocusHandle, IntoElement, Modifiers, MouseButton, ParentElement,
-    RenderOnce, ScrollHandle, SharedString, Subscription, Window, actions, deferred, div,
-    prelude::*, px, relative,
+    AnyElement, App, Corner, ElementId, FocusHandle, IntoElement, Modifiers, MouseButton,
+    ParentElement, RenderOnce, ScrollHandle, SharedString, Subscription, Window, actions, anchored,
+    deferred, div, point, prelude::*, px, relative,
 };
 use mk_icons::Icon;
 use mk_theme::{Radius, Rgba, Theme, tokens};
 
 use crate::button::IconButton;
 use crate::focus::{FocusNext, FocusPrev};
-use crate::motion::{self, Tween, elevation};
+use crate::motion::{self, CubicBezier, Ease, Tween, elevation};
 
 actions!(
     mk_drawer,
@@ -57,7 +60,7 @@ pub enum DrawerSide {
     /// Docked to the right edge (default).
     #[default]
     Right,
-    /// Docked to the bottom edge (centered sheet up to 720 px wide on desktop).
+    /// Docked to the bottom edge (centered sheet, 480 / 640 / 800 px max width by size).
     Bottom,
 }
 
@@ -91,11 +94,23 @@ impl DrawerSize {
             DrawerSize::Lg => 560.0,
         }
     }
+
+    /// Max width in logical px for `Bottom` drawers (`--mk-drawer-size-bottom`).
+    pub const fn bottom_width(self) -> f32 {
+        match self {
+            DrawerSize::Sm => 480.0,
+            DrawerSize::Md => 640.0,
+            DrawerSize::Lg => 800.0,
+        }
+    }
 }
 
 type CloseFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
-const BOTTOM_MAX_W: f32 = 720.0;
+const OPEN_DURATION: Duration = Duration::from_millis(560);
+const SIDE_CLOSE_DURATION: Duration = Duration::from_millis(448);
+const BOTTOM_CLOSE_DURATION: Duration = Duration::from_millis(560);
+const SIDE_CLOSE_EASE: Ease = Ease::Cubic(CubicBezier::new(0.55, 0.055, 0.675, 0.19));
 const MAX_FOCUS_STEPS: usize = 512;
 
 /// An edge-docked sheet overlay (`Left`, `Right`, or `Bottom`) with `SHEET` / `CLOSE` slide
@@ -230,7 +245,9 @@ impl ParentElement for Drawer {
 
 struct DrawerState {
     tween: Tween<f32>,
+    backdrop: Tween<f32>,
     was_open: bool,
+    closing: bool,
     focus: FocusHandle,
     prev_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
@@ -259,7 +276,9 @@ impl DrawerState {
 
         Self {
             tween: Tween::new(0.0),
+            backdrop: Tween::new(0.0),
             was_open: false,
+            closing: false,
             focus,
             prev_focus: None,
             scroll: ScrollHandle::new(),
@@ -269,27 +288,45 @@ impl DrawerState {
         }
     }
 
-    fn sync(&mut self, open: bool, window: &mut Window, cx: &mut App) -> f32 {
+    fn sync(
+        &mut self,
+        open: bool,
+        side: DrawerSide,
+        at: std::time::Instant,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (f32, f32) {
         self.open_flag.set(open);
         if open && !self.was_open {
+            self.closing = false;
             let current = window.focused(cx);
             if current.as_ref() != Some(&self.focus) && !self.focus.contains_focused(window, cx) {
                 self.prev_focus = current;
             }
             window.focus(&self.focus);
             self.tween
-                .to(1.0, motion::duration::BASE, motion::ease::SHEET);
+                .to_at(1.0, OPEN_DURATION, motion::ease::SHEET, at);
+            self.backdrop
+                .to_at(1.0, OPEN_DURATION, motion::ease::SIGNATURE, at);
         } else if !open && self.was_open {
+            self.closing = true;
             if let Some(prev) = self.prev_focus.take() {
                 window.focus(&prev);
             } else if self.focus.contains_focused(window, cx) {
                 window.blur();
             }
-            self.tween
-                .to(0.0, motion::duration::FAST, motion::ease::CLOSE);
+            let (close_dur, close_ease) = match side {
+                DrawerSide::Left | DrawerSide::Right => (SIDE_CLOSE_DURATION, SIDE_CLOSE_EASE),
+                DrawerSide::Bottom => (BOTTOM_CLOSE_DURATION, motion::ease::SHEET),
+            };
+            self.tween.to_at(0.0, close_dur, close_ease, at);
+            self.backdrop.to_at(0.0, close_dur, SIDE_CLOSE_EASE, at);
+        }
+        if !open && !self.tween.is_running_at(at) && !self.backdrop.is_running_at(at) {
+            self.closing = false;
         }
         self.was_open = open;
-        self.tween.tick(window)
+        (self.tween.tick(window), self.backdrop.tick(window))
     }
 }
 
@@ -351,19 +388,30 @@ impl RenderOnce for Drawer {
         let state_entity = window.use_keyed_state(state_id, cx, DrawerState::new);
 
         let at = motion::now();
-        let (progress_raw, running, drawer_focus, scroll_handle, last_tab_forward) = state_entity
-            .update(cx, |s, cx| {
-                let val = s.sync(self.open, window, cx);
-                (
-                    val,
-                    s.tween.is_running_at(at),
-                    s.focus.clone(),
-                    s.scroll.clone(),
-                    s.last_tab_forward.clone(),
-                )
-            });
+        let side = self.side;
+        let (
+            progress_raw,
+            backdrop_raw,
+            running,
+            backdrop_running,
+            drawer_focus,
+            scroll_handle,
+            last_tab_forward,
+        ) = state_entity.update(cx, |s, cx| {
+            let (val, veil) = s.sync(self.open, side, at, window, cx);
+            (
+                val,
+                veil,
+                s.tween.is_running_at(at),
+                s.backdrop.is_running_at(at),
+                s.focus.clone(),
+                s.scroll.clone(),
+                s.last_tab_forward.clone(),
+            )
+        });
 
-        let visible = self.open || running || progress_raw > 0.0;
+        let visible =
+            self.open || running || backdrop_running || progress_raw > 0.0 || backdrop_raw > 0.0;
         #[cfg(test)]
         crate::render_log::note(&self.id, visible);
         if !visible {
@@ -396,6 +444,13 @@ impl RenderOnce for Drawer {
         let narrow = vp_w < tokens::space::BREAKPOINT;
         let inset = if narrow { 0.0 } else { self.inset.max(0.0) };
         let progress = progress_raw.clamp(0.0, 1.0);
+        let backdrop_progress = backdrop_raw.clamp(0.0, 1.0);
+        let mut shadows = elevation::shadow(&self.theme);
+        if progress < 1.0 {
+            for s in &mut shadows {
+                s.color.a *= progress;
+            }
+        }
 
         let (panel_x, panel_y, panel_w, panel_h, (r_tl, r_tr, r_br, r_bl)) = match self.side {
             DrawerSide::Left => {
@@ -404,7 +459,8 @@ impl RenderOnce for Drawer {
                     .unwrap_or_else(|| self.size.side_width())
                     .min((vp_w - 2.0 * inset).max(0.0));
                 let h = (vp_h - 2.0 * inset).max(0.0);
-                let x = inset - (w + inset) * (1.0 - progress);
+                let x_closed = -(w * 1.04) - inset;
+                let x = x_closed + (inset - x_closed) * progress;
                 let inner_r = Radius::LG;
                 let outer_r = if inset == 0.0 { 0.0 } else { Radius::LG };
                 (x, inset, w, h, (outer_r, inner_r, inner_r, outer_r))
@@ -415,7 +471,9 @@ impl RenderOnce for Drawer {
                     .unwrap_or_else(|| self.size.side_width())
                     .min((vp_w - 2.0 * inset).max(0.0));
                 let h = (vp_h - 2.0 * inset).max(0.0);
-                let x = (vp_w - inset - w) + (w + inset) * (1.0 - progress);
+                let x_closed = vp_w + (w * 0.04);
+                let x_open = vp_w - inset - w;
+                let x = x_closed + (x_open - x_closed) * progress;
                 let inner_r = Radius::LG;
                 let outer_r = if inset == 0.0 { 0.0 } else { Radius::LG };
                 (x, inset, w, h, (inner_r, outer_r, outer_r, inner_r))
@@ -425,11 +483,8 @@ impl RenderOnce for Drawer {
                     .width
                     .unwrap_or_else(|| self.size.bottom_height())
                     .min((vp_h - inset).max(0.0));
-                let w = if narrow {
-                    vp_w.max(0.0)
-                } else {
-                    (vp_w - 2.0 * inset).clamp(0.0, BOTTOM_MAX_W)
-                };
+                let avail_w = if narrow { vp_w } else { vp_w - 2.0 * inset };
+                let w = avail_w.clamp(0.0, self.size.bottom_width());
                 let x = ((vp_w - w) * 0.5).max(0.0);
                 let y = (vp_h - h) + h * (1.0 - progress);
                 (x, y, w, h, (Radius::LG, Radius::LG, 0.0, 0.0))
@@ -589,7 +644,7 @@ impl RenderOnce for Drawer {
             .bg(c.surface_2)
             .border_1()
             .border_color(c.outline_soft)
-            .shadow(elevation::shadow(&self.theme))
+            .shadow(shadows)
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -605,7 +660,7 @@ impl RenderOnce for Drawer {
             .absolute()
             .inset_0()
             .bg(Rgba {
-                a: c.scrim.a * progress,
+                a: c.scrim.a * backdrop_progress,
                 ..c.scrim
             })
             .when(self.open, |d| {
@@ -628,7 +683,14 @@ impl RenderOnce for Drawer {
             .child(backdrop)
             .child(panel);
 
-        deferred(overlay).with_priority(10).into_any_element()
+        deferred(
+            anchored()
+                .position(point(px(0.0), px(0.0)))
+                .anchor(Corner::TopLeft)
+                .child(overlay),
+        )
+        .with_priority(10)
+        .into_any_element()
     }
 }
 
@@ -859,6 +921,189 @@ mod tests {
         assert_eq!(f32::from(b.origin.x), 0.0);
         assert_eq!(f32::from(b.origin.y), 0.0);
         assert_eq!(f32::from(b.size.height), 600.0);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn drawer_offset_container_anchors_to_window_viewport(cx: &mut TestAppContext) {
+        struct OffsetHarness {
+            side: DrawerSide,
+            size: DrawerSize,
+        }
+
+        impl Render for OffsetHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let t = Theme::dark();
+                div().size_full().pl(px(240.0)).pt(px(160.0)).child(
+                    Drawer::new("offset-drw", &t)
+                        .open(true)
+                        .side(self.side)
+                        .size(self.size)
+                        .title("Offset drawer")
+                        .child("Body"),
+                )
+            }
+        }
+
+        for (side, drw_size) in [
+            (DrawerSide::Left, DrawerSize::Md),
+            (DrawerSide::Right, DrawerSize::Md),
+            (DrawerSide::Bottom, DrawerSize::Sm),
+            (DrawerSide::Bottom, DrawerSize::Md),
+            (DrawerSide::Bottom, DrawerSize::Lg),
+        ] {
+            let _clock = freeze_clock();
+            let _motion = reduced_motion_override(true);
+            let (_view, vcx) = testing::open_window(cx, |_, _| OffsetHarness {
+                side,
+                size: drw_size,
+            });
+            vcx.simulate_resize(size(px(1024.0), px(768.0)));
+            render_frame(vcx);
+
+            let vp = vcx.update(|w, _| w.viewport_size());
+            let vp_w = f32::from(vp.width);
+            let vp_h = f32::from(vp.height);
+
+            let backdrop = testing::bounds_of(vcx, "offset-drw-backdrop").unwrap();
+            assert_eq!(f32::from(backdrop.origin.x), 0.0, "{side:?}");
+            assert_eq!(f32::from(backdrop.origin.y), 0.0, "{side:?}");
+            assert_eq!(f32::from(backdrop.size.width), vp_w, "{side:?}");
+            assert_eq!(f32::from(backdrop.size.height), vp_h, "{side:?}");
+
+            let panel = testing::bounds_of(vcx, "offset-drw").unwrap();
+            let panel_w = f32::from(panel.size.width);
+            let panel_h = f32::from(panel.size.height);
+            match side {
+                DrawerSide::Left => {
+                    assert!(
+                        (f32::from(panel.origin.x) - 8.0).abs() <= 0.5,
+                        "Left origin.x = {} (expected 8.0)",
+                        f32::from(panel.origin.x)
+                    );
+                    assert!((f32::from(panel.origin.y) - 8.0).abs() <= 0.5);
+                }
+                DrawerSide::Right => {
+                    let expected_x = vp_w - 8.0 - panel_w;
+                    assert!(
+                        (f32::from(panel.origin.x) - expected_x).abs() <= 0.5,
+                        "Right origin.x = {} (expected {expected_x})",
+                        f32::from(panel.origin.x)
+                    );
+                    assert!((f32::from(panel.origin.y) - 8.0).abs() <= 0.5);
+                }
+                DrawerSide::Bottom => {
+                    let expected_w = (vp_w - 16.0).clamp(0.0, drw_size.bottom_width());
+                    let expected_x = ((vp_w - expected_w) * 0.5).round();
+                    let expected_y = (vp_h - panel_h).round();
+                    assert_eq!(panel_w, expected_w, "Bottom width for {drw_size:?}");
+                    assert!(
+                        (f32::from(panel.origin.x) - expected_x).abs() <= 0.5,
+                        "Bottom origin.x = {} (expected {expected_x})",
+                        f32::from(panel.origin.x)
+                    );
+                    assert!(
+                        (f32::from(panel.origin.y) - expected_y).abs() <= 0.5,
+                        "Bottom origin.y = {} (expected {expected_y})",
+                        f32::from(panel.origin.y)
+                    );
+                }
+            }
+            assert_idle(vcx);
+        }
+    }
+
+    #[gpui::test]
+    fn drawer_slide_endpoints_bottom_widths_and_close_curves(cx: &mut TestAppContext) {
+        assert_eq!(DrawerSize::Sm.bottom_width(), 480.0);
+        assert_eq!(DrawerSize::Md.bottom_width(), 640.0);
+        assert_eq!(DrawerSize::Lg.bottom_width(), 800.0);
+
+        for (side, expected_start_x) in [
+            (DrawerSide::Left, (-(400.0_f32 * 1.04) - 8.0).round()),
+            (DrawerSide::Right, (1024.0_f32 + 400.0 * 0.04).round()),
+        ] {
+            let _clock = freeze_clock();
+            let _motion = reduced_motion_override(false);
+            let (view, vcx) = testing::open_window(cx, |_, cx| {
+                let mut h = DrawerHarness::new(cx);
+                h.side = side;
+                h
+            });
+            vcx.simulate_resize(size(px(1024.0), px(768.0)));
+            render_frame(vcx);
+
+            view.update(vcx, |h, cx| {
+                h.open = true;
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            let b0 = testing::bounds_of(vcx, "drw").unwrap();
+            assert_eq!(f32::from(b0.origin.x), expected_start_x, "{side:?} at t=0");
+
+            settle(vcx);
+            assert_idle(vcx);
+            let b_open = testing::bounds_of(vcx, "drw").unwrap();
+
+            // Midpoint of side close (224 ms / 448 ms): power3.in moves < 25% of total travel.
+            view.update(vcx, |h, cx| {
+                h.open = false;
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            advance(Duration::from_millis(224));
+            render_frame(vcx);
+            let b_close_mid = testing::bounds_of(vcx, "drw").unwrap();
+            let traveled = (f32::from(b_close_mid.origin.x) - f32::from(b_open.origin.x)).abs();
+            let total = (expected_start_x - f32::from(b_open.origin.x)).abs();
+            assert!(
+                traveled < total * 0.25,
+                "{side:?} power3.in at 50% time should travel < 25% (got {traveled}/{total})"
+            );
+
+            settle(vcx);
+            assert_idle(vcx);
+        }
+
+        // Bottom close uses ease::SHEET (fast out: > 75% traveled at 50% time) and clamps width on narrow.
+        let _clock = freeze_clock();
+        let _motion = reduced_motion_override(false);
+        let (view, vcx) = testing::open_window(cx, |_, cx| {
+            let mut h = DrawerHarness::new(cx);
+            h.side = DrawerSide::Bottom;
+            h.size = DrawerSize::Sm;
+            h
+        });
+        vcx.simulate_resize(size(px(500.0), px(600.0)));
+        render_frame(vcx);
+        view.update(vcx, |h, cx| {
+            h.open = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        settle(vcx);
+        let b_open = testing::bounds_of(vcx, "drw").unwrap();
+        assert_eq!(f32::from(b_open.size.width), 480.0);
+
+        view.update(vcx, |h, cx| {
+            h.open = false;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        advance(Duration::from_millis(280));
+        render_frame(vcx);
+        let b_close_mid = testing::bounds_of(vcx, "drw").unwrap();
+        let traveled = f32::from(b_close_mid.origin.y) - f32::from(b_open.origin.y);
+        let total = f32::from(b_open.size.height);
+        assert!(
+            traveled > total * 0.75,
+            "Bottom SHEET close at 50% time should travel > 75% (got {traveled}/{total})"
+        );
+        settle(vcx);
         assert_idle(vcx);
     }
 }

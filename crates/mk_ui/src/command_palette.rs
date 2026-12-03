@@ -33,10 +33,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, BorderStyle, Corners, Edges, ElementId, Entity, EntityId, FocusHandle,
+    AnyElement, App, BorderStyle, Corner, Corners, Edges, ElementId, Entity, EntityId, FocusHandle,
     Focusable, FontWeight, Global, HighlightStyle, IntoElement, Modifiers, MouseButton,
     ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, StyledText, Subscription,
-    Window, actions, canvas, deferred, div, point, prelude::*, px, quad, transparent_black,
+    Window, actions, anchored, canvas, deferred, div, point, prelude::*, px, quad,
+    transparent_black,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::{Radius, Rgba, Theme, motion::ease};
@@ -45,7 +46,8 @@ use crate::empty_state::EmptyState;
 use crate::focus::{FocusNext, FocusPrev};
 use crate::layout_probe::{self, BoxKind};
 use crate::motion::{
-    self, DISABLED_OPACITY, Enter, Interaction, Stagger, elevation, reduced_motion, state_layer,
+    self, DISABLED_OPACITY, Enter, IndicatorMotion, Interaction, SlideIndicator, Stagger,
+    elevation, reduced_motion, state_layer,
 };
 use crate::scroll_area::ScrollArea;
 use crate::surface::SectionLabel;
@@ -682,6 +684,7 @@ struct CommandPaletteState {
     open_flag: Rc<Cell<bool>>,
     active_input_focus: Rc<RefCell<Option<FocusHandle>>>,
     _focus_out: Option<Subscription>,
+    pill: SlideIndicator,
 }
 
 impl CommandPaletteState {
@@ -718,6 +721,10 @@ impl CommandPaletteState {
             open_flag,
             active_input_focus,
             _focus_out: Some(focus_out),
+            pill: SlideIndicator::with_motion(IndicatorMotion::Tween {
+                duration: Duration::from_millis(250),
+                ease: ease::SWATCH,
+            }),
         }
     }
 }
@@ -874,6 +881,7 @@ impl RenderOnce for CommandPalette {
             panel_focus,
             prev_focus_cell,
             scroll,
+            pill,
         ) = state.update(cx, |s, cx| {
             s.open_flag.set(self.open);
             *s.active_input_focus.borrow_mut() = input_focus.clone();
@@ -893,6 +901,7 @@ impl RenderOnce for CommandPalette {
                 s.highlighted = first_selectable(&entries);
                 s.keyboard_nav = false;
                 s.pending_confirm.set(None);
+                s.pill.select(None);
                 s.scroll.set_offset(point(px(0.0), px(0.0)));
 
                 let is_inside = currently_focused.as_ref().is_some_and(|h| {
@@ -911,6 +920,7 @@ impl RenderOnce for CommandPalette {
                 s.highlighted = None;
                 s.keyboard_nav = false;
                 s.pending_confirm.set(None);
+                s.pill.select(None);
                 restore_focus_if_inside(
                     Some(&s.focus),
                     input_focus.as_ref(),
@@ -923,6 +933,7 @@ impl RenderOnce for CommandPalette {
                     s.last_query = query.to_string();
                     s.highlighted = first_selectable(&entries);
                     s.pending_confirm.set(None);
+                    s.pill.select(None);
                     s.scroll.set_offset(point(px(0.0), px(0.0)));
                 } else if !s
                     .highlighted
@@ -940,6 +951,7 @@ impl RenderOnce for CommandPalette {
                 s.focus.clone(),
                 s.prev_focus.clone(),
                 s.scroll.clone(),
+                s.pill.clone(),
             )
         });
 
@@ -1171,6 +1183,18 @@ impl RenderOnce for CommandPalette {
             let content_h: f32 =
                 entries.iter().map(DisplayEntry::height).sum::<f32>() + LIST_PAD_Y * 2.0;
             let list_h = content_h.min(max_list_h);
+            let cmd_count = entries
+                .iter()
+                .filter(|e| matches!(e, DisplayEntry::Item { .. }))
+                .count();
+            let selected_cmd_row_ix = highlighted.and_then(|sel_ix| match entries.get(sel_ix) {
+                Some(DisplayEntry::Item {
+                    item, cmd_row_ix, ..
+                }) if !item.disabled => Some(*cmd_row_ix),
+                _ => None,
+            });
+            pill.truncate_items(cmd_count);
+            pill.select(selected_cmd_row_ix);
 
             let mut children: Vec<AnyElement> = Vec::with_capacity(entries.len());
             for (ix, entry) in entries.iter().enumerate() {
@@ -1304,12 +1328,12 @@ impl RenderOnce for CommandPalette {
                             .text_size(px(ty.ui_size_md))
                             .text_color(fg)
                             .when(!enabled, |d| d.opacity(DISABLED_OPACITY))
-                            .when(is_selected, |d| d.bg(base_bg))
+                            .child(pill.item(*cmd_row_ix))
                             .when(enabled, |d| {
                                 let state_hover = state.clone();
                                 let exec = execute_index.clone();
                                 d.cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
+                                    .when(!is_selected, |d| d.hover(move |s| s.bg(hover_bg)))
                                     .active(move |s| s.bg(press_bg))
                                     .on_hover(move |hovered, _, cx| {
                                         if *hovered {
@@ -1328,8 +1352,15 @@ impl RenderOnce for CommandPalette {
                                     .on_click(move |_, window, cx| exec(ix, window, cx))
                             })
                             .when(any_icon, |d| {
+                                let icon_shift = if is_selected && !reduced_motion() {
+                                    2.0
+                                } else {
+                                    0.0
+                                };
                                 d.child(
                                     div()
+                                        .relative()
+                                        .left(px(icon_shift))
                                         .size(px(16.0))
                                         .flex_none()
                                         .flex()
@@ -1406,9 +1437,15 @@ impl RenderOnce for CommandPalette {
                 .h(px(list_h))
                 .px(px(6.0))
                 .py(px(LIST_PAD_Y))
-                .flex()
-                .flex_col()
-                .children(children)
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(pill.layer(theme.selected_fill(), px(Radius::SM)))
+                        .children(children),
+                )
                 .into_any_element()
         };
 
@@ -1588,7 +1625,14 @@ impl RenderOnce for CommandPalette {
             .child(backdrop)
             .child(marked_panel);
 
-        deferred(overlay).with_priority(10).into_any_element()
+        deferred(
+            anchored()
+                .position(point(px(0.0), px(0.0)))
+                .anchor(Corner::TopLeft)
+                .child(overlay),
+        )
+        .with_priority(10)
+        .into_any_element()
     }
 }
 
@@ -1994,6 +2038,108 @@ mod tests {
 
         assert_eq!(*hits.borrow(), vec![15]);
         assert!(!open_flag.get());
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn sliding_pill_animates_on_keyboard_navigation_and_idles(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let hits = Rc::new(RefCell::new(Vec::new()));
+        let hits_for_view = hits.clone();
+
+        let (_view, vcx) = testing::open_window(cx, move |_, cx| {
+            let t = Theme::dark();
+            let input = cx.new(|cx| TextField::new(t, cx).bare());
+            let items = (0..4)
+                .map(|i| {
+                    let h = hits_for_view.clone();
+                    CommandItem::new(format!("nav-{i}"), format!("Comando {i}"))
+                        .icon(Icon::Files)
+                        .on_select(move |_, _| h.borrow_mut().push(i))
+                })
+                .collect::<Vec<_>>();
+            struct NavHost {
+                input: Entity<TextField>,
+                items: Vec<CommandItem>,
+            }
+            impl Render for NavHost {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    let t = Theme::dark();
+                    CommandPalette::new("pill-pal", &t)
+                        .open(true)
+                        .input(self.input.clone())
+                        .groups([CommandGroup::new("Nav", self.items.clone())])
+                }
+            }
+            NavHost { input, items }
+        });
+
+        settle(vcx);
+        assert_idle(vcx);
+
+        let probe = crate::motion::testing::FrameProbe::start();
+        press(vcx, "down");
+        vcx.run_until_parked();
+        assert!(
+            probe.requested() > 0,
+            "sliding indicator should animate to next row"
+        );
+        settle(vcx);
+        assert_idle(vcx);
+
+        press(vcx, "enter");
+        vcx.run_until_parked();
+        assert_eq!(*hits.borrow(), vec![1]);
+    }
+
+    #[gpui::test]
+    fn command_palette_offset_container_anchors_to_window_viewport(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let _clock = freeze_clock();
+
+        struct OffsetHost {
+            input: Entity<TextField>,
+            items: Vec<CommandItem>,
+        }
+        impl Render for OffsetHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let t = Theme::dark();
+                div().size_full().pl(px(240.0)).pt(px(160.0)).child(
+                    CommandPalette::new("offset-pal", &t)
+                        .open(true)
+                        .input(self.input.clone())
+                        .groups([CommandGroup::new("Nav", self.items.clone())]),
+                )
+            }
+        }
+
+        let (_view, vcx) = testing::open_window(cx, |_, cx| {
+            let t = Theme::dark();
+            let input = cx.new(|cx| TextField::new(t, cx).bare());
+            let items = vec![CommandItem::new("a", "Alpha").icon(Icon::Files)];
+            OffsetHost { input, items }
+        });
+        vcx.simulate_resize(gpui::size(px(1024.0), px(768.0)));
+        render_frame(vcx);
+
+        let vp = vcx.update(|w, _| w.viewport_size());
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+
+        let backdrop = testing::bounds_of(vcx, "offset-pal-backdrop").unwrap();
+        assert_eq!(f32::from(backdrop.origin.x), 0.0);
+        assert_eq!(f32::from(backdrop.origin.y), 0.0);
+        assert_eq!(f32::from(backdrop.size.width), vp_w);
+        assert_eq!(f32::from(backdrop.size.height), vp_h);
+
+        let panel = testing::bounds_of(vcx, "offset-pal").unwrap();
+        let expected_left = ((vp_w - f32::from(panel.size.width)) * 0.5).max(0.0);
+        assert!(
+            (f32::from(panel.origin.x) - expected_left).abs() <= 0.5,
+            "CommandPalette origin.x = {} (expected {expected_left})",
+            f32::from(panel.origin.x)
+        );
         assert_idle(vcx);
     }
 }

@@ -27,15 +27,35 @@ pub fn render(
     let step = st.step;
     let changed_at = st.changed_at;
 
-    let (rev, prev_rev, spark_rev) = if step.is_multiple_of(2) {
-        (14280.0, Some(9840.0), vec![18.0, 21.0, 20.0, 27.0, 34.0])
+    let (rev, prev_rev, rev_trend, spark_rev) = if step.is_multiple_of(2) {
+        (
+            14280.0,
+            Some(9840.0),
+            "+45.1 %",
+            vec![18.0, 21.0, 20.0, 27.0, 34.0],
+        )
     } else {
-        (18940.0, Some(14280.0), vec![20.0, 27.0, 31.0, 29.0, 42.0])
+        (
+            18940.0,
+            Some(14280.0),
+            "+32.6 %",
+            vec![20.0, 27.0, 31.0, 29.0, 42.0],
+        )
     };
-    let (lat, prev_lat, spark_lat) = if step.is_multiple_of(2) {
-        (42.0, Some(58.0), vec![60.0, 54.0, 51.0, 46.0, 42.0])
+    let (lat, prev_lat, lat_trend, spark_lat) = if step.is_multiple_of(2) {
+        (
+            42.0,
+            Some(58.0),
+            "-27.6 %",
+            vec![60.0, 54.0, 51.0, 46.0, 42.0],
+        )
     } else {
-        (36.0, Some(42.0), vec![51.0, 46.0, 42.0, 39.0, 36.0])
+        (
+            36.0,
+            Some(42.0),
+            "-14.3 %",
+            vec![51.0, 46.0, 42.0, 39.0, 36.0],
+        )
     };
 
     let grid = div()
@@ -56,8 +76,9 @@ pub fn render(
                 .changed_at(changed_at)
                 .format(NumberFormat::ES.prefix("$"))
                 .icon(Icon::Bolt)
-                .trend(TrendDirection::Up, "+14.2 %")
+                .trend(TrendDirection::Up, rev_trend)
                 .spark(spark_rev)
+                .target(22000.0)
                 .caption(p.tr("Respecto al mes anterior", "Compared to last month")),
             ),
         )
@@ -68,7 +89,7 @@ pub fn render(
                     .changed_at(changed_at)
                     .format(NumberFormat::ES.suffix(" ms"))
                     .icon(Icon::Waveform)
-                    .trend(TrendDirection::Down, "-14.3 %")
+                    .trend(TrendDirection::Down, lat_trend)
                     .spark(spark_lat)
                     .caption(p.tr("Últimas 24 horas", "Last 24 hours")),
             ),
@@ -84,6 +105,8 @@ pub fn render(
                 .icon(Icon::Users)
                 .trend(TrendDirection::Neutral, "0.0 %")
                 .spark(vec![310.0, 314.0, 311.0, 312.0, 312.0])
+                .target(400.0)
+                .target_label(p.tr("Meta: 400 sesiones", "Goal: 400 sessions"))
                 .caption(p.tr("Estable", "Steady")),
             ),
         );

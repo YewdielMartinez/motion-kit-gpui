@@ -8,7 +8,7 @@ use gpui::{
 };
 use mk_theme::Theme;
 
-use crate::button::ClickFn;
+use crate::button::{ClickFn, finalize_button, is_squashing, press_state};
 use crate::focus;
 use crate::motion::{DISABLED_OPACITY, HOVER_LAYER, Interaction, PRESS_LAYER, state_layer};
 use crate::tooltip::Tooltip;
@@ -168,6 +168,9 @@ impl RenderOnce for Pill {
         let ring_radius = h / 2.0;
         let id = ElementId::from(self.id.clone());
         let focus = (interactive && self.focusable).then(|| focus::handle(window, cx, &id));
+        let ps_entity = press_state(window, cx, &id);
+        let ps_val = *ps_entity.read(cx);
+        let squashing = is_squashing(ps_val, interactive);
 
         let fg = if self.active {
             self.theme.on_selected()
@@ -201,9 +204,12 @@ impl RenderOnce for Pill {
             .id(id.clone())
             // Pills often live in the drag area of the titlebar: they must not be part of it.
             .when(!self.passthrough, |d| d.occlude())
-            .h(px(h))
-            .flex_none()
-            .when(self.full_width, |d| d.w_full().min_w(px(0.0)))
+            .when(squashing.is_some(), |d| d.size_full())
+            .when(squashing.is_none(), |d| {
+                d.h(px(h))
+                    .flex_none()
+                    .when(self.full_width, |d| d.w_full().min_w(px(0.0)))
+            })
             .px(px(px_x))
             .flex()
             .flex_row()
@@ -255,7 +261,18 @@ impl RenderOnce for Pill {
         if enabled && let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        focus::wire(el, focus, &id, ring_radius, self.theme.focus_ring())
+        finalize_button(
+            el,
+            &id,
+            focus,
+            ring_radius,
+            self.theme.focus_ring(),
+            interactive,
+            ps_entity,
+            ps_val,
+            squashing,
+            window,
+        )
     }
 }
 
@@ -362,5 +379,41 @@ mod tests {
         check_texts(&at, &frame.texts, true, &mut bad);
         audit_scene(&at, &frame, "stage", &["stage"], &mut bad);
         assert!(bad.is_empty(), "layout audit failures:\n{}", bad.join("\n"));
+    }
+
+    #[gpui::test]
+    fn pill_press_squash_animates_and_settles_idle(cx: &mut TestAppContext) {
+        use crate::motion::PRESS_DOWN;
+        use crate::motion::testing::{
+            FrameProbe, advance, freeze_clock, reduced_motion_override, render_frame, settle,
+        };
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let hits = Rc::new(Cell::new(0));
+        let (_view, vcx) = testing::open_window(cx, |_, _| PillHost {
+            hits: hits.clone(),
+            disabled_hits: Rc::new(Cell::new(0)),
+        });
+        assert_idle(vcx);
+
+        let rest = testing::bounds_of(vcx, "p-tab").unwrap().size;
+        let pos = testing::bounds_of(vcx, "p-tab").unwrap().center();
+        vcx.simulate_mouse_down(pos, gpui::MouseButton::Left, gpui::Modifiers::none());
+        render_frame(vcx);
+
+        advance(PRESS_DOWN);
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0, "pill should squash on press");
+        let squashed = testing::bounds_of(vcx, "p-tab").unwrap().size;
+        assert!(
+            f32::from(squashed.width) < f32::from(rest.width)
+                && f32::from(squashed.height) < f32::from(rest.height)
+        );
+
+        vcx.simulate_mouse_up(pos, gpui::MouseButton::Left, gpui::Modifiers::none());
+        settle(vcx);
+        assert_idle(vcx);
+        assert_eq!(hits.get(), 1);
     }
 }

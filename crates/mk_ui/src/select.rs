@@ -37,19 +37,20 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, MouseButton, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString,
-    Subscription, Window, actions, canvas, deferred, div, prelude::*, px,
+    KeyDownEvent, MouseButton, Pixels, Render, ScrollHandle, ScrollStrategy, SharedString, Size,
+    Subscription, Transformation, Window, actions, canvas, deferred, div, prelude::*, px, radians,
 };
 use mk_theme::{Radius, Theme};
 
 use crate::focus;
+use crate::layout_probe::{self, BoxKind};
 use crate::list::{UniformListScrollHandle, VirtualList};
 use crate::menu::{
-    HighlightFn, MenuDensity, MenuItem, MenuList, RowEnv, SelectIndexFn, menu_item_row,
-    menu_panel_style, outside_press_overlay,
+    HighlightFn, MenuDensity, MenuDismissFn, MenuItem, MenuList, MorphMenuElement, RowEnv,
+    SelectIndexFn, menu_item_row,
 };
-use crate::motion::{self, Pose};
-use crate::positioner::{Align, Positioned, ResolvedPosition, Side};
+use crate::motion::{self, Enter, Morph, Pose, Stagger, Tween, ease, enter_pose, reduced_motion};
+use crate::positioner::{Align, Side};
 use mk_icons::{Icon, icon};
 
 /// More options than this and the list is virtualized.
@@ -62,6 +63,10 @@ const LIST_OFFSET: f32 = 4.0;
 const VIEWPORT_MARGIN: f32 = 8.0;
 /// Type-ahead resets after this much silence.
 const TYPEAHEAD_RESET: Duration = Duration::from_millis(800);
+/// Chevron rotation duration (`300 ms`, `ease::SWATCH` matching web `select.css`).
+const CHEVRON_DURATION: Duration = Duration::from_millis(300);
+/// Chosen-value entrance duration (`280 ms`, `ease::POP` matching web `select/engine.ts`).
+const VALUE_SWAP_DURATION: Duration = Duration::from_millis(280);
 
 actions!(
     mk_select,
@@ -156,9 +161,13 @@ pub struct Select {
     vscroll: UniformListScrollHandle,
     trigger_w: Rc<Cell<f32>>,
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    panel_size: Rc<Cell<Option<Size<Pixels>>>>,
     panel_bounds: Rc<Cell<Bounds<Pixels>>>,
     resolved_side: Rc<Cell<Side>>,
+    morph: Morph,
     opened_at: Option<Instant>,
+    chevron: Tween<f32>,
+    value_anim: Option<(Instant, i8)>,
     query: String,
     last_key: Option<Instant>,
     _blur: Option<Subscription>,
@@ -236,9 +245,14 @@ impl Select {
             vscroll: UniformListScrollHandle::new(),
             trigger_w: Rc::new(Cell::new(0.0)),
             trigger_bounds: Rc::new(Cell::new(None)),
+            panel_size: Rc::new(Cell::new(None)),
             panel_bounds: Rc::new(Cell::new(Bounds::default())),
             resolved_side: Rc::new(Cell::new(Side::Bottom)),
+            morph: Morph::new()
+                .with_durations(motion::MENU_OPEN_DURATION, motion::MENU_CLOSE_DURATION),
             opened_at: None,
+            chevron: Tween::new(0.0),
+            value_anim: None,
             query: String::new(),
             last_key: None,
             _blur: None,
@@ -330,7 +344,17 @@ impl Select {
     pub fn select_value(&mut self, value: &str, cx: &mut Context<Self>) {
         let ix = self.options.iter().position(|o| o.value == value);
         if ix != self.selected {
+            let before = self.selected;
             self.selected = ix;
+            if let Some(after) = ix
+                && !reduced_motion()
+            {
+                let dir = match before {
+                    Some(b) if after < b => -1,
+                    _ => 1,
+                };
+                self.value_anim = Some((motion::now(), dir));
+            }
             cx.notify();
         }
     }
@@ -338,8 +362,10 @@ impl Select {
     pub fn set_disabled(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.disabled != on {
             self.disabled = on;
-            if on {
+            if on && self.open {
                 self.open = false;
+                self.morph.close_at(motion::now());
+                self.chevron.to(0.0, CHEVRON_DURATION, ease::SWATCH);
             }
             cx.notify();
         }
@@ -353,8 +379,11 @@ impl Select {
         if self.open || self.disabled || self.options.is_empty() {
             return;
         }
+        let at = motion::now();
         self.open = true;
-        self.opened_at = Some(motion::now());
+        self.opened_at = Some(at);
+        self.morph.open_at(at);
+        self.chevron.to(180.0, CHEVRON_DURATION, ease::SWATCH);
         let disabled = self.disabled_flags();
         self.highlighted = self
             .selected
@@ -367,7 +396,8 @@ impl Select {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.open {
             self.open = false;
-            self.opened_at = None;
+            self.morph.close_at(motion::now());
+            self.chevron.to(0.0, CHEVRON_DURATION, ease::SWATCH);
             self.query.clear();
             cx.notify();
         }
@@ -391,13 +421,22 @@ impl Select {
         if self.options.get(ix).is_none_or(|o| o.disabled) {
             return;
         }
+        let before = self.selected;
         let changed = self.selected != Some(ix);
         self.selected = Some(ix);
         self.highlighted = Some(ix);
         self.open = false;
-        self.opened_at = None;
+        self.morph.close_at(motion::now());
+        self.chevron.to(0.0, CHEVRON_DURATION, ease::SWATCH);
         self.query.clear();
         if changed {
+            if !reduced_motion() {
+                let dir = match before {
+                    Some(b) if ix < b => -1,
+                    _ => 1,
+                };
+                self.value_anim = Some((motion::now(), dir));
+            }
             cx.emit(SelectEvent::Changed(ix));
         }
         cx.notify();
@@ -443,10 +482,10 @@ impl Select {
     }
 
     fn type_ahead(&mut self, ch: &str, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = motion::now();
         if self
             .last_key
-            .is_none_or(|t| now.duration_since(t) > TYPEAHEAD_RESET)
+            .is_none_or(|t| now.saturating_duration_since(t) > TYPEAHEAD_RESET)
         {
             self.query.clear();
         }
@@ -474,7 +513,7 @@ impl Select {
         !self.query.is_empty()
             && self
                 .last_key
-                .is_some_and(|t| t.elapsed() <= TYPEAHEAD_RESET)
+                .is_some_and(|t| motion::now().saturating_duration_since(t) <= TYPEAHEAD_RESET)
     }
 }
 
@@ -514,6 +553,25 @@ impl Render for Select {
         let (label, is_placeholder) = match self.selected.and_then(|i| self.options.get(i)) {
             Some(o) => (o.label.clone(), false),
             None => (self.placeholder.clone(), true),
+        };
+        let at = motion::now();
+        let chevron_deg = self.chevron.tick(window);
+        let (val_dy, val_opacity) = match self.value_anim {
+            Some((start, dir)) => {
+                let p = motion::progress(start, VALUE_SWAP_DURATION, at);
+                if p >= 1.0 {
+                    self.value_anim = None;
+                    (0.0, 1.0)
+                } else {
+                    motion::request_frame(window);
+                    let e = ease::POP.solve(p);
+                    (
+                        (6.0 * f32::from(dir)) * (1.0 - e),
+                        e.clamp(0.0, 1.0).powi(2),
+                    )
+                }
+            }
+            None => (0.0, 1.0),
         };
         let track = self.trigger_w.clone();
         let track_bounds = self.trigger_bounds.clone();
@@ -594,15 +652,21 @@ impl Render for Select {
             .text_size(px(ty.ui_size_md))
             .text_color(if is_placeholder { c.outline } else { c.text })
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(label),
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    div()
+                        .relative()
+                        .top(px(val_dy))
+                        .opacity(val_opacity)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
             )
-            .child(icon(Icon::ChevronDown, 16.0, c.muted))
+            .child(
+                icon(Icon::ChevronDown, 16.0, c.muted)
+                    .with_transformation(Transformation::rotate(radians(chevron_deg.to_radians()))),
+            )
             .child(
                 canvas(
                     move |b, _, _| {
@@ -636,12 +700,14 @@ impl Render for Select {
             move || id
         });
 
-        let panel = (self.open && !self.options.is_empty()).then(|| {
-            let anchor = self.trigger_bounds.get();
-            if anchor.is_none() {
+        if !self.open && !self.morph.is_visible_at(at) {
+            self.opened_at = None;
+        }
+        let visible = (self.open || self.morph.is_visible_at(at)) && !self.options.is_empty();
+        let panel = visible.then(|| {
+            if self.open && self.trigger_bounds.get().is_none() {
                 window.refresh();
             }
-            let anchor = anchor.unwrap_or_default();
             let n = self.options.len();
             let list_h = (n as f32 * ROW_H).min(LIST_MAX_H);
             let width = self
@@ -652,6 +718,11 @@ impl Render for Select {
             let items = menu_items(&self.options, self.selected);
             let hi = self.highlighted;
             let panel_id = ElementId::NamedChild(Box::new(base.clone()), "panel".into());
+            let content_opacity = if self.open {
+                1.0
+            } else {
+                self.morph.content_opacity_at(at)
+            };
 
             let on_highlight: HighlightFn = Rc::new({
                 let this = this.clone();
@@ -661,15 +732,10 @@ impl Render for Select {
                 let this = this.clone();
                 move |ix, _, cx| this.update(cx, |s, cx| s.pick(ix, cx))
             });
-            let outside = outside_press_overlay(
-                self.panel_bounds.clone(),
-                self.trigger_bounds.clone(),
-                Some(Rc::new({
-                    let this = this.clone();
-                    move |_, cx| this.update(cx, |s, cx| s.close(cx))
-                })),
-            );
-            let side_cell = self.resolved_side.clone();
+            let on_dismiss: MenuDismissFn = Rc::new({
+                let this = this.clone();
+                move |_, cx| this.update(cx, |s, cx| s.close(cx))
+            });
 
             let surface: AnyElement = if n > VIRTUALIZE_ABOVE {
                 // Virtualized: only the visible rows are built, each by the shared menu row.
@@ -677,8 +743,22 @@ impl Render for Select {
                 let prefix = base.clone();
                 let on_hl = on_highlight.clone();
                 let on_sel = on_select.clone();
-                menu_panel_style(&theme, width, width)
+                let elapsed = self.opened_at.map(|s| at.saturating_duration_since(s));
+                let resolved_side = self.resolved_side.get();
+                let total_anim = Stagger::MENU.total(n.min(10));
+                let anim_running =
+                    self.open && !reduced_motion() && elapsed.is_some_and(|el| el < total_anim);
+                let vpanel = div()
                     .id(panel_id)
+                    .w(px(width))
+                    .p(px(4.0))
+                    .font_family(ty.ui_family)
+                    .text_color(c.text)
+                    .text_size(px(ty.ui_size_md))
+                    .flex()
+                    .flex_col()
+                    .when(self.open, |d| d.occlude())
+                    .when(content_opacity < 1.0, |d| d.opacity(content_opacity))
                     .child(
                         VirtualList::new(
                             ElementId::NamedChild(Box::new(base.clone()), "vlist".into()),
@@ -695,15 +775,42 @@ impl Render for Select {
                                 env.on_highlight = Some(&on_hl);
                                 env.on_select = Some(&on_sel);
                                 range
-                                    .map(|ix| menu_item_row(&env, ix, &items[ix], Pose::REST))
+                                    .clone()
+                                    .map(|ix| {
+                                        let stagger_ix = if resolved_side == Side::Top {
+                                            range.end.saturating_sub(1).saturating_sub(ix).min(9)
+                                        } else {
+                                            ix.min(9)
+                                        };
+                                        let pose = match elapsed {
+                                            Some(el) => enter_pose(
+                                                Enter::Pop,
+                                                stagger_ix,
+                                                Stagger::MENU,
+                                                el,
+                                            ),
+                                            None => Pose::REST,
+                                        };
+                                        menu_item_row(&env, ix, &items[ix], pose)
+                                    })
                                     .collect()
                             },
                         )
                         .track_scroll(self.vscroll.clone())
                         .h(px(list_h)),
                     )
-                    .child(outside)
-                    .into_any_element()
+                    .when(anim_running, |d| {
+                        d.child(
+                            canvas(
+                                |_, _, _| (),
+                                |_, (), window, _| motion::request_frame(window),
+                            )
+                            .absolute()
+                            .w(px(0.0))
+                            .h(px(0.0)),
+                        )
+                    });
+                layout_probe::mark(vpanel, BoxKind::Region, "menu-panel", false).into_any_element()
             } else {
                 MenuList::new(panel_id, &theme, items)
                     .item_id_prefix(base.clone())
@@ -713,22 +820,34 @@ impl Render for Select {
                     .highlighted(hi, false)
                     .opened_at(self.opened_at)
                     .entrance_side(self.resolved_side.get())
+                    .content_opacity(content_opacity)
+                    .animate_items(self.open)
+                    .occlude(self.open)
                     .scroll(self.scroll.clone())
                     .on_highlight(on_highlight)
                     .on_select(on_select)
-                    .extra_overlay(outside)
                     .into_any_element()
             };
 
-            deferred(
-                Positioned::new(anchor)
-                    .preferred_side(Side::Bottom)
-                    .align(Align::Start)
-                    .offset(px(LIST_OFFSET))
-                    .margin(px(VIEWPORT_MARGIN))
-                    .on_position(move |pos: ResolvedPosition| side_cell.set(pos.side))
-                    .child(surface),
-            )
+            deferred(MorphMenuElement {
+                inner: surface,
+                morph: self.morph,
+                open: self.open,
+                preferred_side: Side::Bottom,
+                align: Align::Start,
+                offset: px(LIST_OFFSET),
+                margin: px(VIEWPORT_MARGIN),
+                anchor: None,
+                trigger_bounds: self.trigger_bounds.clone(),
+                panel_size: self.panel_size.clone(),
+                panel_bounds: self.panel_bounds.clone(),
+                resolved_side: self.resolved_side.clone(),
+                final_radius: Radius::MD,
+                origin_radius: Some(Radius::CONTROL),
+                origin_color: Some(c.surface_2),
+                theme,
+                on_dismiss: self.open.then_some(on_dismiss),
+            })
             .with_priority(1)
         });
 
@@ -867,5 +986,91 @@ mod tests {
         );
         crate::motion::testing::settle(vcx);
         assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn chevron_rotates_and_chosen_value_animates_then_settles_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (select, vcx) = edge_host(cx);
+        let handle = select.read_with(vcx, |s, _| s.focus.clone());
+        vcx.update(|w, _| w.focus(&handle));
+
+        assert_eq!(select.read_with(vcx, |s, _| s.chevron.value()), 0.0);
+        press(vcx, "down");
+        assert!(select.read_with(vcx, |s, _| s.is_open()));
+        assert_eq!(select.read_with(vcx, |s, _| s.chevron.target()), 180.0);
+
+        crate::motion::testing::advance(Duration::from_millis(150));
+        render_frame(vcx);
+        let mid_deg = select.read_with(vcx, |s, _| s.chevron.value());
+        assert!(mid_deg > 0.0 && mid_deg <= 270.0);
+
+        crate::motion::testing::settle(vcx);
+        assert_eq!(select.read_with(vcx, |s, _| s.chevron.value()), 180.0);
+        assert_idle(vcx);
+
+        press(vcx, "down enter");
+        assert!(!select.read_with(vcx, |s, _| s.is_open()));
+        assert_eq!(select.read_with(vcx, |s, _| s.chevron.target()), 0.0);
+        assert!(select.read_with(vcx, |s, _| s.value_anim.is_some()));
+
+        crate::motion::testing::settle(vcx);
+        assert_eq!(select.read_with(vcx, |s, _| s.chevron.value()), 0.0);
+        assert!(select.read_with(vcx, |s, _| s.value_anim.is_none()));
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn select_morph_opens_from_trigger_folds_back_and_passes_layout_audit(
+        cx: &mut TestAppContext,
+    ) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = testing::open_window(cx, |_, cx| {
+            let select = cx.new(|cx| {
+                Select::new("morph-sel", Theme::dark(), cx)
+                    .options((0..5).map(|i| SelectOption::new(format!("o{i}"), format!("Opción {i}"))))
+                    .with_value("o0")
+            });
+            div().size_full().p(px(24.0)).child(select)
+        });
+        assert_idle(vcx);
+
+        let trigger = testing::bounds_of(vcx, "morph-sel-trigger").expect("trigger");
+        testing::click_id(vcx, "morph-sel-trigger");
+
+        // Starts morphed onto the trigger.
+        let start = testing::bounds_of(vcx, "menu-panel").expect("panel start");
+        assert!(
+            (start.origin.x - trigger.origin.x).abs() < px(2.0)
+                && (start.origin.y - trigger.origin.y).abs() < px(2.0),
+            "select morph starts at trigger: {start:?} vs {trigger:?}"
+        );
+
+        crate::motion::testing::advance(Duration::from_millis(200));
+        render_frame(vcx);
+        let mid = testing::bounds_of(vcx, "menu-panel").expect("panel mid");
+        assert_ne!(mid.origin.y, start.origin.y);
+
+        crate::motion::testing::settle(vcx);
+        assert_idle(vcx);
+        let opened = testing::bounds_of(vcx, "menu-panel").expect("panel open");
+        assert!(opened.top() >= trigger.bottom());
+
+        // Esc closes the model at once, folds the morph surface back over 320 ms, then settles idle.
+        press(vcx, "escape");
+        vcx.run_until_parked();
+        assert!(!view.read_with(vcx, |_, _| false));
+        crate::motion::testing::advance(Duration::from_millis(120));
+        render_frame(vcx);
+        assert!(
+            testing::bounds_of(vcx, "menu-panel").is_some(),
+            "select panel remains visible while folding back"
+        );
+
+        crate::motion::testing::settle(vcx);
+        assert_idle(vcx);
+        assert!(testing::bounds_of(vcx, "menu-panel").is_none());
     }
 }

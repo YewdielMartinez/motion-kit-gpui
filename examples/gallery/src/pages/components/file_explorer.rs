@@ -3,16 +3,78 @@
 use std::collections::HashSet;
 
 use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
-use mk_ui::file_explorer::{FileEntry, FileExplorer, FileViewMode};
+use mk_ui::file_explorer::{
+    FileChange, FileEntry, FileExplorer, FileSortDir, FileSortKey, FileViewMode,
+};
+use mk_ui::{Button, ButtonSize};
 
 use crate::app::Gallery;
 use crate::pages::P;
 
 pub struct FileExplorerPageState {
+    entries: Vec<FileEntry>,
     expanded: HashSet<SharedString>,
-    selected: Option<SharedString>,
-    current_dir: Option<SharedString>,
+    selection: Vec<SharedString>,
+    current_dir: SharedString,
     mode: FileViewMode,
+    sort_key: FileSortKey,
+    sort_dir: FileSortDir,
+    last_event: Option<SharedString>,
+}
+
+fn demo_entries() -> Vec<FileEntry> {
+    vec![
+        FileEntry::dir("docs", "Documentos")
+            .modified("2026-11-20")
+            .children(vec![
+                FileEntry::dir("docs/facturas", "Facturas")
+                    .modified("2026-11-18")
+                    .children(vec![
+                        FileEntry::file("docs/facturas/octubre.pdf", "octubre.pdf")
+                            .size_bytes(94_200)
+                            .modified("2026-10-31"),
+                    ]),
+                FileEntry::file("docs/cv.pdf", "Currículum.pdf")
+                    .size_bytes(184_320)
+                    .modified("2026-10-02"),
+                FileEntry::file("docs/Foto 2.png", "Foto 2.png")
+                    .size_bytes(420_000)
+                    .modified("2026-11-04"),
+                FileEntry::file("docs/Foto 10.png", "Foto 10.png")
+                    .size_bytes(312_000)
+                    .modified("2026-11-01"),
+            ]),
+        FileEntry::dir("crates", "crates")
+            .modified("2026-11-28")
+            .children(vec![
+                FileEntry::dir("crates/mk_ui", "mk_ui")
+                    .modified("2026-11-28")
+                    .children(vec![
+                        FileEntry::file("crates/mk_ui/lib.rs", "lib.rs")
+                            .size("6.4 KB")
+                            .modified("2026-11-28"),
+                        FileEntry::file("crates/mk_ui/Cargo.toml", "Cargo.toml")
+                            .size("1.1 KB")
+                            .modified("2026-11-25"),
+                        FileEntry::file("crates/mk_ui/tokens.json", "tokens.json")
+                            .size("24 KB")
+                            .modified("2026-11-24"),
+                    ]),
+                FileEntry::dir("crates/mk_icons", "mk_icons")
+                    .modified("2026-11-26")
+                    .children(vec![
+                        FileEntry::file("crates/mk_icons/icon.rs", "icon.rs")
+                            .size("8.3 KB")
+                            .modified("2026-11-26"),
+                    ]),
+            ]),
+        FileEntry::file("README.md", "README.md")
+            .size("4.0 KB")
+            .modified("2026-11-22"),
+        FileEntry::file("presupuesto.xlsx", "presupuesto.xlsx")
+            .size("48 KB")
+            .modified("2026-11-15"),
+    ]
 }
 
 impl Default for FileExplorerPageState {
@@ -21,29 +83,16 @@ impl Default for FileExplorerPageState {
         expanded.insert(SharedString::from("crates"));
         expanded.insert(SharedString::from("crates/mk_ui"));
         Self {
+            entries: demo_entries(),
             expanded,
-            selected: Some(SharedString::from("crates/mk_ui/lib.rs")),
-            current_dir: Some(SharedString::from("crates/mk_ui")),
-            mode: FileViewMode::Tree,
+            selection: vec![SharedString::from("crates/mk_ui/lib.rs")],
+            current_dir: SharedString::from("crates/mk_ui"),
+            mode: FileViewMode::List,
+            sort_key: FileSortKey::Name,
+            sort_dir: FileSortDir::Asc,
+            last_event: None,
         }
     }
-}
-
-fn demo_entries() -> Vec<FileEntry> {
-    vec![
-        FileEntry::dir("crates", "crates").children(vec![
-            FileEntry::dir("crates/mk_ui", "mk_ui").children(vec![
-                FileEntry::file("crates/mk_ui/lib.rs", "lib.rs").size("6.4 KB"),
-                FileEntry::file("crates/mk_ui/Cargo.toml", "Cargo.toml").size("1.1 KB"),
-                FileEntry::file("crates/mk_ui/tokens.json", "tokens.json").size("24 KB"),
-            ]),
-            FileEntry::dir("crates/mk_icons", "mk_icons").children(vec![
-                FileEntry::file("crates/mk_icons/icon.rs", "icon.rs").size("8.3 KB"),
-            ]),
-        ]),
-        FileEntry::file("README.md", "README.md").size("4.0 KB"),
-        FileEntry::file("Cargo.lock", "Cargo.lock").size("112 KB"),
-    ]
 }
 
 pub fn render(
@@ -54,69 +103,147 @@ pub fn render(
 ) -> AnyElement {
     let t = &p.t;
     let st = g.state::<FileExplorerPageState>();
+    let entries = st.entries.clone();
     let expanded = st.expanded.clone();
-    let selected = st.selected.clone();
+    let selection = st.selection.clone();
     let current_dir = st.current_dir.clone();
     let mode = st.mode;
+    let sort_key = st.sort_key;
+    let sort_dir = st.sort_dir;
+    let last_event = st.last_event.clone();
 
     let this_sel = p.this.clone();
+    let this_nav = p.this.clone();
+    let this_open = p.this.clone();
     let this_tog = p.this.clone();
     let this_mode = p.this.clone();
-    let this_bc = p.this.clone();
+    let this_sort = p.this.clone();
+    let this_chg = p.this.clone();
+    let this_reset = p.this.clone();
 
-    let explorer = div().w_full().child(
-        FileExplorer::new("fe-demo", t, demo_entries())
-            .h(px(300.0))
-            .expanded(expanded)
-            .selected(selected)
-            .current_dir(current_dir)
-            .view_mode(mode)
-            .on_select(move |path, _, cx| {
-                this_sel.update(cx, |g, cx| {
-                    let st = g.state::<FileExplorerPageState>();
-                    st.selected = Some(path);
-                    cx.notify();
-                });
-            })
-            .on_toggle(move |path, open, _, cx| {
-                this_tog.update(cx, |g, cx| {
-                    let st = g.state::<FileExplorerPageState>();
-                    if open {
-                        st.expanded.insert(path.clone());
-                        st.current_dir = Some(path);
-                    } else {
-                        st.expanded.remove(&path);
-                    }
-                    cx.notify();
-                });
-            })
-            .on_view_mode(move |m, _, cx| {
-                this_mode.update(cx, |g, cx| {
-                    g.state::<FileExplorerPageState>().mode = m;
-                    cx.notify();
-                });
-            })
-            .on_breadcrumb(move |path, _, cx| {
-                this_bc.update(cx, |g, cx| {
-                    let st = g.state::<FileExplorerPageState>();
-                    st.current_dir = if path.is_empty() {
-                        None
-                    } else {
-                        Some(path.clone())
-                    };
-                    st.selected = if path.is_empty() { None } else { Some(path) };
-                    cx.notify();
-                });
-            }),
-    );
+    let top_info = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(p.caption(last_event.unwrap_or_else(|| {
+            p.tr(
+                "Doble clic o Intro entra en carpetas; F2 renombra, Supr elimina, Ctrl+X / Ctrl+V mueve.",
+                "Double-click or Enter opens folders; F2 renames, Delete removes, Ctrl+X / Ctrl+V moves.",
+            )
+            .into()
+        })))
+        .child(
+            Button::outlined("fe-reset", t, p.tr("Restablecer", "Reset"))
+                .size(ButtonSize::Sm)
+                .on_click(move |_, _, cx| {
+                    this_reset.update(cx, |g, cx| {
+                        *g.state::<FileExplorerPageState>() = FileExplorerPageState::default();
+                        cx.notify();
+                    });
+                }),
+        );
+
+    let explorer = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(top_info)
+        .child(
+            FileExplorer::new("fe-demo", t, entries)
+                .h(px(340.0))
+                .root_label(p.tr("Mi unidad", "My Drive"))
+                .expanded(expanded)
+                .selection(selection)
+                .current_dir(Some(current_dir))
+                .view_mode(mode)
+                .sort(sort_key, sort_dir)
+                .on_selection_change(move |sel, _, cx| {
+                    this_sel.update(cx, |g, cx| {
+                        g.state::<FileExplorerPageState>().selection = sel;
+                        cx.notify();
+                    });
+                })
+                .on_navigate(move |dir, _, cx| {
+                    this_nav.update(cx, |g, cx| {
+                        let st = g.state::<FileExplorerPageState>();
+                        st.current_dir = dir.clone();
+                        st.selection.clear();
+                        if !dir.is_empty() {
+                            st.expanded.insert(dir.clone());
+                        }
+                        st.last_event = Some(SharedString::from(format!(
+                            "Carpeta: {}",
+                            if dir.is_empty() { "/" } else { dir.as_ref() }
+                        )));
+                        cx.notify();
+                    });
+                })
+                .on_open(move |entry, _, cx| {
+                    this_open.update(cx, |g, cx| {
+                        g.state::<FileExplorerPageState>().last_event =
+                            Some(SharedString::from(format!("Abierto: {}", entry.name)));
+                        cx.notify();
+                    });
+                })
+                .on_toggle(move |path, open, _, cx| {
+                    this_tog.update(cx, |g, cx| {
+                        let st = g.state::<FileExplorerPageState>();
+                        if open {
+                            st.expanded.insert(path);
+                        } else {
+                            st.expanded.remove(&path);
+                        }
+                        cx.notify();
+                    });
+                })
+                .on_view_mode(move |m, _, cx| {
+                    this_mode.update(cx, |g, cx| {
+                        g.state::<FileExplorerPageState>().mode = m;
+                        cx.notify();
+                    });
+                })
+                .on_sort(move |key, dir, _, cx| {
+                    this_sort.update(cx, |g, cx| {
+                        let st = g.state::<FileExplorerPageState>();
+                        st.sort_key = key;
+                        st.sort_dir = dir;
+                        cx.notify();
+                    });
+                })
+                .on_change(move |change, _, cx| {
+                    this_chg.update(cx, |g, cx| {
+                        let st = g.state::<FileExplorerPageState>();
+                        st.entries = change.entries().to_vec();
+                        st.last_event = Some(match change {
+                            FileChange::Create { path, .. } => {
+                                SharedString::from(format!("Creada: {path}"))
+                            }
+                            FileChange::Rename { name, .. } => {
+                                SharedString::from(format!("Renombrado a: {name}"))
+                            }
+                            FileChange::Delete { paths, .. } => {
+                                SharedString::from(format!("Eliminados: {}", paths.len()))
+                            }
+                            FileChange::Move { paths, to, .. } => {
+                                SharedString::from(format!("Movidos {} a {to}", paths.len()))
+                            }
+                        });
+                        cx.notify();
+                    });
+                }),
+        );
 
     p.section_page(
         p.tr(
-            "Explorador de archivos compuesto por Breadcrumb, SegmentedControl (Árbol / Cuadrícula), TreeView e iconos FileIcon por extensión.",
-            "File explorer composed from Breadcrumb, SegmentedControl (Tree / Grid), TreeView, and extension-based FileIcons.",
+            "Explorador de dos paneles con árbol de carpetas a la izquierda, Breadcrumb + barra de acciones (Subir, Nueva carpeta, Renombrar, Eliminar, Lista/Grid), ordenación natural, renombrado inline con sacudida si el nombre existe, destello accent_soft + Enter::Pop al crear/renombrar, empuje de clic (350 ms) y transición escalonada al cambiar Lista ↔ Grid.",
+            "Dual-pane file explorer with folder tree on the left, Breadcrumb + action toolbar (Up, New folder, Rename, Delete, List/Grid), natural sorting, inline rename with shake validation, Enter::Pop + accent_soft flash on create/rename, 350 ms click squash, and staggered List ↔ Grid view transitions.",
         ),
         vec![p.example(
-            p.tr("Árbol y cuadrícula", "Tree and grid"),
+            p.tr("Explorador interactivo", "Interactive explorer"),
             None,
             explorer,
             Some("file-explorer"),

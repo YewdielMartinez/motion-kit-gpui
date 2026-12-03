@@ -265,6 +265,17 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+fn slime_cross_pinch(from_span: f32, target_span: f32, elapsed_ms: f32, total_ms: f32) -> f32 {
+    if (from_span - target_span).abs() <= 0.5 || elapsed_ms >= total_ms {
+        return 1.0;
+    }
+    let progress = (elapsed_ms / total_ms).clamp(0.0, 1.0);
+    // Mid-flight stretch pinches the cross-axis slightly (to ~0.86), then settles smoothly back to 1.0.
+    let envelope = (std::f32::consts::PI * progress).sin().max(0.0);
+    let settle = ease::SWATCH.solve(progress);
+    1.0 - 0.14 * envelope * (1.0 - 0.35 * settle)
+}
+
 fn paint_slime_rect(
     from: Bounds<Pixels>,
     target: Bounds<Pixels>,
@@ -284,19 +295,23 @@ fn paint_slime_rect(
                 f32::from(target.origin.x + target.size.width),
             );
             let (x0, x1) = slime_bounds_at(fx, tx, elapsed_ms);
-            let y = lerp_f32(
+            let base_y = lerp_f32(
                 f32::from(from.origin.y),
                 f32::from(target.origin.y),
                 cross_t,
             );
-            let h = lerp_f32(
+            let base_h = lerp_f32(
                 f32::from(from.size.height),
                 f32::from(target.size.height),
                 cross_t,
-            );
+            )
+            .max(0.0);
+            let pinch = slime_cross_pinch(fx.0, tx.0, elapsed_ms, total_ms);
+            let h = base_h * pinch;
+            let y = base_y + (base_h - h) * 0.5;
             Bounds::new(
                 Point::new(px(x0), px(y)),
-                size(px((x1 - x0).max(0.0)), px(h.max(0.0))),
+                size(px((x1 - x0).max(0.0)), px(h)),
             )
         }
         ToolbarOrientation::Vertical => {
@@ -309,19 +324,23 @@ fn paint_slime_rect(
                 f32::from(target.origin.y + target.size.height),
             );
             let (y0, y1) = slime_bounds_at(fy, ty, elapsed_ms);
-            let x = lerp_f32(
+            let base_x = lerp_f32(
                 f32::from(from.origin.x),
                 f32::from(target.origin.x),
                 cross_t,
             );
-            let w = lerp_f32(
+            let base_w = lerp_f32(
                 f32::from(from.size.width),
                 f32::from(target.size.width),
                 cross_t,
-            );
+            )
+            .max(0.0);
+            let pinch = slime_cross_pinch(fy.0, ty.0, elapsed_ms, total_ms);
+            let w = base_w * pinch;
+            let x = base_x + (base_w - w) * 0.5;
             Bounds::new(
                 Point::new(px(x), px(y0)),
-                size(px(w.max(0.0)), px((y1 - y0).max(0.0))),
+                size(px(w), px((y1 - y0).max(0.0))),
             )
         }
     }

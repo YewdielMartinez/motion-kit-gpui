@@ -13,14 +13,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    App, ElementId, FontWeight, IntoElement, RenderOnce, Rgba, SharedString, Window, actions, div,
-    prelude::*, px,
+    App, ElementId, FontWeight, IntoElement, MouseButton, RenderOnce, Rgba, SharedString, Window,
+    actions, canvas, div, prelude::*, px,
 };
 use mk_theme::{Radius, Theme};
 
+use crate::button::{is_squashing, press_state};
 use crate::focus;
 use crate::motion::{
-    DISABLED_OPACITY, HOVER_LAYER, IndicatorMotion, Interaction, PRESS_LAYER, SlideIndicator,
+    self, DISABLED_OPACITY, HOVER_LAYER, IndicatorMotion, Interaction, PRESS_LAYER, SlideIndicator,
     state_layer,
 };
 use mk_icons::{Icon, icon};
@@ -309,14 +310,18 @@ impl RenderOnce for Tabs {
                         .into_any_element(),
                 };
 
-                let mut el = div()
-                    .id(tab_id.clone())
-                    .relative()
-                    .occlude()
-                    .h(px(h))
+                let ps_entity = press_state(window, cx, &tab_id);
+                let ps_val = *ps_entity.read(cx);
+                let squashing = is_squashing(ps_val, interactive);
+
+                let inner_id = ElementId::NamedChild(Box::new(tab_id.clone()), "tab-inner".into());
+                let inner = div()
+                    .id(inner_id)
+                    .when(squashing.is_some(), |d| d.size_full())
+                    .when(squashing.is_none(), |d| {
+                        d.h(px(h)).flex_shrink().min_w(px(0.0))
+                    })
                     .px(px(px_x))
-                    .flex_shrink()
-                    .min_w(px(0.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .flex()
@@ -326,9 +331,6 @@ impl RenderOnce for Tabs {
                     .gap(px(6.0))
                     .rounded(px(tab_radius))
                     .text_color(fg)
-                    .child(measure_child)
-                    .when(item.disabled, |d| d.opacity(DISABLED_OPACITY))
-                    .when(interactive, |d| d.cursor_pointer())
                     .when(interactive && !selected, |d| {
                         d.hover(move |s| s.bg(hover_bg).text_color(c.text))
                             .active(move |s| s.bg(press_bg))
@@ -367,6 +369,55 @@ impl RenderOnce for Tabs {
                                 .child(badge),
                         )
                     });
+
+                let body = if let Some(sz) = squashing {
+                    motion::press_squash(inner, sz, ps_val.pressed_at).into_any_element()
+                } else {
+                    inner.into_any_element()
+                };
+
+                let ps_down = ps_entity.clone();
+                let mut el = div()
+                    .id(tab_id.clone())
+                    .relative()
+                    .occlude()
+                    .h(px(h))
+                    .flex()
+                    .flex_shrink()
+                    .min_w(px(0.0))
+                    .rounded(px(tab_radius))
+                    .child(measure_child)
+                    .child(body)
+                    .when(item.disabled, |d| d.opacity(DISABLED_OPACITY))
+                    .when(interactive, |d| {
+                        d.cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                ps_down.update(cx, |s, _| s.pressed_at = Some(motion::now()));
+                                window.refresh();
+                            })
+                    });
+
+                if squashing.is_none() {
+                    let ps_measure = ps_entity;
+                    el = el.child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                ps_measure.update(cx, |s, _| s.last_size = Some(bounds.size));
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    );
+                    if interactive
+                        && !motion::reduced_motion()
+                        && motion::squash_running(ps_val.pressed_at, motion::now())
+                    {
+                        motion::request_frame(window);
+                    }
+                }
 
                 if interactive && let Some(f) = on_change.clone() {
                     el = el.on_click(move |_, window, cx| f(ix, window, cx));
@@ -729,5 +780,38 @@ mod tests {
             audit_scene(&at, &frame, "stage", &["stage"], &mut bad);
             assert!(bad.is_empty(), "layout audit failures:\n{}", bad.join("\n"));
         }
+    }
+
+    #[gpui::test]
+    fn tab_press_squash_animates_without_disturbing_indicator(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (_view, vcx) = testing::open_window(cx, |_, _| TabsHost {
+            selected: 0,
+            variant: TabsVariant::Pill,
+            compact: false,
+            motion: IndicatorMotion::SWATCH,
+            disable_middle: false,
+            last_changed: Rc::new(Cell::new(None)),
+            after_hits: Rc::new(Cell::new(0)),
+        });
+        assert_idle(vcx);
+
+        let rest = testing::bounds_of(vcx, "tabs-test-2").unwrap().size;
+        let pos = testing::bounds_of(vcx, "tabs-test-2").unwrap().center();
+        vcx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::none());
+        render_frame(vcx);
+        advance(crate::motion::PRESS_DOWN);
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0, "tab press_squash requests frames");
+        assert_eq!(
+            testing::bounds_of(vcx, "tabs-test-2").unwrap().size,
+            rest,
+            "outer tab box keeps resting size for SlideIndicator"
+        );
+        vcx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::none());
+        settle(vcx);
+        assert_idle(vcx);
     }
 }

@@ -19,16 +19,17 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Context, DispatchPhase, Div, ElementId, FocusHandle,
-    FontWeight, IntoElement, Modifiers, MouseButton, MouseExitEvent, MouseMoveEvent, PathBuilder,
-    Pixels, Point, Render, RenderOnce, SharedString, Subscription, Task, Window, canvas, deferred,
-    div, point, prelude::*, px,
+    AnyElement, AnyView, App, BorderStyle, Bounds, ContentMask, Context, Corners, DispatchPhase,
+    Div, Edges, Element, ElementId, FocusHandle, FontWeight, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, Modifiers, MouseButton, MouseExitEvent, MouseMoveEvent, PathBuilder,
+    Pixels, Point, Render, RenderOnce, SharedString, Style, Subscription, Task, Window, canvas,
+    deferred, div, point, prelude::*, px, quad, size,
 };
 use mk_theme::palette::GLASS_INVERSE_ALPHA;
 use mk_theme::{Radius, Rgba, Theme, rgb};
 
 use crate::focus::{self, FocusNext, FocusPrev};
-use crate::motion::{self, ease, elevation};
+use crate::motion::{self, elevation};
 use crate::positioner::{Align, Positioned, ResolvedPosition, Side};
 
 /// Longest hint shown on one line, in characters.
@@ -45,8 +46,52 @@ const ARROW_GAP: f32 = 2.0;
 const TOOLTIP_OFFSET: f32 = ARROW_H + ARROW_GAP;
 /// Minimum clearance from viewport edges, in px.
 const VIEWPORT_MARGIN: f32 = 8.0;
-/// Opacity fade-in duration (`150 ms`, matching `teoria-de-diseno.md` §12 #11 and `REDUCED_FADE`).
-const TOOLTIP_FADE: Duration = Duration::from_millis(150);
+/// Cold entrance duration (`220 ms`, `ease::POP`, matching web `tooltip/engine.ts`).
+const TOOLTIP_POP: Duration = Duration::from_millis(220);
+/// Warm entrance duration when another tooltip hid within `< 400 ms` (`100 ms` fade).
+const TOOLTIP_WARM_FADE: Duration = Duration::from_millis(100);
+/// Exit fade duration (`120 ms`, `power2.in`, matching web `tooltip/engine.ts`).
+const TOOLTIP_EXIT: Duration = Duration::from_millis(120);
+/// Smooth text swap durations: `100 ms` fade-out old + `160 ms` fade-in new.
+const TEXT_SWAP_OUT: Duration = Duration::from_millis(100);
+const TEXT_SWAP_IN: Duration = Duration::from_millis(160);
+const TEXT_SWAP_TOTAL: Duration = Duration::from_millis(260);
+/// Distance (px) the bubble travels from the trigger side during cold `POP` entrance.
+const POP_TRAVEL: f32 = 4.0;
+/// Starting scale during cold `POP` entrance.
+const POP_START_SCALE: f32 = 0.85;
+/// Ending scale during `120 ms` exit.
+const EXIT_END_SCALE: f32 = 0.96;
+
+#[derive(Clone, Debug)]
+struct TextSwap {
+    old: SharedString,
+    new: SharedString,
+    started_at: Instant,
+}
+
+impl TextSwap {
+    fn resolve(&self, at: Instant) -> Option<(&SharedString, f32)> {
+        if motion::reduced_motion() {
+            return None;
+        }
+        let elapsed = at.saturating_duration_since(self.started_at);
+        if elapsed >= TEXT_SWAP_TOTAL {
+            return None;
+        }
+        if elapsed < TEXT_SWAP_OUT {
+            let t = (elapsed.as_secs_f32() / TEXT_SWAP_OUT.as_secs_f32()).clamp(0.0, 1.0);
+            let alpha = (1.0 - t * t).clamp(0.0, 1.0);
+            Some((&self.old, alpha))
+        } else {
+            let t = ((elapsed - TEXT_SWAP_OUT).as_secs_f32() / TEXT_SWAP_IN.as_secs_f32())
+                .clamp(0.0, 1.0);
+            let inv = 1.0 - t;
+            let alpha = (1.0 - inv * inv).clamp(0.0, 1.0);
+            Some((&self.new, alpha))
+        }
+    }
+}
 
 thread_local! {
     static LAST_HIDDEN_AT: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -183,6 +228,8 @@ pub struct Tooltip {
     text: SharedString,
     theme: Theme,
     mounted_at: Option<Instant>,
+    warm: bool,
+    text_swap: Option<TextSwap>,
 }
 
 impl Tooltip {
@@ -194,13 +241,38 @@ impl Tooltip {
         let text: SharedString = text.into();
         let theme = *theme;
         move |_window, cx| {
+            let at = motion::now();
+            let warm = TooltipTimer::last_hidden_at()
+                .and_then(|closed| at.checked_duration_since(closed))
+                .is_some_and(|elapsed| elapsed < TooltipTimer::DEFAULT_GRACE);
             cx.new(|_| Tooltip {
                 text: text.clone(),
                 theme,
-                mounted_at: Some(motion::now()),
+                mounted_at: Some(at),
+                warm,
+                text_swap: None,
             })
             .into()
         }
+    }
+
+    /// Updates the bubble text; if not reduced-motion, cross-fades smoothly (`100 ms` out, `160 ms` in).
+    pub fn set_text(&mut self, next: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let next = next.into();
+        if self.text == next {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.text, next.clone());
+        if motion::reduced_motion() {
+            self.text_swap = None;
+        } else {
+            self.text_swap = Some(TextSwap {
+                old: prev,
+                new: next,
+                started_at: motion::now(),
+            });
+        }
+        cx.notify();
     }
 
     /// The bubble as a plain element, for galleries and docs (not hover-driven).
@@ -258,17 +330,45 @@ impl Tooltip {
 
 impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let at = motion::now();
+        let dur = if self.warm {
+            TOOLTIP_WARM_FADE
+        } else {
+            TOOLTIP_POP
+        };
         let p = match self.mounted_at {
-            Some(start) => motion::progress(start, TOOLTIP_FADE, motion::now()),
+            Some(start) => motion::progress(start, dur, at),
             None => 1.0,
         };
-        if p < 1.0 {
-            motion::request_frame(window);
-        } else {
+        let entering = p < 1.0;
+        if !entering {
             self.mounted_at = None;
         }
-        let alpha = ease::FLOW.solve(p).clamp(0.0, 1.0);
-        bubble_box(&self.theme, &self.text, None, alpha)
+        let (display_text, text_alpha, swapping) = match &self.text_swap {
+            Some(swap) => match swap.resolve(at) {
+                Some((t, a)) => (t.clone(), a, true),
+                None => {
+                    self.text_swap = None;
+                    (self.text.clone(), 1.0, false)
+                }
+            },
+            None => (self.text.clone(), 1.0, false),
+        };
+        if entering || swapping {
+            motion::request_frame(window);
+        }
+        let alpha = if self.warm {
+            let inv = 1.0 - p.clamp(0.0, 1.0);
+            (1.0 - inv * inv).clamp(0.0, 1.0)
+        } else {
+            motion::ease::POP.solve(p).clamp(0.0, 1.0).powi(2)
+        };
+        bubble_box(
+            &self.theme,
+            &display_text,
+            None,
+            (alpha * text_alpha).clamp(0.0, 1.0),
+        )
     }
 }
 
@@ -300,6 +400,7 @@ pub struct TooltipTimer {
     focused: bool,
     visible: bool,
     dismissed: bool,
+    warm: bool,
     epoch: u64,
     shown_at: Option<Instant>,
 }
@@ -307,8 +408,8 @@ pub struct TooltipTimer {
 impl TooltipTimer {
     /// Default hover/focus open delay (`400 ms`).
     pub const DEFAULT_DELAY: Duration = Duration::from_millis(400);
-    /// Default grace window after closing during which the next tooltip opens at once (`300 ms`).
-    pub const DEFAULT_GRACE: Duration = Duration::from_millis(300);
+    /// Default warm window after closing during which the next tooltip opens at once (`< 400 ms`).
+    pub const DEFAULT_GRACE: Duration = Duration::from_millis(400);
 
     pub fn new() -> Self {
         Self {
@@ -318,6 +419,7 @@ impl TooltipTimer {
             focused: false,
             visible: false,
             dismissed: false,
+            warm: false,
             epoch: 0,
             shown_at: None,
         }
@@ -373,6 +475,11 @@ impl TooltipTimer {
         self.shown_at
     }
 
+    /// Whether the tooltip opened within the warm window (`< grace` after another tooltip hid).
+    pub fn is_warm(&self) -> bool {
+        self.warm
+    }
+
     /// Timestamp when the most recent tooltip closed on this thread.
     pub fn last_hidden_at() -> Option<Instant> {
         LAST_HIDDEN_AT.with(Cell::get)
@@ -383,15 +490,20 @@ impl TooltipTimer {
         LAST_HIDDEN_AT.with(|c| c.set(None));
     }
 
-    /// Delay required to open at `now`: `Duration::ZERO` when another tooltip closed within `grace`.
-    pub fn effective_delay(&self, now: Instant) -> Duration {
-        if self.delay.is_zero() {
-            return Duration::ZERO;
-        }
-        let in_grace = Self::last_hidden_at()
+    /// Whether `now` falls inside the warm window (`< grace` after the previous tooltip closed).
+    pub fn in_warm_window(&self, now: Instant) -> bool {
+        Self::last_hidden_at()
             .and_then(|closed| now.checked_duration_since(closed))
-            .is_some_and(|elapsed| elapsed <= self.grace);
-        if in_grace { Duration::ZERO } else { self.delay }
+            .is_some_and(|elapsed| elapsed < self.grace)
+    }
+
+    /// Delay required to open at `now`: `Duration::ZERO` when another tooltip closed within `< grace`.
+    pub fn effective_delay(&self, now: Instant) -> Duration {
+        if self.delay.is_zero() || self.in_warm_window(now) {
+            Duration::ZERO
+        } else {
+            self.delay
+        }
     }
 
     /// Updates pointer hover state. Returns `Some((epoch, delay))` if an async timer should be
@@ -425,6 +537,7 @@ impl TooltipTimer {
             self.epoch = self.epoch.wrapping_add(1);
             if wait.is_zero() {
                 self.visible = true;
+                self.warm = self.in_warm_window(now);
                 self.shown_at = Some(now);
                 None
             } else {
@@ -435,6 +548,7 @@ impl TooltipTimer {
             self.epoch = self.epoch.wrapping_add(1);
             if self.visible {
                 self.visible = false;
+                self.warm = false;
                 self.shown_at = None;
                 LAST_HIDDEN_AT.with(|c| c.set(Some(now)));
             }
@@ -448,6 +562,7 @@ impl TooltipTimer {
     pub fn fire(&mut self, epoch: u64, now: Instant) -> bool {
         if epoch == self.epoch && self.is_active() && !self.visible && !self.dismissed {
             self.visible = true;
+            self.warm = false;
             self.shown_at = Some(now);
             true
         } else {
@@ -462,6 +577,7 @@ impl TooltipTimer {
         self.dismissed = self.is_active();
         if self.visible {
             self.visible = false;
+            self.warm = false;
             self.shown_at = None;
             LAST_HIDDEN_AT.with(|c| c.set(Some(now)));
             true
@@ -476,6 +592,7 @@ impl TooltipTimer {
         self.focused = false;
         self.visible = false;
         self.dismissed = false;
+        self.warm = false;
         self.shown_at = None;
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -493,6 +610,9 @@ struct TooltipWrapState {
     focus_handle: FocusHandle,
     trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     resolved: Rc<Cell<Option<ResolvedPosition>>>,
+    closing_at: Option<Instant>,
+    shown_text: Option<SharedString>,
+    text_swap: Option<TextSwap>,
     bound_handle: Option<FocusHandle>,
     focus_subs: Option<(Subscription, Subscription)>,
     esc_sub: Option<Subscription>,
@@ -507,6 +627,9 @@ impl TooltipWrapState {
             focus_handle: cx.focus_handle().tab_stop(false),
             trigger_bounds: Rc::new(Cell::new(Bounds::default())),
             resolved: Rc::new(Cell::new(None)),
+            closing_at: None,
+            shown_text: None,
+            text_swap: None,
             bound_handle: None,
             focus_subs: None,
             esc_sub: None,
@@ -543,6 +666,7 @@ impl TooltipWrapState {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |s, cx| {
                     if s.timer.fire(epoch, motion::now()) {
+                        s.closing_at = None;
                         s.sync_esc(cx);
                         cx.notify();
                     }
@@ -550,8 +674,14 @@ impl TooltipWrapState {
             }));
         } else {
             self.scheduled_task = None;
+            let now_visible = self.timer.is_visible();
+            if now_visible {
+                self.closing_at = None;
+            } else if was_visible && !motion::reduced_motion() {
+                self.closing_at = Some(motion::now());
+            }
             self.sync_esc(cx);
-            if was_visible != self.timer.is_visible() {
+            if was_visible != now_visible {
                 cx.notify();
             }
         }
@@ -569,6 +699,9 @@ impl TooltipWrapState {
                             if s.timer.dismiss(motion::now()) {
                                 s.scheduled_task = None;
                                 s.esc_sub = None;
+                                if !motion::reduced_motion() {
+                                    s.closing_at = Some(motion::now());
+                                }
                                 cx.notify();
                                 cx.stop_propagation();
                             }
@@ -604,9 +737,156 @@ impl TooltipWrapState {
 
     fn reset(&mut self) {
         self.timer.reset();
+        self.closing_at = None;
+        self.text_swap = None;
         self.scheduled_task = None;
         self.esc_sub = None;
         self.resolved.set(None);
+    }
+}
+
+struct TooltipBubbleElement {
+    inner: AnyElement,
+    theme: Theme,
+    anchor: Bounds<Pixels>,
+    resolved: Rc<Cell<Option<ResolvedPosition>>>,
+    fallback_side: Side,
+    bubble_alpha: f32,
+    text_alpha: f32,
+    scale: f32,
+    travel: f32,
+}
+
+impl IntoElement for TooltipBubbleElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+struct TooltipBubblePrepaint {
+    rect: Bounds<Pixels>,
+    side: Side,
+}
+
+impl Element for TooltipBubbleElement {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = TooltipBubblePrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let inner_id = self.inner.request_layout(window, cx);
+        let style = Style::default();
+        let layout_id = window.request_layout(style, [inner_id], cx);
+        (layout_id, inner_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _inner_id: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let side = self.resolved.get().map_or(self.fallback_side, |r| r.side);
+        let (dx, dy) = if self.travel.abs() > 0.001 {
+            match side {
+                Side::Top => (0.0, self.travel),
+                Side::Bottom => (0.0, -self.travel),
+                Side::Left => (self.travel, 0.0),
+                Side::Right => (-self.travel, 0.0),
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        let shifted = Bounds::new(
+            point(bounds.origin.x + px(dx), bounds.origin.y + px(dy)),
+            bounds.size,
+        );
+        let rect = if (self.scale - 1.0).abs() > 0.001 {
+            let sw = shifted.size.width * self.scale;
+            let sh = shifted.size.height * self.scale;
+            let ox = match side {
+                Side::Left => shifted.right() - sw,
+                Side::Right => shifted.left(),
+                Side::Top | Side::Bottom => shifted.center().x - sw * 0.5,
+            };
+            let oy = match side {
+                Side::Top => shifted.bottom() - sh,
+                Side::Bottom => shifted.top(),
+                Side::Left | Side::Right => shifted.center().y - sh * 0.5,
+            };
+            Bounds::new(point(ox, oy), size(sw, sh))
+        } else {
+            shifted
+        };
+        let delta = rect.center() - bounds.center();
+        window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
+            window.with_element_offset(point(delta.x.round(), delta.y.round()), |window| {
+                self.inner.prepaint(window, cx);
+            });
+        });
+        TooltipBubblePrepaint { rect, side }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _inner_id: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let alpha = self.bubble_alpha.clamp(0.0, 1.0);
+        if alpha <= 0.001 {
+            return;
+        }
+        let rect = prepaint.rect;
+        let (mut bg, _, mut border) = bubble_colors(&self.theme);
+        bg.a *= alpha;
+        border.a *= alpha;
+        let radii = Corners::all(px(Radius::XS)).clamp_radii_for_quad_size(rect.size);
+        let mut shadows = elevation::shadow(&self.theme);
+        if alpha < 1.0 {
+            for s in &mut shadows {
+                s.color.a *= alpha;
+            }
+        }
+        window.paint_shadows(rect, radii, &shadows);
+        window.paint_quad(quad(
+            rect,
+            radii,
+            bg,
+            Edges::all(px(1.0)),
+            border,
+            BorderStyle::Solid,
+        ));
+        if self.resolved.get().is_some() {
+            paint_arrow(rect, prepaint.side, Some(self.anchor.center()), bg, window);
+        }
+        if self.text_alpha > 0.001 {
+            window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
+                self.inner.paint(window, cx);
+            });
+        }
     }
 }
 
@@ -748,9 +1028,61 @@ impl RenderOnce for TooltipWrap {
             });
         }
 
-        let visible = !self.disabled && state.read(cx).timer.is_visible();
+        let at = motion::now();
+        let (visible, overlay_visible, display_text, text_alpha, swapping) =
+            state.update(cx, |s, _| {
+                let is_open = !self.disabled && s.timer.is_visible();
+                let mut closing = false;
+                if let Some(closed_at) = s.closing_at {
+                    if is_open
+                        || self.disabled
+                        || motion::reduced_motion()
+                        || motion::progress(closed_at, TOOLTIP_EXIT, at) >= 1.0
+                    {
+                        s.closing_at = None;
+                    } else {
+                        closing = true;
+                    }
+                }
+                if !is_open && !closing {
+                    s.shown_text = Some(self.text.clone());
+                    s.text_swap = None;
+                } else {
+                    match &s.shown_text {
+                        Some(prev) if prev != &self.text => {
+                            let old = prev.clone();
+                            s.shown_text = Some(self.text.clone());
+                            if !motion::reduced_motion() && is_open {
+                                s.text_swap = Some(TextSwap {
+                                    old,
+                                    new: self.text.clone(),
+                                    started_at: at,
+                                });
+                            } else {
+                                s.text_swap = None;
+                            }
+                        }
+                        None => {
+                            s.shown_text = Some(self.text.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                let (txt, t_alpha, swap_running) = match &s.text_swap {
+                    Some(swap) => match swap.resolve(at) {
+                        Some((t, a)) => (t.clone(), a, true),
+                        None => {
+                            s.text_swap = None;
+                            (self.text.clone(), 1.0, false)
+                        }
+                    },
+                    None => (self.text.clone(), 1.0, false),
+                };
+                (is_open, is_open || closing, txt, t_alpha, swap_running)
+            });
+
         #[cfg(test)]
-        crate::render_log::note(&format!("{}-bubble", self.id), visible);
+        crate::render_log::note(&format!("{}-bubble", self.id), overlay_visible);
         let track = state.read(cx).trigger_bounds.clone();
         let hover_state = state.clone();
         let disabled = self.disabled;
@@ -760,7 +1092,7 @@ impl RenderOnce for TooltipWrap {
         let measure_canvas = canvas(
             move |b, window, _| {
                 let prev = track.replace(b);
-                if visible && prev != b {
+                if overlay_visible && prev != b {
                     window.on_next_frame(|window, _| window.refresh());
                 }
             },
@@ -795,37 +1127,86 @@ impl RenderOnce for TooltipWrap {
         .left(px(0.0))
         .size_full();
 
-        let overlay = visible.then(|| {
+        let overlay = overlay_visible.then(|| {
             let s = state.read(cx);
             let anchor = s.trigger_bounds.get();
             let resolved_cell = s.resolved.clone();
-            let p = match s.timer.shown_at() {
-                Some(start) => motion::progress(start, TOOLTIP_FADE, motion::now()),
-                None => 1.0,
+            let (bubble_alpha, scale, travel, anim_running) = if visible {
+                let warm = s.timer.is_warm();
+                let dur = if warm { TOOLTIP_WARM_FADE } else { TOOLTIP_POP };
+                let p = match s.timer.shown_at() {
+                    Some(start) => motion::progress(start, dur, at),
+                    None => 1.0,
+                };
+                if warm {
+                    let inv = 1.0 - p.clamp(0.0, 1.0);
+                    ((1.0 - inv * inv).clamp(0.0, 1.0), 1.0, 0.0, p < 1.0)
+                } else if p >= 1.0 {
+                    (1.0, 1.0, 0.0, false)
+                } else {
+                    let e = motion::ease::POP.solve(p);
+                    let alpha = e.clamp(0.0, 1.0).powi(2);
+                    let scale = POP_START_SCALE + (1.0 - POP_START_SCALE) * e;
+                    let travel = POP_TRAVEL * (1.0 - e);
+                    (alpha, scale, travel, true)
+                }
+            } else if let Some(closed_at) = s.closing_at {
+                let p = motion::progress(closed_at, TOOLTIP_EXIT, at);
+                if p >= 1.0 {
+                    (0.0, EXIT_END_SCALE, 0.0, false)
+                } else {
+                    let e = p.clamp(0.0, 1.0).powi(3);
+                    (
+                        (1.0 - e).clamp(0.0, 1.0),
+                        1.0 - (1.0 - EXIT_END_SCALE) * e,
+                        0.0,
+                        true,
+                    )
+                }
+            } else {
+                (1.0, 1.0, 0.0, false)
             };
-            if p < 1.0 {
+
+            if anim_running || swapping {
                 motion::request_frame(window);
             }
-            let alpha = ease::FLOW.solve(p).clamp(0.0, 1.0);
-            let (bg, _, _) = bubble_colors(&self.theme);
-            let resolved_for_arrow = resolved_cell.clone();
-            let arrow = canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    if let Some(res) = resolved_for_arrow.get() {
-                        paint_arrow(bounds, res.side, Some(anchor.center()), bg, window);
-                    }
-                },
-            )
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .size_full();
 
+            let (_, fg, _) = bubble_colors(&self.theme);
+            let ty = self.theme.typography;
+            let short = self.max_width.is_none()
+                && !display_text.contains('\n')
+                && display_text.chars().count() <= SINGLE_LINE_CHARS;
+            let limit = self.max_width.unwrap_or(MAX_W);
+            let combined_text_alpha = (bubble_alpha * text_alpha).clamp(0.0, 1.0);
             let bubble_id = SharedString::from(format!("{}-bubble", self.id));
-            let bubble = bubble_box(&self.theme, &self.text, self.max_width, alpha)
+            let text_inner = div()
                 .debug_selector(move || bubble_id.to_string())
-                .child(arrow);
+                .when(short, |d| d.whitespace_nowrap())
+                .when(!short, |d| d.max_w(px(limit)))
+                .px(px(10.0))
+                .py(px(6.0))
+                .text_color(fg)
+                .font_family(ty.ui_family)
+                .text_size(px(ty.ui_size_sm))
+                .line_height(px(16.0))
+                .font_weight(FontWeight::MEDIUM)
+                .when(combined_text_alpha < 1.0, |d| {
+                    d.opacity(combined_text_alpha)
+                })
+                .child(display_text)
+                .into_any_element();
+
+            let bubble = TooltipBubbleElement {
+                inner: text_inner,
+                theme: self.theme,
+                anchor,
+                resolved: resolved_cell.clone(),
+                fallback_side: self.side,
+                bubble_alpha,
+                text_alpha,
+                scale,
+                travel,
+            };
 
             deferred(
                 Positioned::new(anchor)
@@ -953,15 +1334,16 @@ mod tests {
         assert!(a.fire(ep, t0 + ms(400)));
         a.set_hovered(false, t0 + ms(1000));
 
-        // 150 ms after closing (within 300 ms grace): opens immediately with no timer.
+        // 150 ms after closing (< 400 ms warm window): opens immediately with no timer.
         assert!(b.set_hovered(true, t0 + ms(1150)).is_none());
         assert!(b.is_visible());
+        assert!(b.is_warm());
         b.set_hovered(false, t0 + ms(1200));
 
-        // 400 ms after closing (beyond 300 ms grace): full 400 ms delay is restored.
+        // 400 ms after closing (not < 400 ms): full 400 ms delay is restored.
         let (_, delay) = c
             .set_hovered(true, t0 + ms(1600))
-            .expect("grace expired -> needs delay");
+            .expect("warm window expired -> needs delay");
         assert_eq!(delay, TooltipTimer::DEFAULT_DELAY);
         assert!(!c.is_visible());
     }
@@ -1046,15 +1428,65 @@ mod tests {
             crate::render_log::visible("wrap-bubble"),
             "tooltip should open after 400 ms delay"
         );
-        assert!(probe.requested() > 0, "150 ms fade should request frames");
+        assert!(probe.requested() > 0, "220 ms pop should request frames");
 
         settle(vcx);
         assert_idle(vcx);
 
-        // Moving off closes the tooltip and leaves 0 frames at rest.
+        // Moving off triggers the 120 ms exit fade and settles to 0 frames at rest.
+        let exit_probe = FrameProbe::start();
         vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::none());
         render_frame(vcx);
+        assert!(
+            exit_probe.requested() > 0,
+            "120 ms exit should request frames"
+        );
+        settle(vcx);
         assert!(!crate::render_log::visible("wrap-bubble"));
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn tooltip_wrap_text_swap_animates_smoothly_and_settles_idle(cx: &mut TestAppContext) {
+        TooltipTimer::clear_last_hidden();
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+
+        struct Host {
+            text: SharedString,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::dark();
+                div().size_full().p(px(80.0)).child(
+                    TooltipWrap::new(
+                        "swap-wrap",
+                        &theme,
+                        self.text.clone(),
+                        Button::tonal("swap-btn", &theme, "Acción"),
+                    )
+                    .delay(Duration::ZERO),
+                )
+            }
+        }
+
+        let (view, vcx) = open_window(cx, |_, _| Host {
+            text: SharedString::from("Primero"),
+        });
+        let center = bounds_of(vcx, "swap-wrap").unwrap().center();
+        vcx.simulate_mouse_move(center, None, Modifiers::none());
+        render_frame(vcx);
+        settle(vcx);
+        assert_idle(vcx);
+
+        view.update(vcx, |h, cx| {
+            h.text = SharedString::from("Segundo");
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0, "text swap should animate");
+        settle(vcx);
         assert_idle(vcx);
     }
 

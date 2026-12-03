@@ -392,4 +392,38 @@ mod tests {
         assert!((last_ratio.get() - 0.50).abs() < 1e-5);
         assert_idle(vcx);
     }
+
+    #[gpui::test]
+    fn split_view_double_click_resets_to_initial_ratio_and_idles(cx: &mut TestAppContext) {
+        let _clock = freeze_clock();
+        let last_ratio = Rc::new(Cell::new(0.35_f32));
+        let last_collapsed = Rc::new(Cell::new(false));
+        let (_h, vcx) = testing::open_window(cx, |_, _| SplitHost {
+            direction: SplitDirection::Horizontal,
+            ratio: 0.35,
+            collapsible: true,
+            collapsed: false,
+            last_ratio: last_ratio.clone(),
+            last_collapsed,
+        });
+        assert_idle(vcx);
+
+        // Move split via keyboard first.
+        testing::press(vcx, "tab right right");
+        assert!((last_ratio.get() - 0.45).abs() < 1e-5);
+
+        // Double-click handle -> smoothly returns to initial 0.35 and settles idle.
+        let hb = testing::bounds_of(vcx, "sv-test-handle-0").expect("split handle bounds");
+        vcx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: hb.center(),
+            modifiers: gpui::Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        assert!((last_ratio.get() - 0.35).abs() < 1e-5);
+        settle(vcx);
+        assert_idle(vcx);
+    }
 }

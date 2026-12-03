@@ -31,7 +31,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, BoxShadow, ContentMask, Context, Corners, DispatchPhase,
@@ -42,7 +42,10 @@ use gpui::{
 };
 use mk_theme::{Radius, Theme, motion::ease};
 
-use crate::motion::{Morph, MorphFrame, Tween, elevation, now};
+use crate::motion::{
+    Enter, Morph, MorphFrame, Stagger, Tween, elevation, enter_pose, now, reduced_motion,
+    request_frame,
+};
 #[cfg(test)]
 use crate::positioner::ResolvedPosition;
 use crate::positioner::{Align, PositionRequest, Side, resolve_position};
@@ -230,6 +233,8 @@ const CLOSE_DURATION: Duration = Duration::from_millis(240);
 struct PopoverState {
     morph: Morph,
     sheet: Tween<f32>,
+    backdrop: Tween<f32>,
+    opened_at: Option<Instant>,
     was_open: bool,
     prev_focus: Option<FocusHandle>,
     panel_focus: FocusHandle,
@@ -246,6 +251,8 @@ impl PopoverState {
         Self {
             morph: Morph::new().with_durations(OPEN_DURATION, CLOSE_DURATION),
             sheet: Tween::new(0.0),
+            backdrop: Tween::new(0.0),
+            opened_at: None,
             was_open: false,
             prev_focus: None,
             panel_focus: cx.focus_handle().tab_stop(false),
@@ -262,6 +269,8 @@ impl PopoverState {
 struct MorphPanelPrepaint {
     panel_rect: Bounds<Pixels>,
     hit_bounds: Bounds<Pixels>,
+    surface_alpha: f32,
+    shadow_alpha: f32,
 }
 
 struct MorphPanelElement {
@@ -395,9 +404,18 @@ impl Element for MorphPanelElement {
             );
         }
 
+        let surface_alpha = if trigger.is_some() {
+            (frame.progress / 0.15).clamp(0.0, 1.0)
+        } else {
+            frame.progress.clamp(0.0, 1.0)
+        };
+        let shadow_alpha = frame.progress.clamp(0.0, 1.0);
+
         MorphPanelPrepaint {
             panel_rect,
             hit_bounds,
+            surface_alpha,
+            shadow_alpha,
         }
     }
 
@@ -414,19 +432,39 @@ impl Element for MorphPanelElement {
         let rect = prepaint.panel_rect;
         if rect.size.width > px(0.0) && rect.size.height > px(0.0) {
             let corner_radii = Corners::all(px(Radius::MD)).clamp_radii_for_quad_size(rect.size);
-            window.paint_shadows(rect, corner_radii, &self.shadows);
-            window.paint_quad(gpui::fill(rect, self.bg).corner_radii(corner_radii));
+            if prepaint.shadow_alpha > 0.001 {
+                let mut shadows = self.shadows.clone();
+                if prepaint.shadow_alpha < 1.0 {
+                    for s in &mut shadows {
+                        s.color.a *= prepaint.shadow_alpha;
+                    }
+                }
+                window.paint_shadows(rect, corner_radii, &shadows);
+            }
+            if prepaint.surface_alpha > 0.001 {
+                let bg = Rgba {
+                    a: self.bg.a * prepaint.surface_alpha,
+                    ..self.bg
+                };
+                window.paint_quad(gpui::fill(rect, bg).corner_radii(corner_radii));
+            }
             window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
                 self.inner.paint(window, cx);
             });
-            window.paint_quad(gpui::quad(
-                rect,
-                corner_radii,
-                gpui::transparent_black(),
-                Edges::all(px(1.0)),
-                self.border_color,
-                BorderStyle::default(),
-            ));
+            if prepaint.surface_alpha > 0.001 {
+                let border = Rgba {
+                    a: self.border_color.a * prepaint.surface_alpha,
+                    ..self.border_color
+                };
+                window.paint_quad(gpui::quad(
+                    rect,
+                    corner_radii,
+                    gpui::transparent_black(),
+                    Edges::all(px(1.0)),
+                    border,
+                    BorderStyle::default(),
+                ));
+            }
         }
 
         if self.open
@@ -457,6 +495,7 @@ impl IntoElement for MorphPanelElement {
 struct SheetPanelElement {
     inner: AnyElement,
     progress: f32,
+    scrim_progress: f32,
     open: bool,
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     scrim: Rgba,
@@ -552,7 +591,7 @@ impl Element for SheetPanelElement {
     ) {
         let vp = window.viewport_size();
         let scrim = Rgba {
-            a: self.scrim.a * self.progress,
+            a: self.scrim.a * self.scrim_progress,
             ..self.scrim
         };
         window.paint_quad(gpui::fill(Bounds::new(Point::default(), vp), scrim));
@@ -641,7 +680,9 @@ impl RenderOnce for Popover {
         struct RenderState {
             morph: Morph,
             sheet_t: f32,
+            backdrop_t: f32,
             sheet_visible: bool,
+            opened_at: Option<Instant>,
             panel_focus: FocusHandle,
             trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
             panel_size: Rc<Cell<Option<Size<Pixels>>>>,
@@ -656,30 +697,46 @@ impl RenderOnce for Popover {
 
         let rs = state.update(cx, |st, _| {
             if self.open && !st.was_open {
-                st.prev_focus = focused_now;
+                st.prev_focus = focused_now.filter(|h| h != &st.panel_focus && !focus_in_panel);
+                st.opened_at = Some(at);
                 st.morph.open_at(at);
                 st.sheet.to_at(1.0, OPEN_DURATION, ease::SHEET, at);
+                st.backdrop.to_at(1.0, OPEN_DURATION, ease::SIGNATURE, at);
                 st.was_open = true;
             } else if !self.open && st.was_open {
+                st.opened_at = None;
                 st.morph.close_at(at);
                 st.sheet.to_at(0.0, CLOSE_DURATION, ease::CLOSE, at);
+                st.backdrop.to_at(0.0, CLOSE_DURATION, ease::SIGNATURE, at);
                 st.was_open = false;
-                if focus_in_panel && let Some(prev) = st.prev_focus.take() {
-                    window.focus(&prev);
+                if focus_in_panel {
+                    if let Some(prev) = st.prev_focus.take() {
+                        window.focus(&prev);
+                    } else {
+                        window.blur();
+                    }
                 } else {
                     st.prev_focus = None;
                 }
             }
-            let sheet_visible = self.open || st.sheet.is_running_at(at);
+            let sheet_visible =
+                self.open || st.sheet.is_running_at(at) || st.backdrop.is_running_at(at);
             let sheet_t = if sheet && sheet_visible {
                 st.sheet.tick(window).clamp(0.0, 1.0)
             } else {
                 st.sheet.value_at(at).clamp(0.0, 1.0)
             };
+            let backdrop_t = if sheet && sheet_visible {
+                st.backdrop.tick(window).clamp(0.0, 1.0)
+            } else {
+                st.backdrop.value_at(at).clamp(0.0, 1.0)
+            };
             RenderState {
                 morph: st.morph,
                 sheet_t,
+                backdrop_t,
                 sheet_visible,
+                opened_at: st.opened_at,
                 panel_focus: st.panel_focus.clone(),
                 trigger_bounds: st.trigger_bounds.clone(),
                 panel_size: st.panel_size.clone(),
@@ -705,6 +762,34 @@ impl RenderOnce for Popover {
             let on_cancel = self.open.then(|| self.on_dismiss.clone()).flatten();
             let panel_selector = format!("{}-panel", self.id);
 
+            let child_count = self.children.len();
+            let stagger_elapsed = rs.opened_at.map(|s| at.saturating_duration_since(s));
+            let stagger_running = !reduced_motion()
+                && self.open
+                && stagger_elapsed.is_some_and(|el| el < Stagger::MENU.total(child_count));
+            let staggered_children: Vec<AnyElement> = self
+                .children
+                .into_iter()
+                .enumerate()
+                .map(|(ix, child)| match stagger_elapsed {
+                    Some(el) if self.open && !reduced_motion() => {
+                        let pose = enter_pose(Enter::Pop, ix, Stagger::MENU, el);
+                        let dy = if pose.is_rest() {
+                            0.0
+                        } else {
+                            -4.0 * (1.0 - pose.opacity)
+                        };
+                        div()
+                            .relative()
+                            .top(px(dy))
+                            .opacity(pose.opacity)
+                            .child(child)
+                            .into_any_element()
+                    }
+                    _ => child,
+                })
+                .collect();
+
             let body = div()
                 .relative()
                 .debug_selector(move || panel_selector)
@@ -722,7 +807,15 @@ impl RenderOnce for Popover {
                 .font_family(ty.ui_family)
                 .text_size(px(ty.ui_size_md))
                 .opacity(content_opacity)
-                .children(self.children);
+                .children(staggered_children)
+                .when(stagger_running, |d| {
+                    d.child(
+                        canvas(|_, _, _| (), |_, (), window, _| request_frame(window))
+                            .absolute()
+                            .w(px(0.0))
+                            .h(px(0.0)),
+                    )
+                });
 
             let shadows = elevation::shadow(&self.theme);
 
@@ -739,6 +832,7 @@ impl RenderOnce for Popover {
                 deferred(SheetPanelElement {
                     inner: sheet_inner,
                     progress: rs.sheet_t,
+                    scrim_progress: rs.backdrop_t,
                     open: self.open,
                     trigger_bounds: rs.trigger_bounds.clone(),
                     scrim: c.scrim,
@@ -1173,6 +1267,62 @@ mod tests {
             v.open = false;
             cx.notify();
         });
+        testing::settle(vcx);
+        testing::assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn popover_staggers_multiple_children_with_stagger_menu_and_settles_idle(
+        cx: &mut TestAppContext,
+    ) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let t = Theme::dark();
+
+        struct MultiHost {
+            t: Theme,
+            open: bool,
+        }
+        impl Render for MultiHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let this = cx.entity();
+                div().size_full().p(px(40.0)).child(
+                    Popover::new("stagger-pop", &self.t)
+                        .open(self.open)
+                        .width(180.0)
+                        .on_dismiss(move |_, cx| {
+                            this.update(cx, |h, cx| {
+                                h.open = false;
+                                cx.notify();
+                            });
+                        })
+                        .trigger(
+                            Button::tonal("stagger-trig", &self.t, "Open").on_click(|_, _, _| {}),
+                        )
+                        .child("First item")
+                        .child("Second item")
+                        .child("Third item"),
+                )
+            }
+        }
+
+        let (view, vcx) = crate::testing::open_window(cx, |_, _| MultiHost { t, open: false });
+        testing::assert_idle(vcx);
+
+        view.update(vcx, |h, cx| {
+            h.open = true;
+            cx.notify();
+        });
+        testing::render_frame(vcx);
+        // Morph finishes at 320 ms, while Stagger::MENU for 3 items lasts 100 + 2*40 + 350 = 530 ms.
+        advance(Duration::from_millis(400));
+        let probe = FrameProbe::start();
+        testing::render_frame(vcx);
+        assert!(
+            probe.requested() > 0,
+            "staggered children continue until Stagger::MENU completes"
+        );
+
         testing::settle(vcx);
         testing::assert_idle(vcx);
     }

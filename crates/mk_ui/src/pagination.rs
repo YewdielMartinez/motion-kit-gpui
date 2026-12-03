@@ -2,25 +2,76 @@
 //! optional edge (first/last) and compact (`"3 / 12"`) modes, `press_squash`, and full keyboard
 //! navigation (`Tab`, `Enter`/`Space`, `ArrowLeft`/`ArrowRight`/`Home`/`End`).
 
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, IntoElement, KeyDownEvent, ParentElement,
-    RenderOnce, Rgba, SharedString, Stateful, Styled, Window, div, prelude::*, px,
+    RenderOnce, Rgba, SharedString, Size, Stateful, Styled, Window, canvas, div, prelude::*, px,
+    size,
 };
 use mk_icons::{Icon, Rotation, icon_rotated};
-use mk_theme::Theme;
+use mk_theme::{Theme, motion::ease};
 
 use crate::button::{finalize_button, is_squashing, press_state};
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
-use crate::motion::{self, Interaction};
+use crate::motion::{self, Enter, IndicatorMotion, Interaction, SlideIndicator, Stagger};
 
 type ChangeFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
+type ActivateFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
 const BTN_SIZE: f32 = 30.0;
 const BTN_RADIUS: f32 = 8.0;
 const ICON_SIZE: f32 = 14.0;
+const ARROW_NUDGE_PX: f32 = 4.0;
+const ARROW_NUDGE_DUR: Duration = Duration::from_millis(450);
+
+struct PaginationAnimState {
+    pill: SlideIndicator,
+    mounted: bool,
+    prev_pages: Vec<usize>,
+    pop_pages: Vec<usize>,
+    pop_at: Option<Instant>,
+    page_sizes: HashMap<usize, Size<gpui::Pixels>>,
+    nudge_first_at: Option<Instant>,
+    nudge_prev_at: Option<Instant>,
+    nudge_next_at: Option<Instant>,
+    nudge_last_at: Option<Instant>,
+}
+
+impl Default for PaginationAnimState {
+    fn default() -> Self {
+        Self {
+            pill: SlideIndicator::with_motion(IndicatorMotion::SWATCH),
+            mounted: false,
+            prev_pages: Vec::new(),
+            pop_pages: Vec::new(),
+            pop_at: None,
+            page_sizes: HashMap::new(),
+            nudge_first_at: None,
+            nudge_prev_at: None,
+            nudge_next_at: None,
+            nudge_last_at: None,
+        }
+    }
+}
+
+fn arrow_nudge_dx(started: Option<Instant>, dir: f32, at: Instant, window: &Window) -> f32 {
+    if motion::reduced_motion() {
+        return 0.0;
+    }
+    let Some(t0) = started else {
+        return 0.0;
+    };
+    let p = motion::progress(t0, ARROW_NUDGE_DUR, at);
+    if p >= 1.0 {
+        return 0.0;
+    }
+    motion::request_frame(window);
+    dir * ARROW_NUDGE_PX * (1.0 - ease::CLICK.solve(p))
+}
 
 /// One slot in the page list returned by [`pagination_items`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +263,7 @@ fn pg_button(
     ring_color: Rgba,
     target_page: Option<usize>,
     on_change: Option<ChangeFn>,
+    on_activate: Option<ActivateFn>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -250,11 +302,15 @@ fn pg_button(
         })
         .child(content);
 
-    if btn_enabled
-        && let Some(next) = target_page
-        && let Some(cb) = on_change
-    {
-        el = el.on_click(move |_, window, cx| cb(next, window, cx));
+    if btn_enabled && (target_page.is_some() || on_activate.is_some()) {
+        el = el.on_click(move |_, window, cx| {
+            if let Some(act) = &on_activate {
+                act(window, cx);
+            }
+            if let (Some(next), Some(cb)) = (target_page, &on_change) {
+                cb(next, window, cx);
+            }
+        });
     }
 
     finalize_button(
@@ -283,16 +339,114 @@ impl RenderOnce for Pagination {
         let id = self.id.clone();
         let total = self.total.max(1);
         let page = self.page.clamp(1, total);
+        let at = motion::now();
 
         let enabled = !self.disabled;
         let focusable = enabled && self.focusable;
         let can_prev = enabled && page > 1;
         let can_next = enabled && page < total;
 
+        let slots = if self.compact {
+            Vec::new()
+        } else {
+            pagination_items(page, total, self.siblings)
+        };
+        let current_pages: Vec<usize> = slots
+            .iter()
+            .filter_map(|s| match s {
+                PageSlot::Page(n) => Some(*n),
+                PageSlot::Ellipsis => None,
+            })
+            .collect();
+        let active_page_ix = current_pages.iter().position(|&n| n == page);
+
+        let anim_key =
+            ElementId::NamedChild(Box::new(id.clone()), SharedString::new_static("pg-anim"));
+        let anim_entity =
+            window.use_keyed_state(anim_key, cx, |_, _| PaginationAnimState::default());
+
+        let (pill, pop_pages, pop_at, page_sizes, dx_first, dx_prev, dx_next, dx_last) =
+            anim_entity.update(cx, |st, _| {
+                if self.compact {
+                    st.pill.select(None);
+                    st.prev_pages.clear();
+                    st.pop_pages.clear();
+                    st.pop_at = None;
+                } else {
+                    if !st.mounted {
+                        st.mounted = true;
+                        st.prev_pages = current_pages.clone();
+                    } else if st.prev_pages != current_pages {
+                        let new_pages: Vec<usize> = current_pages
+                            .iter()
+                            .copied()
+                            .filter(|n| !st.prev_pages.contains(n))
+                            .collect();
+                        if !new_pages.is_empty() && !motion::reduced_motion() {
+                            st.pop_pages = new_pages;
+                            st.pop_at = Some(at);
+                        } else {
+                            st.pop_pages.clear();
+                            st.pop_at = None;
+                        }
+                        st.prev_pages = current_pages.clone();
+                    }
+
+                    if let Some(t0) = st.pop_at
+                        && (motion::reduced_motion()
+                            || at.saturating_duration_since(t0) >= Enter::Pop.duration())
+                    {
+                        st.pop_at = None;
+                        st.pop_pages.clear();
+                    }
+
+                    st.pill.truncate_items(current_pages.len());
+                    st.pill.select(active_page_ix);
+                }
+
+                let dx_first = arrow_nudge_dx(st.nudge_first_at, -1.0, at, window);
+                let dx_prev = arrow_nudge_dx(st.nudge_prev_at, -1.0, at, window);
+                let dx_next = arrow_nudge_dx(st.nudge_next_at, 1.0, at, window);
+                let dx_last = arrow_nudge_dx(st.nudge_last_at, 1.0, at, window);
+
+                if dx_first == 0.0 {
+                    st.nudge_first_at = None;
+                }
+                if dx_prev == 0.0 {
+                    st.nudge_prev_at = None;
+                }
+                if dx_next == 0.0 {
+                    st.nudge_next_at = None;
+                }
+                if dx_last == 0.0 {
+                    st.nudge_last_at = None;
+                }
+
+                (
+                    st.pill.clone(),
+                    st.pop_pages.clone(),
+                    st.pop_at,
+                    st.page_sizes.clone(),
+                    dx_first,
+                    dx_prev,
+                    dx_next,
+                    dx_last,
+                )
+            });
+
+        let wrap_nudge = |btn: AnyElement, dx: f32| -> AnyElement {
+            if dx.abs() > 0.001 {
+                div().relative().left(px(dx)).child(btn).into_any_element()
+            } else {
+                btn
+            }
+        };
+
         let mut children: Vec<AnyElement> = Vec::new();
 
         if self.show_edges {
-            children.push(pg_button(
+            let anim_first = anim_entity.clone();
+            let btn = pg_button(
                 child_id(&id, "first"),
                 icon_rotated(Icon::ToTop, Rotation::Deg270, ICON_SIZE, c.text).into_any_element(),
                 true,
@@ -304,12 +458,17 @@ impl RenderOnce for Pagination {
                 ring,
                 Some(1),
                 self.on_change.clone(),
+                Some(Rc::new(move |_, cx| {
+                    anim_first.update(cx, |st, _| st.nudge_first_at = Some(motion::now()));
+                })),
                 window,
                 cx,
-            ));
+            );
+            children.push(wrap_nudge(btn, dx_first));
         }
 
-        children.push(pg_button(
+        let anim_prev = anim_entity.clone();
+        let prev_btn = pg_button(
             child_id(&id, "prev"),
             icon_rotated(Icon::ChevronRight, Rotation::Deg180, ICON_SIZE, c.text)
                 .into_any_element(),
@@ -322,9 +481,13 @@ impl RenderOnce for Pagination {
             ring,
             Some(page.saturating_sub(1).max(1)),
             self.on_change.clone(),
+            Some(Rc::new(move |_, cx| {
+                anim_prev.update(cx, |st, _| st.nudge_prev_at = Some(motion::now()));
+            })),
             window,
             cx,
-        ));
+        );
+        children.push(wrap_nudge(prev_btn, dx_prev));
 
         if self.compact {
             children.push(
@@ -342,22 +505,30 @@ impl RenderOnce for Pagination {
                     .into_any_element(),
             );
         } else {
-            for slot in pagination_items(page, total, self.siblings) {
+            let mut page_slot_ix = 0usize;
+            let mut page_slots_els: Vec<AnyElement> = Vec::with_capacity(slots.len());
+            let pop_timing = Stagger::new(Enter::Pop.duration(), Duration::ZERO, Duration::ZERO);
+
+            for slot in slots {
                 match slot {
                     PageSlot::Page(n) => {
                         let active = n == page;
-                        let (bg, fg) = if active {
-                            (selected_bg, selected_fg)
+                        let bg = if active {
+                            Rgba {
+                                a: 0.0,
+                                ..c.surface_2
+                            }
                         } else {
-                            (c.surface_2, c.text)
+                            c.surface_2
                         };
+                        let fg = if active { selected_fg } else { c.text };
                         let label = div()
                             .text_size(px(ty.ui_size_sm))
                             .font_weight(FontWeight::MEDIUM)
                             .whitespace_nowrap()
                             .child(n.to_string())
                             .into_any_element();
-                        children.push(pg_button(
+                        let btn = pg_button(
                             page_button_id(&id, n),
                             label,
                             false,
@@ -369,12 +540,50 @@ impl RenderOnce for Pagination {
                             ring,
                             (!active).then_some(n),
                             self.on_change.clone(),
+                            None,
                             window,
                             cx,
-                        ));
+                        );
+
+                        let is_popping =
+                            pop_at.is_some() && !motion::reduced_motion() && pop_pages.contains(&n);
+                        let btn_el = if is_popping {
+                            let sz = page_sizes
+                                .get(&n)
+                                .copied()
+                                .unwrap_or_else(|| size(px(BTN_SIZE), px(BTN_SIZE)));
+                            motion::enter_with(btn, Enter::Pop, Some(sz), 0, pop_timing, pop_at)
+                                .into_any_element()
+                        } else {
+                            btn
+                        };
+
+                        let anim_meas = anim_entity.clone();
+                        let slot_el = div()
+                            .relative()
+                            .flex_none()
+                            .child(pill.item(page_slot_ix))
+                            .child(
+                                canvas(
+                                    move |bounds, _, cx| {
+                                        anim_meas.update(cx, |st, _| {
+                                            st.page_sizes.insert(n, bounds.size);
+                                        });
+                                    },
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                            )
+                            .child(btn_el)
+                            .into_any_element();
+                        page_slots_els.push(slot_el);
+                        page_slot_ix += 1;
                     }
                     PageSlot::Ellipsis => {
-                        children.push(
+                        page_slots_els.push(
                             div()
                                 .min_w(px(20.0))
                                 .h(px(BTN_SIZE))
@@ -391,9 +600,22 @@ impl RenderOnce for Pagination {
                     }
                 }
             }
+
+            let pages_row = div()
+                .relative()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .child(pill.layer(selected_bg, px(BTN_RADIUS)))
+                .children(page_slots_els)
+                .into_any_element();
+            children.push(pages_row);
         }
 
-        children.push(pg_button(
+        let anim_next = anim_entity.clone();
+        let next_btn = pg_button(
             child_id(&id, "next"),
             icon_rotated(Icon::ChevronRight, Rotation::None, ICON_SIZE, c.text).into_any_element(),
             true,
@@ -405,12 +627,17 @@ impl RenderOnce for Pagination {
             ring,
             Some(page.saturating_add(1).min(total)),
             self.on_change.clone(),
+            Some(Rc::new(move |_, cx| {
+                anim_next.update(cx, |st, _| st.nudge_next_at = Some(motion::now()));
+            })),
             window,
             cx,
-        ));
+        );
+        children.push(wrap_nudge(next_btn, dx_next));
 
         if self.show_edges {
-            children.push(pg_button(
+            let anim_last = anim_entity;
+            let btn = pg_button(
                 child_id(&id, "last"),
                 icon_rotated(Icon::ToTop, Rotation::Deg90, ICON_SIZE, c.text).into_any_element(),
                 true,
@@ -422,9 +649,13 @@ impl RenderOnce for Pagination {
                 ring,
                 Some(total),
                 self.on_change.clone(),
+                Some(Rc::new(move |_, cx| {
+                    anim_last.update(cx, |st, _| st.nudge_last_at = Some(motion::now()));
+                })),
                 window,
                 cx,
-            ));
+            );
+            children.push(wrap_nudge(btn, dx_last));
         }
 
         let mut root = div()
@@ -768,5 +999,44 @@ mod tests {
                 "layout_audit failed (page={page}, total={total}, edges={show_edges}, compact={compact}): {bad:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn slide_indicator_arrow_nudge_and_window_pop_animate_and_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::dark(),
+            page: 1,
+            total: 12,
+            siblings: 1,
+            show_edges: false,
+            compact: false,
+            disabled: false,
+        });
+        assert_idle(vcx);
+
+        // Clicking next triggers SlideIndicator (SWATCH) + arrow nudge (CLICK) + press_squash.
+        click_id(vcx, "pg-main-next");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 2);
+        let probe = FrameProbe::start();
+        crate::motion::testing::advance(Duration::from_millis(80));
+        render_frame(vcx);
+        assert!(probe.requested() > 0, "slide + nudge should request frames");
+        settle(vcx);
+        assert_idle(vcx);
+
+        // Jump from page 2 to page 12 (shifts window -> new page numbers pop in), then settle idle.
+        click_id(vcx, "pg-main-12");
+        assert_eq!(view.read_with(vcx, |h, _| h.page), 12);
+        let probe_pop = FrameProbe::start();
+        crate::motion::testing::advance(Duration::from_millis(80));
+        render_frame(vcx);
+        assert!(
+            probe_pop.requested() > 0,
+            "window shift pop should request frames"
+        );
+        settle(vcx);
+        assert_idle(vcx);
     }
 }

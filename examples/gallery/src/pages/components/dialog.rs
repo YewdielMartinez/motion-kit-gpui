@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{AnyElement, Bounds, Context, Pixels, Window, canvas, div, prelude::*, px};
+use gpui::{AnyElement, Bounds, Context, Pixels, Rgba, Window, canvas, div, prelude::*, px, rgb};
 use mk_ui::{Button, Dialog, DialogSize, DialogVariant, SegmentedControl, Toggle};
 
 use crate::app::Gallery;
@@ -15,6 +15,8 @@ pub struct DialogPageState {
     size_ix: usize,
     dividers: bool,
     origin: Option<Bounds<Pixels>>,
+    origin_color: Option<Rgba>,
+    origin_radius: Option<f32>,
     morph_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     sheet_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
@@ -27,6 +29,8 @@ impl Default for DialogPageState {
             size_ix: 1,
             dividers: false,
             origin: None,
+            origin_color: None,
+            origin_radius: None,
             morph_bounds: Rc::new(Cell::new(None)),
             sheet_bounds: Rc::new(Cell::new(None)),
         }
@@ -61,7 +65,18 @@ pub fn render(
 ) -> AnyElement {
     let t = &p.t;
     let c = t.colors;
-    let (open, variant, size_ix, dividers, origin, morph_bounds, sheet_bounds) = {
+    let tonal_bg = rgb(t.mk_roles().secondary_soft);
+    let (
+        open,
+        variant,
+        size_ix,
+        dividers,
+        origin,
+        origin_color,
+        origin_radius,
+        morph_bounds,
+        sheet_bounds,
+    ) = {
         let st = g.state::<DialogPageState>();
         (
             st.open,
@@ -69,6 +84,8 @@ pub fn render(
             st.size_ix,
             st.dividers,
             st.origin,
+            st.origin_color,
+            st.origin_radius,
             st.morph_bounds.clone(),
             st.sheet_bounds.clone(),
         )
@@ -85,6 +102,8 @@ pub fn render(
                     let st = g.state::<DialogPageState>();
                     st.variant = DialogVariant::Morph;
                     st.origin = mb.get();
+                    st.origin_color = Some(c.accent);
+                    st.origin_radius = Some(18.0);
                     st.open = true;
                     cx.notify();
                 });
@@ -102,6 +121,8 @@ pub fn render(
                     let st = g.state::<DialogPageState>();
                     st.variant = DialogVariant::Sheet;
                     st.origin = sb.get();
+                    st.origin_color = Some(tonal_bg);
+                    st.origin_radius = Some(18.0);
                     st.open = true;
                     cx.notify();
                 });
@@ -148,6 +169,8 @@ pub fn render(
     let modal = Dialog::new("gallery-dialog", t)
         .open(open)
         .origin(origin)
+        .origin_color(origin_color)
+        .origin_radius(origin_radius)
         .variant(variant)
         .size(size)
         .dividers(dividers)

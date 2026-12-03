@@ -1,25 +1,35 @@
-//! `Breadcrumb`: hierarchical path navigation with middle-folding ellipsis and responsive collapse.
+//! `Breadcrumb`: hierarchical path navigation with middle-folding ellipsis, responsive collapse,
+//! and FLIP [`ReflowState`] layout transitions.
 //!
 //! Stateless: the caller provides the path items and `on_select` / `on_expand` callbacks.
-//! The last item represents the current page (`c.text`, `FontWeight::MEDIUM`, non-interactive);
-//! preceding items are muted links (`c.muted`) with a Material hover `state_layer` and keyboard
-//! focus ring (`theme.focus_ring()`). When `len > max_visible` (or when `responsive_collapse`
-//! measures a narrow container via [`MeasuredWidth`]), middle items fold into an interactive `"…"`
-//! button (`BreadcrumbSlot::Ellipsis(start, end)`). Zero frames are requested at rest.
+//! The last item represents the current page (`c.text`, `FontWeight::SEMIBOLD`, `text_ellipsis`,
+//! non-interactive); preceding items are muted links (`c.muted` -> hover `c.text`) with an
+//! animated 1 px bottom underline (`250 ms`, `ease::WIPE`) and keyboard focus ring
+//! (`theme.focus_ring()`). When `len > max_visible` (or when `responsive_collapse` measures a
+//! narrow container via [`MeasuredWidth`]), middle items fold into an interactive `"…"` button
+//! (`BreadcrumbSlot::Ellipsis(start, end)`). Clicking `"…"` expands in place with FLIP glide
+//! (`REFLOW_DURATION` = 620 ms, `REFLOW_EASE` = `Ease::Ratio(0.52)`) while revealed items slide in
+//! from the left (`-12 px`, `350 ms`, `40 ms` stagger, `ease::WIPE`). Dynamic `items` changes
+//! slide new segments in from the right (`+12 px`). Zero frames are requested at rest.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    App, ElementId, FontWeight, IntoElement, RenderOnce, Rgba, SharedString, Window, div,
-    prelude::*, px,
+    App, ElementId, FontWeight, IntoElement, RenderOnce, SharedString, Window, div, prelude::*, px,
 };
 use mk_icons::{Icon, icon};
-use mk_theme::{Radius, Theme};
+use mk_theme::{Radius, Theme, motion::ease};
 
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
 use crate::measure::MeasuredWidth;
-use crate::motion::{DISABLED_OPACITY, HOVER_LAYER, Interaction, PRESS_LAYER, state_layer};
+use crate::motion::{
+    self, DISABLED_OPACITY, Interaction, Lerp, REFLOW_DURATION, REFLOW_EASE, ReflowEnter,
+    ReflowState, Tween, reflow_container, reflow_item, state_layer,
+};
 
 type SelectFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
 type ExpandFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -131,18 +141,44 @@ impl From<SharedString> for BreadcrumbItem {
     }
 }
 
+const REFLOW_SLIDE_DUR: Duration = Duration::from_millis(350);
+const REFLOW_SLIDE_STAGGER: Duration = Duration::from_millis(40);
+const REFLOW_SLIDE_OFFSET: f32 = 12.0;
+const LINK_UNDERLINE_DUR: Duration = motion::duration::FAST;
+
+fn slide_enter(offset_x: f32) -> ReflowEnter {
+    ReflowEnter::Slide {
+        offset_x,
+        offset_y: 0.0,
+        duration: REFLOW_SLIDE_DUR,
+        stagger: REFLOW_SLIDE_STAGGER,
+        ease: ease::WIPE,
+    }
+}
+
 struct BreadcrumbState {
     expanded: bool,
-    last_len: usize,
+    initialized: bool,
+    reflow: Rc<RefCell<ReflowState>>,
+    link_hovers: Vec<Tween<f32>>,
+    last_item_keys: Vec<SharedString>,
+    last_slot_keys: HashSet<SharedString>,
     last_max_visible: usize,
     measured: MeasuredWidth,
 }
 
 impl BreadcrumbState {
     fn new(len: usize, max_visible: usize) -> Self {
+        let mut reflow = ReflowState::new();
+        reflow.set_travel(REFLOW_DURATION, REFLOW_EASE);
+        reflow.set_enter(slide_enter(REFLOW_SLIDE_OFFSET));
         Self {
             expanded: false,
-            last_len: len,
+            initialized: false,
+            reflow: Rc::new(RefCell::new(reflow)),
+            link_hovers: (0..len).map(|_| Tween::new(0.0)).collect(),
+            last_item_keys: Vec::new(),
+            last_slot_keys: HashSet::new(),
             last_max_visible: max_visible,
             measured: MeasuredWidth::with_breaks(RESPONSIVE_BREAKS),
         }
@@ -237,41 +273,93 @@ impl RenderOnce for Breadcrumb {
             BreadcrumbState::new(len, self.max_visible)
         });
 
-        let (expanded, measured) = state_entity.update(cx, |st, _| {
-            if st.last_len != len || st.last_max_visible != self.max_visible {
-                st.expanded = false;
-                st.last_len = len;
-                st.last_max_visible = self.max_visible;
-            }
-            (st.expanded, st.measured.clone())
-        });
+        let at = motion::now();
+        let item_keys: Vec<SharedString> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| SharedString::from(format!("{ix}:{}", item.label)))
+            .collect();
+        let viewport_w = f32::from(window.viewport_size().width);
 
-        let effective_max = if expanded {
-            usize::MAX
-        } else if self.responsive_collapse {
-            let width = measured
-                .width()
-                .unwrap_or_else(|| f32::from(window.viewport_size().width));
-            if width < RESPONSIVE_BREAKS[0] {
-                self.max_visible.min(2)
-            } else if width < RESPONSIVE_BREAKS[1] {
-                self.max_visible.min(3)
-            } else {
-                self.max_visible
-            }
-        } else {
-            self.max_visible
-        };
+        let (expanded, reflow, slots, slot_keys, enter_ranks, link_underlines, measured) =
+            state_entity.update(cx, |st, _| {
+                if st.initialized {
+                    if st.last_item_keys != item_keys {
+                        st.expanded = false;
+                        st.last_item_keys = item_keys.clone();
+                        st.last_max_visible = self.max_visible;
+                        st.reflow
+                            .borrow_mut()
+                            .set_enter(slide_enter(REFLOW_SLIDE_OFFSET));
+                    } else if st.last_max_visible != self.max_visible {
+                        st.expanded = false;
+                        st.last_max_visible = self.max_visible;
+                    }
+                } else {
+                    st.initialized = true;
+                    st.last_item_keys = item_keys.clone();
+                    st.last_max_visible = self.max_visible;
+                }
 
-        let slots = collapse_breadcrumb_indices(len, effective_max);
-        let hover_bg = Rgba {
-            a: HOVER_LAYER * c.text.a,
-            ..c.text
-        };
-        let press_bg = Rgba {
-            a: PRESS_LAYER * c.text.a,
-            ..c.text
-        };
+                st.reflow.borrow_mut().begin_frame(at);
+
+                if st.link_hovers.len() != len {
+                    st.link_hovers.resize_with(len, || Tween::new(0.0));
+                }
+                let underlines: Vec<f32> = st
+                    .link_hovers
+                    .iter()
+                    .map(|tw| tw.tick(window).clamp(0.0, 1.0))
+                    .collect();
+
+                let effective_max = if st.expanded {
+                    usize::MAX
+                } else if self.responsive_collapse {
+                    let width = st.measured.width().unwrap_or(viewport_w);
+                    if width < RESPONSIVE_BREAKS[0] {
+                        self.max_visible.min(2)
+                    } else if width < RESPONSIVE_BREAKS[1] {
+                        self.max_visible.min(3)
+                    } else {
+                        self.max_visible
+                    }
+                } else {
+                    self.max_visible
+                };
+
+                let slots = collapse_breadcrumb_indices(len, effective_max);
+                let mut keys = Vec::with_capacity(slots.len());
+                let mut ranks = Vec::with_capacity(slots.len());
+                let mut next_rank = 0usize;
+                for &slot in &slots {
+                    let k = match slot {
+                        BreadcrumbSlot::Item(ix) => item_keys[ix].clone(),
+                        BreadcrumbSlot::Ellipsis(_, _) => SharedString::new_static("more"),
+                    };
+                    let rank = if st.last_slot_keys.contains(&k) {
+                        0
+                    } else {
+                        let r = next_rank;
+                        next_rank += 1;
+                        r
+                    };
+                    keys.push(k);
+                    ranks.push(rank);
+                }
+                st.last_slot_keys = keys.iter().cloned().collect();
+
+                (
+                    st.expanded,
+                    st.reflow.clone(),
+                    slots,
+                    keys,
+                    ranks,
+                    underlines,
+                    st.measured.clone(),
+                )
+            });
+
         let more_hover = state_layer(c.text, c.surface_3, Interaction::Hover);
         let more_press = state_layer(c.text, c.surface_3, Interaction::Press);
         let ring_color = self.theme.focus_ring();
@@ -285,6 +373,8 @@ impl RenderOnce for Breadcrumb {
             .map(|(slot_ix, slot)| {
                 let is_first_slot = slot_ix == 0;
                 let is_last_slot = slot_ix + 1 == slot_count;
+                let slot_key = slot_keys[slot_ix].clone();
+                let enter_rank = enter_ranks[slot_ix];
 
                 let node = match slot {
                     BreadcrumbSlot::Item(ix) => {
@@ -299,15 +389,17 @@ impl RenderOnce for Breadcrumb {
                             let el = div()
                                 .id(item_id.clone())
                                 .min_w(px(0.0))
+                                .max_w_full()
                                 .flex_shrink()
+                                .overflow_hidden()
                                 .h(px(24.0))
-                                .px(px(4.0))
+                                .px(px(2.0))
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(5.0))
                                 .text_color(c.text)
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .when(item.disabled, |d| d.opacity(DISABLED_OPACITY))
                                 .when_some(item.icon, |d, ic| {
                                     d.child(div().flex_none().child(icon(ic, 14.0, c.text)))
@@ -315,6 +407,7 @@ impl RenderOnce for Breadcrumb {
                                 .child(
                                     div()
                                         .min_w(px(0.0))
+                                        .flex_shrink()
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
@@ -326,7 +419,12 @@ impl RenderOnce for Breadcrumb {
                             let interactive = !item.disabled && on_select.is_some();
                             let focusable = self.focusable && interactive;
                             let focus = focusable.then(|| focus::handle(window, cx, &item_id));
-                            let fg = c.muted;
+                            let underline_p = link_underlines.get(ix).copied().unwrap_or(0.0);
+                            let fg = if interactive {
+                                Lerp::lerp(c.muted, c.text, underline_p)
+                            } else {
+                                c.muted
+                            };
 
                             let mut el = div()
                                 .id(item_id.clone())
@@ -334,7 +432,7 @@ impl RenderOnce for Breadcrumb {
                                 .occlude()
                                 .flex_none()
                                 .h(px(24.0))
-                                .px(px(6.0))
+                                .px(px(2.0))
                                 .rounded(px(Radius::CHIP))
                                 .flex()
                                 .flex_row()
@@ -344,12 +442,44 @@ impl RenderOnce for Breadcrumb {
                                 .whitespace_nowrap()
                                 .when(item.disabled, |d| d.opacity(DISABLED_OPACITY))
                                 .when(interactive, |d| {
+                                    let st_hov = state_entity.clone();
                                     d.cursor_pointer()
-                                        .hover(move |s| s.bg(hover_bg).text_color(c.text))
-                                        .active(move |s| s.bg(press_bg))
+                                        .hover(move |s| s.text_color(c.text))
+                                        .on_hover(move |inside, window, cx| {
+                                            let target = if *inside { 1.0 } else { 0.0 };
+                                            let changed = st_hov.update(cx, |st, _| {
+                                                if let Some(tw) = st.link_hovers.get_mut(ix)
+                                                    && (tw.target() - target).abs() > f32::EPSILON
+                                                {
+                                                    tw.to(target, LINK_UNDERLINE_DUR, ease::WIPE);
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            });
+                                            if changed {
+                                                window.refresh();
+                                            }
+                                        })
                                 })
                                 .when_some(item.icon, |d, ic| d.child(icon(ic, 14.0, fg)))
-                                .child(div().whitespace_nowrap().child(item.label.clone()));
+                                .child(
+                                    div()
+                                        .relative()
+                                        .whitespace_nowrap()
+                                        .child(item.label.clone())
+                                        .when(interactive && underline_p > 0.01, |d| {
+                                            d.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .bottom(px(0.0))
+                                                    .h(px(1.0))
+                                                    .w(gpui::relative(underline_p))
+                                                    .bg(c.text),
+                                            )
+                                        }),
+                                );
 
                             if interactive && let Some(cb) = on_select.clone() {
                                 el = el.on_click(move |_, window, cx| cb(ix, window, cx));
@@ -388,7 +518,12 @@ impl RenderOnce for Breadcrumb {
                             .hover(move |s| s.bg(more_hover).text_color(c.text))
                             .active(move |s| s.bg(more_press))
                             .on_click(move |_, window, cx| {
-                                st_ent.update(cx, |st, _| st.expanded = true);
+                                st_ent.update(cx, |st, _| {
+                                    st.expanded = true;
+                                    st.reflow
+                                        .borrow_mut()
+                                        .set_enter(slide_enter(-REFLOW_SLIDE_OFFSET));
+                                });
                                 if let Some(cb) = &expand_cb {
                                     cb(window, cx);
                                 }
@@ -401,7 +536,7 @@ impl RenderOnce for Breadcrumb {
                     }
                 };
 
-                if is_first_slot {
+                let slot_el = if is_first_slot {
                     node
                 } else {
                     div()
@@ -409,7 +544,9 @@ impl RenderOnce for Breadcrumb {
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
-                        .when(is_last_slot, |d| d.min_w(px(0.0)).flex_shrink())
+                        .when(is_last_slot, |d| {
+                            d.min_w(px(0.0)).max_w_full().flex_shrink().overflow_hidden()
+                        })
                         .when(!is_last_slot, |d| d.flex_none())
                         .child(div().flex_none().opacity(0.6).child(icon(
                             self.separator,
@@ -418,13 +555,13 @@ impl RenderOnce for Breadcrumb {
                         )))
                         .child(node)
                         .into_any_element()
-                }
+                };
+
+                reflow_item(&reflow, slot_key, enter_rank, slot_el)
             })
             .collect();
 
-        let root = div()
-            .id(id.clone())
-            .relative()
+        let track = div()
             .flex()
             .flex_row()
             .when(expanded, |d| d.flex_wrap())
@@ -432,10 +569,20 @@ impl RenderOnce for Breadcrumb {
             .gap(px(4.0))
             .min_w(px(0.0))
             .max_w_full()
+            .children(children);
+
+        let root = div()
+            .id(id.clone())
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .min_w(px(0.0))
+            .max_w_full()
             .font_family(ty.ui_family)
             .text_size(px(ty.ui_size_md))
             .when(self.responsive_collapse, |d| d.child(measured.probe()))
-            .children(children);
+            .child(reflow_container(reflow, track));
 
         mark(root, BoxKind::Widget, id.to_string(), false)
     }
@@ -647,5 +794,153 @@ mod tests {
             audit_scene(&at, &frame, "stage", &["stage"], &mut bad);
             assert!(bad.is_empty(), "layout audit failures:\n{}", bad.join("\n"));
         }
+    }
+
+    #[gpui::test]
+    fn expand_staggers_from_left_and_link_hover_underlines_then_idles(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = crate::motion::testing::freeze_clock();
+        let selected = Rc::new(Cell::new(None));
+        let expanded = Rc::new(Cell::new(0));
+        let (_view, vcx) = testing::open_window(cx, |_, _| BreadcrumbHost {
+            max_visible: 3,
+            responsive: false,
+            selected: selected.clone(),
+            expanded_hits: expanded.clone(),
+        });
+        assert_idle(vcx);
+
+        // Hover link 0 -> animates WIPE underline and settles idle.
+        let b0 = testing::bounds_of(vcx, "bc-test-0").unwrap();
+        vcx.simulate_mouse_move(b0.center(), None, gpui::Modifiers::none());
+        let probe = FrameProbe::start();
+        crate::motion::testing::render_frame(vcx);
+        assert!(
+            probe.requested() > 0,
+            "hover underline should request frames"
+        );
+        crate::motion::testing::settle(vcx);
+        assert_idle(vcx);
+
+        // Click ellipsis -> reveals middle items staggered 40 ms apart while trailing glides via FLIP, then settles idle.
+        let tail_before = testing::bounds_of(vcx, "bc-test-4").unwrap();
+        testing::click_id(vcx, "bc-test-ellipsis");
+        assert_eq!(expanded.get(), 1);
+        let probe_exp = FrameProbe::start();
+        crate::motion::testing::advance(Duration::from_millis(120));
+        crate::motion::testing::render_frame(vcx);
+        assert!(
+            probe_exp.requested() > 0,
+            "staggered expand + FLIP glide should request frames"
+        );
+        let tail_mid = testing::bounds_of(vcx, "bc-test-4").unwrap();
+        assert!(
+            tail_mid.origin.x > tail_before.origin.x,
+            "trailing segment glides rightward during FLIP: before={tail_before:?} mid={tail_mid:?}"
+        );
+        crate::motion::testing::settle(vcx);
+        assert_idle(vcx);
+        let tail_end = testing::bounds_of(vcx, "bc-test-4").unwrap();
+        assert!(tail_end.origin.x > tail_before.origin.x);
+    }
+
+    struct DynamicBreadcrumbHost {
+        items: Vec<BreadcrumbItem>,
+    }
+
+    impl Render for DynamicBreadcrumbHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            let bc = Breadcrumb::new("bc-dyn", &t, self.items.clone()).on_select(|_, _, _| {});
+            mark(
+                div().w(px(360.0)).p(px(16.0)).child(bc),
+                BoxKind::Region,
+                "stage",
+                false,
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn dynamic_items_change_triggers_reflow_from_right_and_idles(cx: &mut TestAppContext) {
+        let _clock = crate::motion::testing::freeze_clock();
+        {
+            let _r = reduced_motion_override(false);
+            let (view, vcx) = testing::open_window(cx, |_, _| DynamicBreadcrumbHost {
+                items: vec![
+                    BreadcrumbItem::new("Inicio"),
+                    BreadcrumbItem::new("Crates"),
+                    BreadcrumbItem::new("mk_ui"),
+                ],
+            });
+            assert_idle(vcx);
+
+            view.update(vcx, |h, cx| {
+                h.items.push(BreadcrumbItem::new("breadcrumb.rs"));
+                cx.notify();
+            });
+            let probe = FrameProbe::start();
+            crate::motion::testing::render_frame(vcx);
+            assert!(
+                probe.requested() > 0,
+                "adding dynamic segment triggers Reflow slide entrance"
+            );
+
+            // Change middle & tail items with same length -> still detected via key comparison.
+            crate::motion::testing::settle(vcx);
+            assert_idle(vcx);
+            view.update(vcx, |h, cx| {
+                h.items = vec![
+                    BreadcrumbItem::new("Inicio"),
+                    BreadcrumbItem::new("Ejemplos"),
+                    BreadcrumbItem::new("Galeria"),
+                    BreadcrumbItem::new("Toolbar"),
+                ];
+                cx.notify();
+            });
+            let probe_swap = FrameProbe::start();
+            crate::motion::testing::render_frame(vcx);
+            assert!(
+                probe_swap.requested() > 0,
+                "replacing segments with same length triggers Reflow"
+            );
+            crate::motion::testing::settle(vcx);
+            assert_idle(vcx);
+        }
+        {
+            let _r = reduced_motion_override(true);
+            let (view, vcx) = testing::open_window(cx, |_, _| DynamicBreadcrumbHost {
+                items: vec![
+                    BreadcrumbItem::new("Inicio"),
+                    BreadcrumbItem::new("Crates"),
+                ],
+            });
+            view.update(vcx, |h, cx| {
+                h.items.push(BreadcrumbItem::new("Nuevo"));
+                cx.notify();
+            });
+            let probe = FrameProbe::start();
+            crate::motion::testing::render_frame(vcx);
+            probe.assert_none("reduced motion skips reflow frames on dynamic change");
+            assert_idle(vcx);
+        }
+    }
+
+    #[gpui::test]
+    fn long_current_page_ellipsizes_cleanly_in_narrow_container(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let (_view, vcx) = testing::open_window(cx, |_, _| DynamicBreadcrumbHost {
+            items: vec![
+                BreadcrumbItem::new("Inicio"),
+                BreadcrumbItem::new("Componentes"),
+                BreadcrumbItem::new("NombreDeArchivoMuyLargoParaTruncarConElipsisEnContenedorEstrecho"),
+            ],
+        });
+        let frame = measure(vcx, 360.0, 180.0);
+        let mut bad = Vec::new();
+        let at = |msg: &str| format!("breadcrumb long tail: {msg}");
+        check_texts(&at, &frame.texts, true, &mut bad);
+        audit_scene(&at, &frame, "stage", &["stage"], &mut bad);
+        assert!(bad.is_empty(), "layout audit failures:\n{}", bad.join("\n"));
     }
 }

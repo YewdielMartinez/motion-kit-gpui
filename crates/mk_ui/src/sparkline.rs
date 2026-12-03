@@ -10,8 +10,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Hsla, IntoElement, PathBuilder, Pixels, RenderOnce, Styled, Window, canvas, point,
-    px,
+    App, Bounds, ElementId, Hsla, IntoElement, PathBuilder, Pixels, RenderOnce, SharedString,
+    Styled, Window, canvas, point, px,
 };
 use mk_theme::{Rgba, Theme};
 
@@ -19,6 +19,37 @@ use crate::motion::{self, ease, polyline_length, trim_polyline};
 
 /// Default draw-in duration (`450 ms`).
 pub const SPARKLINE_DRAW_DURATION: Duration = Duration::from_millis(450);
+
+/// End-dot pop/bounce duration (`300 ms`) with `ease::POP` once the stroke reaches `progress >= 0.99`.
+pub const SPARKLINE_DOT_POP_DURATION: Duration = Duration::from_millis(300);
+
+const SPARKLINE_DOT_REST_RADIUS: f32 = 3.5;
+const SPARKLINE_DOT_START_RADIUS: f32 = 2.5;
+const SPARKLINE_DOT_PEAK_RADIUS: f32 = 5.5;
+/// Linear progress fraction at which `ease::SIGNATURE` reaches `0.99`.
+const SIGNATURE_T99: f32 = 0.6625;
+
+/// Computes `(dot_radius_px, halo_alpha)` for a `0.0..=1.0` dot-pop progress.
+///
+/// The radius bounces `2.5 -> 5.5 -> 3.5 px` using `ease::POP`, accompanied by a soft halo
+/// that fades cleanly to `0.0` at rest.
+pub(crate) fn end_dot_pose(dot_t: f32) -> (f32, f32) {
+    let t = dot_t.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return (SPARKLINE_DOT_REST_RADIUS, 0.0);
+    }
+    let radius = if t < 0.5 {
+        let u = t * 2.0;
+        SPARKLINE_DOT_START_RADIUS
+            + (SPARKLINE_DOT_PEAK_RADIUS - SPARKLINE_DOT_START_RADIUS) * ease::POP.solve(u)
+    } else {
+        let u = (t - 0.5) * 2.0;
+        SPARKLINE_DOT_PEAK_RADIUS
+            - (SPARKLINE_DOT_PEAK_RADIUS - SPARKLINE_DOT_REST_RADIUS) * ease::POP.solve(u)
+    };
+    let halo_alpha = 0.28 * (1.0 - t);
+    (radius.max(0.5), halo_alpha.max(0.0))
+}
 
 /// Normalizes `values` into `[x, y]` canvas points inside `[pad..=width-pad, pad..=height-pad]`.
 ///
@@ -61,9 +92,39 @@ pub fn sparkline_points(values: &[f32], width: f32, height: f32, pad: f32) -> Ve
         .collect()
 }
 
+fn paint_circle(window: &mut Window, cx_p: f32, cy_p: f32, r: f32, color: Hsla) {
+    if r <= 0.0 {
+        return;
+    }
+    let mut dot = PathBuilder::fill();
+    let steps = 16;
+    for s in 0..steps {
+        let a = (s as f32 / steps as f32) * std::f32::consts::TAU;
+        let p = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
+        if s == 0 {
+            dot.move_to(p);
+        } else {
+            dot.line_to(p);
+        }
+    }
+    dot.close();
+    if let Ok(path) = dot.build() {
+        window.paint_path(path, color);
+    }
+}
+
+struct SparklineState {
+    prev_values: Vec<f32>,
+    prev_prev_values: Vec<f32>,
+    colliding: bool,
+    last_animate_from: Option<Instant>,
+    effective_animate_from: Option<Instant>,
+}
+
 /// Compact inline trend line / area sparkline.
 #[derive(IntoElement)]
 pub struct Sparkline {
+    id: Option<ElementId>,
     values: Vec<f32>,
     width: Pixels,
     height: Pixels,
@@ -78,6 +139,7 @@ pub struct Sparkline {
 impl Sparkline {
     pub fn new(theme: &Theme, values: Vec<f32>) -> Self {
         Self {
+            id: None,
             values,
             width: px(108.0),
             height: px(36.0),
@@ -88,6 +150,11 @@ impl Sparkline {
             animate_from: None,
             duration: SPARKLINE_DRAW_DURATION,
         }
+    }
+
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     pub fn width(mut self, width: Pixels) -> Self {
@@ -120,6 +187,13 @@ impl Sparkline {
         self
     }
 
+    /// Shows or hides the final point dot (bounces `2.5 -> 5.5 -> 3.5 px` with `ease::POP` when
+    /// draw-in completes). Enabled by default.
+    pub fn show_end_dot(mut self, show: bool) -> Self {
+        self.show_last_dot = show;
+        self
+    }
+
     pub fn animate_from(mut self, started: Option<Instant>) -> Self {
         self.animate_from = started;
         self
@@ -132,17 +206,83 @@ impl Sparkline {
 }
 
 impl RenderOnce for Sparkline {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let at = motion::now();
-        let (progress, running) = match (self.animate_from, motion::reduced_motion()) {
-            (_, true) | (None, false) => (1.0, false),
-            (Some(start), false) => {
-                let linear = motion::progress(start, self.duration, at);
-                let eased = ease::SIGNATURE.solve(linear).clamp(0.0, 1.0);
-                (eased, linear < 1.0)
+        let has_explicit_id = self.id.is_some();
+        let state_key = match self.id {
+            Some(id) => {
+                ElementId::NamedChild(Box::new(id), SharedString::new_static("spark-state"))
             }
+            None => ElementId::Name(SharedString::new_static("mk-sparkline-state")),
         };
-        if running {
+
+        let init_values = self.values.clone();
+        let init_anim = self.animate_from;
+        let state = window.use_keyed_state(state_key, cx, |_, _| SparklineState {
+            prev_values: init_values.clone(),
+            prev_prev_values: init_values,
+            colliding: false,
+            last_animate_from: init_anim,
+            effective_animate_from: if motion::reduced_motion() {
+                None
+            } else {
+                init_anim
+            },
+        });
+
+        let effective_start = state.update(cx, |st, _| {
+            if self.animate_from != st.last_animate_from {
+                st.last_animate_from = self.animate_from;
+                st.effective_animate_from = if motion::reduced_motion() {
+                    None
+                } else {
+                    self.animate_from
+                };
+                st.prev_values = self.values.clone();
+                st.prev_prev_values = self.values.clone();
+            } else if st.prev_values != self.values {
+                if !has_explicit_id && self.values == st.prev_prev_values {
+                    st.colliding = true;
+                }
+                st.prev_prev_values = std::mem::replace(&mut st.prev_values, self.values.clone());
+                if motion::reduced_motion() {
+                    st.effective_animate_from = None;
+                } else if !st.colliding {
+                    st.effective_animate_from = Some(at);
+                }
+            } else {
+                st.prev_prev_values = st.prev_values.clone();
+            }
+            st.effective_animate_from
+        });
+
+        let reduced = motion::reduced_motion();
+        let show_dot = self.show_last_dot;
+        let (progress, draw_running, dot_radius, halo_alpha, dot_running) =
+            match (effective_start, reduced) {
+                (_, true) | (None, false) => {
+                    let r = if show_dot {
+                        SPARKLINE_DOT_REST_RADIUS
+                    } else {
+                        0.0
+                    };
+                    (1.0, false, r, 0.0, false)
+                }
+                (Some(start), false) => {
+                    let linear = motion::progress(start, self.duration, at);
+                    let eased = ease::SIGNATURE.solve(linear).clamp(0.0, 1.0);
+                    let draw_run = linear < 1.0;
+                    if show_dot && eased >= 0.99 {
+                        let dot_start = start + self.duration.mul_f32(SIGNATURE_T99);
+                        let dot_t = motion::progress(dot_start, SPARKLINE_DOT_POP_DURATION, at);
+                        let (r, halo) = end_dot_pose(dot_t);
+                        (eased, draw_run, r, halo, dot_t < 1.0)
+                    } else {
+                        (eased, draw_run, 0.0, 0.0, false)
+                    }
+                }
+            };
+        if draw_running || dot_running {
             motion::request_frame(window);
         }
 
@@ -154,9 +294,13 @@ impl RenderOnce for Sparkline {
             ..self.color
         }
         .into();
+        let halo_hsla: Hsla = gpui::Rgba {
+            a: self.color.a * halo_alpha,
+            ..self.color
+        }
+        .into();
         let fill_area = self.fill_area;
-        let show_dot = self.show_last_dot;
-        let pad = f32::from(stroke_w) + 2.0;
+        let pad = (f32::from(stroke_w) + 2.5).max(4.0);
 
         canvas(
             move |_, _, _| {},
@@ -208,27 +352,16 @@ impl RenderOnce for Sparkline {
                 }
 
                 if show_dot
-                    && progress >= 0.999
+                    && progress >= 0.99
+                    && dot_radius > 0.0
                     && let Some(last) = pts.last()
                 {
-                    let mut dot = PathBuilder::fill();
                     let cx_p = ox + last[0];
                     let cy_p = oy + last[1];
-                    let r = f32::from(stroke_w) + 1.25;
-                    let steps = 12;
-                    for s in 0..steps {
-                        let a = (s as f32 / steps as f32) * std::f32::consts::TAU;
-                        let p = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
-                        if s == 0 {
-                            dot.move_to(p);
-                        } else {
-                            dot.line_to(p);
-                        }
+                    if halo_alpha > 0.001 {
+                        paint_circle(window, cx_p, cy_p, dot_radius + 3.5, halo_hsla);
                     }
-                    dot.close();
-                    if let Ok(path) = dot.build() {
-                        window.paint_path(path, stroke_hsla);
-                    }
+                    paint_circle(window, cx_p, cy_p, dot_radius, stroke_hsla);
                 }
             },
         )
@@ -244,7 +377,12 @@ mod tests {
     use mk_theme::Theme;
 
     use super::*;
-    use crate::motion::testing::{advance, assert_idle, freeze_clock, reduced_motion_override};
+    use crate::layout_audit::{audit_scene, check_texts, measure};
+    use crate::layout_probe::{self, BoxKind};
+    use crate::motion::testing::{
+        FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
+        settle,
+    };
     use crate::testing::open_window;
 
     #[test]
@@ -261,16 +399,42 @@ mod tests {
         assert!(ramp[0][1] > ramp[1][1] && ramp[1][1] > ramp[2][1]);
     }
 
+    #[test]
+    fn end_dot_pose_bounces_from_2_5_to_5_5_to_3_5_and_fades_halo() {
+        let (r0, h0) = end_dot_pose(0.0);
+        assert!((r0 - 2.5).abs() < 1e-4, "start radius {r0}");
+        assert!(h0 > 0.2, "initial halo {h0}");
+
+        let (r_peak, h_mid) = end_dot_pose(0.5);
+        assert!((r_peak - 5.5).abs() < 1e-4, "peak radius {r_peak}");
+        assert!(h_mid > 0.0 && h_mid < h0);
+
+        let (r_end, h_end) = end_dot_pose(1.0);
+        assert!((r_end - 3.5).abs() < 1e-4, "rest radius {r_end}");
+        assert_eq!(h_end, 0.0);
+    }
+
     struct SparkHarness {
+        id: Option<&'static str>,
+        values: Vec<f32>,
         animate_from: Option<Instant>,
+        show_end_dot: bool,
     }
 
     impl gpui::Render for SparkHarness {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let theme = Theme::dark();
-            div().size_full().p(px(12.0)).child(
-                Sparkline::new(&theme, vec![10.0, 14.0, 11.0, 22.0, 28.0])
-                    .animate_from(self.animate_from),
+            let mut sp = Sparkline::new(&theme, self.values.clone())
+                .show_end_dot(self.show_end_dot)
+                .animate_from(self.animate_from);
+            if let Some(id) = self.id {
+                sp = sp.id(id);
+            }
+            layout_probe::mark(
+                div().size_full().p(px(12.0)).child(sp),
+                BoxKind::Region,
+                "root",
+                false,
             )
         }
     }
@@ -281,17 +445,74 @@ mod tests {
         let _clock = freeze_clock();
         let t0 = motion::now();
         let (_, vcx) = open_window(cx, move |_, _| SparkHarness {
+            id: None,
+            values: vec![10.0, 14.0, 11.0, 22.0, 28.0],
             animate_from: Some(t0),
+            show_end_dot: true,
         });
 
-        advance(Duration::from_millis(500));
+        // At 450 ms the stroke finished drawing, and the 300 ms end-dot pop is still running.
+        advance(Duration::from_millis(450));
+        let mid_probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(
+            mid_probe.requested() > 0,
+            "end-dot bounce should still request frames at 450 ms"
+        );
+
+        // Once the bounce finishes (~600 ms total), it settles cleanly to 0 frames.
+        advance(Duration::from_millis(250));
         assert_idle(vcx);
+
+        let frame = measure(vcx, 320.0, 120.0);
+        let mut bad = Vec::new();
+        let at = |s: &str| s.to_string();
+        check_texts(&at, &frame.texts, true, &mut bad);
+        audit_scene(&at, &frame, "root", &["root"], &mut bad);
+        assert!(bad.is_empty(), "layout issues: {bad:?}");
 
         let _r2 = reduced_motion_override(true);
         let t1 = motion::now();
         let (_, vcx2) = open_window(cx, move |_, _| SparkHarness {
+            id: None,
+            values: vec![10.0, 14.0, 11.0, 22.0, 28.0],
             animate_from: Some(t1),
+            show_end_dot: true,
         });
         assert_idle(vcx2);
+    }
+
+    #[gpui::test]
+    fn sparkline_data_change_in_keyed_state_animates_and_settles(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, move |_, _| SparkHarness {
+            id: Some("sp-keyed"),
+            values: vec![8.0, 12.0, 10.0, 18.0, 24.0],
+            animate_from: None,
+            show_end_dot: true,
+        });
+        assert_idle(vcx);
+
+        view.update(vcx, |h, cx| {
+            h.values = vec![12.0, 19.0, 16.0, 28.0, 36.0];
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(
+            probe.requested() > 0,
+            "data change should trigger draw + end-dot bounce"
+        );
+        settle(vcx);
+        assert_idle(vcx);
+
+        // Reduced motion on data change: 0 frames requested.
+        let _r2 = reduced_motion_override(true);
+        view.update(vcx, |h, cx| {
+            h.values = vec![20.0, 14.0, 18.0, 11.0, 9.0];
+            cx.notify();
+        });
+        assert_idle(vcx);
     }
 }

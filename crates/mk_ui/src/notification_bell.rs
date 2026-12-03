@@ -45,17 +45,44 @@ use mk_theme::{Theme, motion::ease, rgb};
 use crate::button::{ClickFn, finalize_button, is_squashing, press_state};
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
-use crate::motion::{self, DISABLED_OPACITY, Enter, Interaction, elevation};
+use crate::motion::{
+    self, DISABLED_OPACITY, Enter, Interaction, RollAlign, RollingText, elevation,
+};
 use crate::tooltip::Tooltip;
 
 /// Total duration of the bell swing and concentric ripple animation (`900 ms`).
 pub const BELL_RING_DURATION: Duration = Duration::from_millis(900);
 
-const BADGE_POP_DURATION: Duration = Duration::from_millis(300);
+const BADGE_POP_DURATION: Duration = Duration::from_millis(500);
+const BADGE_ROLL_DURATION: Duration = Duration::from_millis(400);
 const WAVE_DURATION: Duration = Duration::from_millis(720);
 const WAVE_STAGGER: Duration = Duration::from_millis(180);
 const DEFAULT_SIZE: f32 = 36.0;
 const BUBBLE_MAX_W: f32 = 240.0;
+
+struct BadgeMotionState {
+    last_count: usize,
+    last_ring_at: Option<Instant>,
+    pop_at: Option<Instant>,
+    rolling: RollingText,
+    fg_bits: u32,
+}
+
+fn format_badge_count(count: usize) -> SharedString {
+    if count > 99 {
+        SharedString::new_static("99+")
+    } else {
+        count.to_string().into()
+    }
+}
+
+fn rgba_bits(c: Rgba) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
 
 /// Returns the damped pendulum swing angle of [`Icon::Bell`] in radians at `at`.
 ///
@@ -116,8 +143,8 @@ fn is_ringing_at(ring_at: Option<Instant>, at: Instant) -> bool {
         && ring_at.is_some_and(|start| at.saturating_duration_since(start) < BELL_RING_DURATION)
 }
 
-fn badge_pop_offset_at(ring_at: Option<Instant>, at: Instant) -> f32 {
-    let Some(start) = ring_at else {
+fn badge_pop_offset_at(pop_at: Option<Instant>, at: Instant) -> f32 {
+    let Some(start) = pop_at else {
         return 0.0;
     };
     if motion::reduced_motion() {
@@ -128,8 +155,13 @@ fn badge_pop_offset_at(ring_at: Option<Instant>, at: Instant) -> f32 {
         return 0.0;
     }
     let p = motion::progress(start, BADGE_POP_DURATION, at);
-    let eased = ease::POP.solve(p);
-    2.0 * (1.0 - eased)
+    let eased = ease::ELASTIC.solve(p);
+    4.0 * (1.0 - eased)
+}
+
+fn badge_pop_running_at(pop_at: Option<Instant>, at: Instant) -> bool {
+    !motion::reduced_motion()
+        && pop_at.is_some_and(|start| at.saturating_duration_since(start) < BADGE_POP_DURATION)
 }
 
 fn ripple_canvas(ripples: [(f32, f32); 2], stroke_base: Rgba) -> impl IntoElement {
@@ -292,15 +324,101 @@ impl RenderOnce for NotificationBell {
         }
 
         let ripples = bell_ripple_at(self.ring_at, at);
+        let on_error = rgb(roles.on_error);
+        let badge_key =
+            ElementId::NamedChild(Box::new(id.clone()), SharedString::new_static("bell-badge"));
+        let badge_state = window.use_keyed_state(badge_key, cx, |_, _| {
+            let initial_text = format_badge_count(self.count);
+            let mut rolling = RollingText::new(initial_text.as_ref())
+                .font_family(ty.ui_family)
+                .text_size(px(10.0))
+                .line_height(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(on_error)
+                .align(RollAlign::Right)
+                .duration(BADGE_ROLL_DURATION);
+            rolling.jump_to(initial_text.as_ref());
+            BadgeMotionState {
+                last_count: self.count,
+                last_ring_at: self.ring_at,
+                pop_at: None,
+                rolling,
+                fg_bits: rgba_bits(on_error),
+            }
+        });
+
+        let label = format_badge_count(self.count);
+        let fg_bits = rgba_bits(on_error);
+        let (pop_source, rolling_el) = badge_state.update(cx, |st, _| {
+            if st.fg_bits != fg_bits {
+                st.fg_bits = fg_bits;
+                let cur = st.rolling.text().to_string();
+                let mut r = RollingText::new(&cur)
+                    .font_family(ty.ui_family)
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(on_error)
+                    .align(RollAlign::Right)
+                    .duration(BADGE_ROLL_DURATION);
+                r.jump_to(&cur);
+                st.rolling = r;
+            }
+
+            let prev_count = st.last_count;
+            let ring_changed = self.ring_at != st.last_ring_at;
+            st.last_count = self.count;
+            st.last_ring_at = self.ring_at;
+
+            if self.count == 0 {
+                st.pop_at = None;
+                st.rolling.jump_to("0");
+            } else if prev_count == 0 {
+                st.rolling.jump_to(label.as_ref());
+                if !motion::reduced_motion() {
+                    st.pop_at = Some(self.ring_at.unwrap_or(at));
+                }
+            } else if prev_count != self.count {
+                st.rolling.set(label.as_ref());
+                if ring_changed && !motion::reduced_motion() {
+                    st.pop_at = self.ring_at;
+                }
+            } else if ring_changed && self.ring_at.is_some() && !motion::reduced_motion() {
+                st.pop_at = self.ring_at;
+            }
+
+            if let Some(p) = st.pop_at
+                && !badge_pop_running_at(Some(p), at)
+            {
+                st.pop_at = None;
+            }
+
+            let pop_source = st.pop_at.or(self.ring_at);
+            let rolling_el = st
+                .rolling
+                .is_rolling_at(at)
+                .then(|| st.rolling.element(window));
+            (pop_source, rolling_el)
+        });
+
+        if self.count > 0 && badge_pop_running_at(pop_source, at) {
+            motion::request_frame(window);
+        }
 
         let badge: Option<AnyElement> = (self.count > 0).then(|| {
-            let label: SharedString = if self.count > 99 {
-                SharedString::new_static("99+")
-            } else {
-                self.count.to_string().into()
+            let dy = badge_pop_offset_at(pop_source, at);
+            let content = match rolling_el {
+                Some(el) => el.into_any_element(),
+                None => div()
+                    .font_family(ty.ui_family)
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(on_error)
+                    .whitespace_nowrap()
+                    .child(label)
+                    .into_any_element(),
             };
-            let dy = badge_pop_offset_at(self.ring_at, at);
-            let on_error = rgb(roles.on_error);
             div()
                 .absolute()
                 .top(px(dy))
@@ -313,16 +431,7 @@ impl RenderOnce for NotificationBell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .font_family(ty.ui_family)
-                        .text_size(px(10.0))
-                        .line_height(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(on_error)
-                        .whitespace_nowrap()
-                        .child(label),
-                )
+                .child(content)
                 .into_any_element()
         });
 
@@ -635,6 +744,56 @@ mod tests {
         press(vcx, "tab enter space");
         assert_eq!(hits.get(), 3);
         assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn badge_pops_from_zero_and_rolls_when_count_changes(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let hits = Rc::new(Cell::new(0));
+        let (view, vcx) = open_window(cx, |_, _| Host {
+            theme: Theme::dark(),
+            count: 0,
+            ring_at: None,
+            message: None,
+            disabled: false,
+            hits,
+        });
+        assert_idle(vcx);
+
+        // 0 -> 3: elastic pop animates and settles cleanly.
+        view.update(vcx, |h, cx| {
+            h.count = 3;
+            cx.notify();
+        });
+        let pop_probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(pop_probe.requested() > 0, "0 -> 3 should animate badge pop");
+        advance(BADGE_POP_DURATION);
+        render_frame(vcx);
+        assert_idle(vcx);
+
+        // 3 -> 12: RollingText animates digits and settles to plain text.
+        view.update(vcx, |h, cx| {
+            h.count = 12;
+            cx.notify();
+        });
+        let roll_probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(
+            roll_probe.requested() > 0,
+            "3 -> 12 should roll badge digits"
+        );
+        advance(ms(500));
+        render_frame(vcx);
+        assert_idle(vcx);
+
+        let texts: Vec<String> = measure(vcx, 400.0, 200.0)
+            .texts
+            .into_iter()
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(texts, vec!["12"]);
     }
 
     #[gpui::test]

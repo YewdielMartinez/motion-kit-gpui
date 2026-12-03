@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, IntoElement, KeyDownEvent, ParentElement,
-    RenderOnce, Rgba, SharedString, Stateful, Styled, Window, div, prelude::*, px,
+    RenderOnce, Rgba, SharedString, Stateful, Styled, Transformation, Window, div, prelude::*, px,
+    radians,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::Theme;
@@ -183,12 +184,28 @@ fn max_digit_width(
         .fold(0.0_f32, f32::max)
 }
 
+const STEP_BUTTON_TILT_DEG: f32 = 15.0;
+
+fn step_tilt_radians_at(
+    pressed_at: Option<std::time::Instant>,
+    tilt_deg: f32,
+    at: std::time::Instant,
+) -> f32 {
+    if motion::reduced_motion() || !motion::squash_running(pressed_at, at) {
+        return 0.0;
+    }
+    let squash = motion::squash_at(pressed_at, at);
+    let factor = ((1.0 - squash.y) / (1.0 - motion::PRESS_SQUASH_Y)).clamp(-0.35, 1.0);
+    (tilt_deg * factor).to_radians()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_button(
     btn_id: ElementId,
     ic: Icon,
     icon_size: f32,
     diameter: f32,
+    tilt_deg: f32,
     bg: Rgba,
     fg: Rgba,
     parent_disabled: bool,
@@ -203,6 +220,15 @@ fn step_button(
     let ps_entity = press_state(window, cx, &btn_id);
     let ps_val = *ps_entity.read(cx);
     let squashing = is_squashing(ps_val, enabled);
+    let angle = if enabled {
+        step_tilt_radians_at(ps_val.pressed_at, tilt_deg, motion::now())
+    } else {
+        0.0
+    };
+    let mut glyph = icon(ic, icon_size, fg);
+    if angle.abs() > 1e-5 {
+        glyph = glyph.with_transformation(Transformation::rotate(radians(angle)));
+    }
 
     let mut el: Stateful<Div> = div()
         .id(btn_id.clone())
@@ -223,7 +249,7 @@ fn step_button(
                 .hover(move |s| s.bg(hover_bg))
                 .active(move |s| s.bg(press_bg))
         })
-        .child(icon(ic, icon_size, fg));
+        .child(glyph);
 
     if enabled && let Some(cb) = on_change {
         el = el.on_click(move |_, window, cx| cb(next_val, window, cx));
@@ -309,6 +335,7 @@ impl RenderOnce for NumberStepper {
             Icon::Minimize,
             icon_size,
             diameter,
+            -STEP_BUTTON_TILT_DEG,
             c.surface_3,
             c.text,
             self.disabled,
@@ -323,6 +350,7 @@ impl RenderOnce for NumberStepper {
             Icon::Plus,
             icon_size,
             diameter,
+            STEP_BUTTON_TILT_DEG,
             self.theme.selected_fill(),
             self.theme.on_selected(),
             self.disabled,
@@ -403,6 +431,28 @@ mod tests {
         FrameProbe, assert_idle, freeze_clock, reduced_motion_override, render_frame, settle,
     };
     use crate::testing::{bounds_of, click_id, open_window, press};
+
+    #[test]
+    fn step_button_tilt_peaks_at_15_degrees_and_settles_to_zero() {
+        let _r = reduced_motion_override(false);
+        let t0 = std::time::Instant::now();
+        assert_eq!(step_tilt_radians_at(None, 15.0, t0), 0.0);
+
+        let peak_inc = step_tilt_radians_at(Some(t0), 15.0, t0 + motion::PRESS_DOWN);
+        let peak_dec = step_tilt_radians_at(Some(t0), -15.0, t0 + motion::PRESS_DOWN);
+        assert!((peak_inc - 15.0_f32.to_radians()).abs() < 1e-3);
+        assert!((peak_dec + 15.0_f32.to_radians()).abs() < 1e-3);
+        assert_eq!(
+            step_tilt_radians_at(Some(t0), 15.0, t0 + motion::PRESS_TOTAL),
+            0.0
+        );
+
+        let _red = reduced_motion_override(true);
+        assert_eq!(
+            step_tilt_radians_at(Some(t0), 15.0, t0 + motion::PRESS_DOWN),
+            0.0
+        );
+    }
 
     #[test]
     fn clamp_step_value_bounds_and_inverted_range() {

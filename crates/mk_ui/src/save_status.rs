@@ -27,19 +27,54 @@ use gpui::{
 use mk_icons::{Icon, icon};
 use mk_theme::{Radius, Theme, rgb};
 
-use crate::animated_check::{ANIMATED_CHECK_DURATION, AnimatedCheck};
+use crate::animated_check::AnimatedCheck;
 use crate::button::{ClickFn, finalize_button, is_squashing, press_state};
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
 use crate::list::Spinner;
-use crate::motion::{DISABLED_OPACITY, Enter, Interaction, Stagger, enter_with, state_layer};
+use crate::motion::{
+    self, DISABLED_OPACITY, Enter, Interaction, RollAlign, RollingText, SHAKE_AMPLITUDE, Stagger,
+    enter_with, ring_pulse, shake, state_layer,
+};
 
 const PILL_HEIGHT: f32 = 30.0;
 const RETRY_HEIGHT: f32 = 22.0;
 const ICON_SIZE: f32 = 16.0;
 const DIRTY_DOT_SIZE: f32 = 8.0;
+const TIME_ROLL_DURATION: Duration = Duration::from_millis(400);
 const SAVE_ENTER_STAGGER: Stagger =
-    Stagger::new(ANIMATED_CHECK_DURATION, Duration::ZERO, Duration::ZERO);
+    Stagger::new(Duration::from_millis(300), Duration::ZERO, Duration::ZERO);
+const RETRY_ENTER_STAGGER: Stagger =
+    Stagger::new(Duration::from_millis(350), Duration::ZERO, Duration::ZERO);
+
+struct SaveTimeState {
+    rolling: RollingText,
+    last_phase_saved: bool,
+    color_bits: u32,
+    size_bits: u32,
+}
+
+fn rgba_bits(c: Rgba) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+fn make_time_rolling(text: &str, family: &'static str, text_size: f32, color: Rgba) -> RollingText {
+    let mut r = RollingText::new(text)
+        .font_family(family)
+        .text_size(px(text_size))
+        .line_height(px(16.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .align(RollAlign::Right)
+        .duration(TIME_ROLL_DURATION)
+        .stagger(Duration::ZERO);
+    r.jump_to(text);
+    r
+}
 
 /// Lifecycle phase of an autosave indicator rendered by [`SaveStatus`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -100,6 +135,7 @@ pub struct SaveStatus {
     dirty_label: SharedString,
     saving_label: SharedString,
     saved_label: SharedString,
+    saved_time: Option<SharedString>,
     error_label: SharedString,
     retry_label: SharedString,
     retry_id: Option<ElementId>,
@@ -120,6 +156,7 @@ impl SaveStatus {
             dirty_label: SharedString::new_static("Cambios sin guardar"),
             saving_label: SharedString::new_static("Guardando…"),
             saved_label: SharedString::new_static("Guardado"),
+            saved_time: None,
             error_label: SharedString::new_static("Error al guardar"),
             retry_label: SharedString::new_static("Reintentar"),
             retry_id: None,
@@ -160,6 +197,13 @@ impl SaveStatus {
         self
     }
 
+    /// Relative time text shown after the `"Guardado"` label (e.g. `"ahora"`, `"hace 5 s"`).
+    /// Updates roll changed digits with [`RollingText`].
+    pub fn saved_time(mut self, time: impl Into<SharedString>) -> Self {
+        self.saved_time = Some(time.into());
+        self
+    }
+
     /// Default label shown during [`SavePhase::Error(None)`] (default `"Error al guardar"`).
     pub fn error_label(mut self, label: impl Into<SharedString>) -> Self {
         self.error_label = label.into();
@@ -197,15 +241,26 @@ impl SaveStatus {
         self
     }
 
-    fn resolve_label(&self) -> SharedString {
+    fn resolve_label_and_time(&self) -> (SharedString, Option<SharedString>) {
         match &self.phase {
-            SavePhase::Idle => self.idle_label.clone(),
-            SavePhase::Dirty => self.dirty_label.clone(),
-            SavePhase::Saving => self.saving_label.clone(),
-            SavePhase::Saved(Some(custom)) => custom.clone(),
-            SavePhase::Saved(None) => self.saved_label.clone(),
-            SavePhase::Error(Some(custom)) => custom.clone(),
-            SavePhase::Error(None) => self.error_label.clone(),
+            SavePhase::Idle => (self.idle_label.clone(), None),
+            SavePhase::Dirty => (self.dirty_label.clone(), None),
+            SavePhase::Saving => (self.saving_label.clone(), None),
+            SavePhase::Saved(Some(custom)) => {
+                if let Some(time) = &self.saved_time {
+                    (custom.clone(), Some(time.clone()))
+                } else if let Some((head, tail)) = custom.as_ref().split_once(" · ") {
+                    (
+                        SharedString::from(head.to_string()),
+                        Some(SharedString::from(tail.to_string())),
+                    )
+                } else {
+                    (custom.clone(), None)
+                }
+            }
+            SavePhase::Saved(None) => (self.saved_label.clone(), self.saved_time.clone()),
+            SavePhase::Error(Some(custom)) => (custom.clone(), None),
+            SavePhase::Error(None) => (self.error_label.clone(), None),
         }
     }
 }
@@ -215,8 +270,9 @@ impl RenderOnce for SaveStatus {
         crate::ensure_init(cx);
         let c = self.theme.colors;
         let ty = self.theme.typography;
-        let label = self.resolve_label();
+        let (label, time_text) = self.resolve_label_and_time();
         let is_error = matches!(self.phase, SavePhase::Error(_));
+        let is_saved = matches!(self.phase, SavePhase::Saved(_));
         let is_idle = matches!(self.phase, SavePhase::Idle);
 
         let icon_el = match &self.phase {
@@ -319,7 +375,7 @@ impl RenderOnce for SaveStatus {
                 Enter::Soft,
                 None,
                 0,
-                SAVE_ENTER_STAGGER,
+                RETRY_ENTER_STAGGER,
                 self.changed_at,
             ))
         } else {
@@ -332,6 +388,86 @@ impl RenderOnce for SaveStatus {
         } else {
             c.surface_3
         };
+
+        let time_key = ElementId::NamedChild(
+            Box::new(self.id.clone()),
+            SharedString::new_static("save-time-roll"),
+        );
+        let time_color = c.muted;
+        let time_size = ty.ui_size_sm;
+        let time_entity = window.use_keyed_state(time_key, cx, |_, _| SaveTimeState {
+            rolling: make_time_rolling(
+                time_text.as_ref().map_or("", |t| t.as_ref()),
+                ty.ui_family,
+                time_size,
+                time_color,
+            ),
+            last_phase_saved: is_saved,
+            color_bits: rgba_bits(time_color),
+            size_bits: time_size.to_bits(),
+        });
+
+        let at = motion::now();
+        let time_rolling_el = time_entity.update(cx, |st, _| {
+            let color_bits = rgba_bits(time_color);
+            let size_bits = time_size.to_bits();
+            if st.color_bits != color_bits || st.size_bits != size_bits {
+                st.color_bits = color_bits;
+                st.size_bits = size_bits;
+                st.rolling = make_time_rolling(
+                    time_text.as_ref().map_or("", |t| t.as_ref()),
+                    ty.ui_family,
+                    time_size,
+                    time_color,
+                );
+            }
+            match &time_text {
+                Some(next_time) if is_saved => {
+                    if !st.last_phase_saved || st.rolling.text().is_empty() {
+                        st.rolling.jump_to(next_time.as_ref());
+                    } else if st.rolling.text() != next_time.as_ref() {
+                        st.rolling.set(next_time.as_ref());
+                    }
+                }
+                _ => {
+                    st.rolling.jump_to("");
+                }
+            }
+            st.last_phase_saved = is_saved;
+            st.rolling
+                .is_rolling_at(at)
+                .then(|| st.rolling.element(window))
+        });
+
+        let time_el = time_text.map(|txt| {
+            let content = match time_rolling_el {
+                Some(el) => el.into_any_element(),
+                None => div()
+                    .whitespace_nowrap()
+                    .text_size(px(time_size))
+                    .line_height(px(16.0))
+                    .text_color(time_color)
+                    .child(txt)
+                    .into_any_element(),
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(time_size))
+                        .line_height(px(16.0))
+                        .text_color(Rgba {
+                            a: time_color.a * 0.7,
+                            ..time_color
+                        })
+                        .child("·"),
+                )
+                .child(content)
+        });
 
         let label_el = (!label.is_empty()).then(|| {
             enter_with(
@@ -347,8 +483,20 @@ impl RenderOnce for SaveStatus {
             )
         });
 
+        let ring_el = is_saved.then(|| {
+            ring_pulse(
+                self.changed_at,
+                Rgba {
+                    a: 0.40,
+                    ..c.success
+                },
+            )
+            .rounded_full()
+        });
+
         let pill = div()
             .id(self.id.clone())
+            .relative()
             .h(px(PILL_HEIGHT))
             .flex_none()
             .pl(px(10.0))
@@ -362,11 +510,18 @@ impl RenderOnce for SaveStatus {
             .font_family(ty.ui_family)
             .text_size(px(ty.ui_size_md))
             .font_weight(FontWeight::MEDIUM)
+            .children(ring_el)
             .child(icon_el)
             .children(label_el)
+            .children(time_el)
             .children(retry_el);
 
-        layout_probe::mark(pill, BoxKind::Widget, self.id.to_string(), false)
+        let marked = layout_probe::mark(pill, BoxKind::Widget, self.id.to_string(), false);
+        if is_error {
+            shake(marked, self.changed_at, SHAKE_AMPLITUDE).into_any_element()
+        } else {
+            marked.into_any_element()
+        }
     }
 }
 
@@ -438,7 +593,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn all_phases_idle_at_rest_and_saved_settles_after_300ms(cx: &mut TestAppContext) {
+    fn all_phases_idle_at_rest_and_saved_settles_after_ring_pulse(cx: &mut TestAppContext) {
         let _r = reduced_motion_override(false);
         let _clock = freeze_clock();
         let retries = Rc::new(Cell::new(0));
@@ -467,7 +622,21 @@ mod tests {
         });
         assert_idle(vcx);
 
-        // Saved with changed_at: animates for 300 ms, then 0 frames at rest.
+        // Error with changed_at: shakes for 500 ms + retry entrance (350 ms), then 0 frames.
+        let t_err = motion::now();
+        view.update(vcx, |h, cx| {
+            h.phase = SavePhase::error_label("Sin red");
+            h.changed_at = Some(t_err);
+            cx.notify();
+        });
+        let err_probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(err_probe.requested() > 0);
+        advance(motion::SHAKE_DURATION);
+        render_frame(vcx);
+        assert_idle(vcx);
+
+        // Saved with changed_at: AnimatedCheck (300 ms) + ring_pulse (1000 ms), then 0 frames.
         let t0 = motion::now();
         view.update(vcx, |h, cx| {
             h.phase = SavePhase::saved_label("Guardado · ahora");
@@ -478,12 +647,25 @@ mod tests {
         render_frame(vcx);
         assert!(probe.requested() > 0);
 
-        advance(ms(150));
+        advance(ms(500));
         let mid_probe = FrameProbe::start();
         render_frame(vcx);
         assert!(mid_probe.requested() > 0);
 
-        advance(ms(150));
+        advance(motion::RING_PULSE_DURATION - ms(500));
+        render_frame(vcx);
+        assert_idle(vcx);
+
+        // Updating relative time in Saved triggers RollingText (400 ms) and settles to 0 frames.
+        view.update(vcx, |h, cx| {
+            h.phase = SavePhase::saved_label("Guardado · hace 5 s");
+            h.changed_at = None;
+            cx.notify();
+        });
+        let roll_probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(roll_probe.requested() > 0, "time change should roll digits");
+        advance(TIME_ROLL_DURATION);
         render_frame(vcx);
         assert_idle(vcx);
     }

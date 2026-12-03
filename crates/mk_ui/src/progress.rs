@@ -7,7 +7,8 @@
 //!
 //! # Motion & idle guarantees
 //!
-//! - **Determinate (`!indeterminate`)**: requests **0 frames** at rest.
+//! - **Determinate (`!indeterminate`)**: smoothly eases value changes over
+//!   [`PROGRESS_VALUE_DURATION`] (`700 ms`, `ease::SWATCH`), and requests **0 frames** at rest.
 //! - **Indeterminate**: requests `motion::request_frame` only while mounted/painted and
 //!   `!motion::reduced_motion()`. Under [`motion::reduced_motion()`], renders a static clean
 //!   indicator and requests **0 frames**.
@@ -28,18 +29,22 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, BorderStyle, Bounds, FontWeight, IntoElement, PathBuilder, Pixels, Point, RenderOnce,
-    Rgba, Window, canvas, div, point, prelude::*, px, quad, size, transparent_black,
+    App, BorderStyle, Bounds, ElementId, FontWeight, IntoElement, PathBuilder, Pixels, Point,
+    RenderOnce, Rgba, SharedString, Window, canvas, div, point, prelude::*, px, quad, size,
+    transparent_black,
 };
-use mk_theme::{Theme, motion::CubicBezier};
+use mk_theme::{Theme, motion::CubicBezier, motion::ease};
 
-use crate::motion;
+use crate::motion::{self, Tween};
 
 /// Period of the indeterminate bar and ring animation cycle in milliseconds (`1400 ms`).
 pub const PROGRESS_INDETERMINATE_PERIOD_MS: f32 = 1400.0;
+
+/// Duration of determinate value transitions (`700 ms`, `ease::SWATCH`, matching web `progress`).
+pub const PROGRESS_VALUE_DURATION: Duration = motion::duration::SLOW;
 
 const DEFAULT_BAR_HEIGHT: f32 = 6.0;
 const DEFAULT_RING_SIZE: f32 = 32.0;
@@ -162,9 +167,18 @@ pub fn progress_indeterminate_ring_at(elapsed_ms: f32) -> (f32, f32) {
     (start_rad, sweep_rad)
 }
 
+struct ProgressValueState {
+    tween: Tween<f32>,
+    prev_value: f32,
+    prev_prev_value: f32,
+    colliding: bool,
+    was_indeterminate: bool,
+}
+
 /// Continuous progress indicator (`Bar` or `Ring`), determinate (`0.0..=1.0`) or indeterminate.
 #[derive(IntoElement)]
 pub struct Progress {
+    id: Option<ElementId>,
     theme: Theme,
     kind: ProgressKind,
     tone: ProgressTone,
@@ -181,6 +195,7 @@ impl Progress {
     /// Creates a determinate linear progress bar with `value` clamped to `0.0..=1.0`.
     pub fn bar(theme: &Theme, value: f32) -> Self {
         Self {
+            id: None,
             theme: *theme,
             kind: ProgressKind::Bar,
             tone: ProgressTone::default(),
@@ -192,6 +207,14 @@ impl Progress {
             show_value: false,
             track_color: None,
         }
+    }
+
+    /// Assigns a stable [`ElementId`] so multiple [`Progress`] widgets keep independent
+    /// value-transition state across updates.
+    #[must_use]
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     /// Creates a determinate circular progress ring with `value` clamped to `0.0..=1.0`.
@@ -341,12 +364,60 @@ fn paint_arc_stroke(
 }
 
 impl RenderOnce for Progress {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = self.theme.colors;
         let fill_color = self.tone.color(&self.theme);
         let track_color = self.track_color.unwrap_or(c.surface_3);
         let indeterminate = self.indeterminate;
-        let value = self.value;
+        let target_value = self.value;
+
+        let has_explicit_id = self.id.is_some();
+        let state_key = match self.id {
+            Some(id) => ElementId::NamedChild(Box::new(id), SharedString::new_static("prog-val")),
+            None => match self.kind {
+                ProgressKind::Bar => ElementId::Name(SharedString::new_static("mk-progress-bar")),
+                ProgressKind::Ring => ElementId::Name(SharedString::new_static("mk-progress-ring")),
+            },
+        };
+        let state = window.use_keyed_state(state_key, cx, |_, _| ProgressValueState {
+            tween: Tween::new(target_value),
+            prev_value: target_value,
+            prev_prev_value: target_value,
+            colliding: false,
+            was_indeterminate: indeterminate,
+        });
+        let value = state.update(cx, |st, _| {
+            if indeterminate {
+                st.was_indeterminate = true;
+                st.prev_value = target_value;
+                st.prev_prev_value = target_value;
+                st.tween.set(target_value);
+                return target_value;
+            }
+            if st.was_indeterminate {
+                st.was_indeterminate = false;
+                st.prev_value = target_value;
+                st.prev_prev_value = target_value;
+                st.tween.set(target_value);
+            } else if (st.prev_value - target_value).abs() > 1e-5 {
+                if !has_explicit_id && (target_value - st.prev_prev_value).abs() <= 1e-5 {
+                    st.colliding = true;
+                }
+                st.prev_prev_value = std::mem::replace(&mut st.prev_value, target_value);
+                if motion::reduced_motion() || st.colliding {
+                    st.tween.set(target_value);
+                } else {
+                    st.tween
+                        .to(target_value, PROGRESS_VALUE_DURATION, ease::SWATCH);
+                }
+            } else {
+                st.prev_prev_value = st.prev_value;
+                if motion::reduced_motion() && st.tween.is_running() {
+                    st.tween.set(target_value);
+                }
+            }
+            st.tween.tick(window).clamp(0.0, 1.0)
+        });
 
         match self.kind {
             ProgressKind::Bar => {
@@ -634,6 +705,67 @@ mod tests {
             });
             assert_idle(vcx);
         }
+    }
+
+    #[gpui::test]
+    fn determinate_value_transitions_smoothly_and_settles_idle(cx: &mut TestAppContext) {
+        struct DynamicHost {
+            value: f32,
+            kind: ProgressKind,
+        }
+
+        impl Render for DynamicHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let t = Theme::dark();
+                Progress::bar(&t, self.value)
+                    .id("dyn-prog")
+                    .kind(self.kind)
+                    .show_value(true)
+            }
+        }
+
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        for kind in [ProgressKind::Bar, ProgressKind::Ring] {
+            let (view, vcx) = open_window(cx, move |_, _| DynamicHost { value: 0.2, kind });
+            assert_idle(vcx);
+
+            view.update(vcx, |h, cx| {
+                h.value = 0.8;
+                cx.notify();
+            });
+            let probe = FrameProbe::start();
+            render_frame(vcx);
+            assert!(
+                probe.requested() > 0,
+                "determinate {kind:?} value change must animate"
+            );
+
+            crate::motion::testing::advance(std::time::Duration::from_millis(350));
+            let mid_probe = FrameProbe::start();
+            render_frame(vcx);
+            assert!(mid_probe.requested() > 0);
+
+            crate::motion::testing::advance(std::time::Duration::from_millis(350));
+            render_frame(vcx);
+            assert_idle(vcx);
+        }
+
+        // Under reduced motion, value updates request zero frames.
+        let _r = reduced_motion_override(true);
+        let (view, vcx) = open_window(cx, |_, _| DynamicHost {
+            value: 0.1,
+            kind: ProgressKind::Bar,
+        });
+        assert_idle(vcx);
+        let probe = FrameProbe::start();
+        view.update(vcx, |h, cx| {
+            h.value = 0.9;
+            cx.notify();
+        });
+        render_frame(vcx);
+        probe.assert_none("determinate Progress under reduced motion");
+        assert_idle(vcx);
     }
 
     #[gpui::test]

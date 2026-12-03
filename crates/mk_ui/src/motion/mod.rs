@@ -127,6 +127,7 @@ mod enter_exit;
 mod indicator;
 mod morph;
 mod press;
+mod reflow;
 mod ring;
 mod rolling_text;
 mod shake;
@@ -143,10 +144,17 @@ pub use enter_exit::{
     exit_done_at, exit_pose,
 };
 pub use indicator::{IndicatorMotion, SlideIndicator};
-pub use morph::{FALLBACK_SCALE, Morph, MorphFrame, morph_rect};
+pub use morph::{
+    DIALOG_CLOSE_DURATION, DIALOG_OPEN_DURATION, FALLBACK_SCALE, MENU_CLOSE_DURATION,
+    MENU_OPEN_DURATION, Morph, MorphFrame, MorphSurfaceFrame, SURFACE_COLOR_DURATION, morph_rect,
+};
 pub use press::{
     PRESS_DOWN, PRESS_SQUASH_X, PRESS_SQUASH_Y, PRESS_TOTAL, PRESS_UP, Squash, press_squash,
     squash_at, squash_running,
+};
+pub use reflow::{
+    REFLOW_DURATION, REFLOW_EASE, REFLOW_ENTER_FACTOR, REFLOW_ENTER_SCALE, ReflowContainer,
+    ReflowEnter, ReflowItem, ReflowState, reflow_container, reflow_item,
 };
 pub use ring::{RING_PULSE_DURATION, RING_PULSE_WIDTH, ring_pulse, ring_pulse_width_at};
 pub use rolling_text::{

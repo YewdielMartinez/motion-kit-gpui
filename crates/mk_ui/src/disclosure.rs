@@ -37,7 +37,9 @@ use mk_theme::Theme;
 
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
-use crate::motion::{self, DISABLED_OPACITY, HOVER_LAYER, Interaction, PRESS_LAYER, state_layer};
+use crate::motion::{
+    self, DISABLED_OPACITY, HOVER_LAYER, Interaction, PRESS_LAYER, Tween, state_layer,
+};
 
 /// Duration of the body height and opacity transition (`320 ms`, matching web `create-details.ts`).
 pub const DISCLOSURE_BODY_DURATION: Duration = Duration::from_millis(320);
@@ -99,11 +101,27 @@ pub fn disclosure_chevron_radians_at(open: bool, toggled_at: Option<Instant>, at
     FRAC_PI_2 * eased_progress(open, toggled_at, DISCLOSURE_CHEVRON_DURATION, at)
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct DisclosureState {
     natural_height: Option<Pixels>,
-    last_open: Option<bool>,
-    auto_toggled_at: Option<Instant>,
+    initialized: bool,
+    last_open: bool,
+    last_toggled_at: Option<Instant>,
+    body_tween: Tween<f32>,
+    chevron_tween: Tween<f32>,
+}
+
+impl DisclosureState {
+    fn new(open: bool) -> Self {
+        Self {
+            natural_height: None,
+            initialized: false,
+            last_open: open,
+            last_toggled_at: None,
+            body_tween: Tween::new(if open { 1.0 } else { 0.0 }),
+            chevron_tween: Tween::new(if open { FRAC_PI_2 } else { 0.0 }),
+        }
+    }
 }
 
 /// Single expandable section with automatic body height measurement, `320 ms` height/opacity
@@ -233,51 +251,84 @@ impl RenderOnce for Disclosure {
 
         let state_id =
             ElementId::NamedChild(Box::new(id.clone()), SharedString::new_static("disc-state"));
-        let state_entity = window.use_keyed_state(state_id, cx, |_, _| DisclosureState::default());
-
-        let (measured_h, effective_toggled_at) = state_entity.update(cx, |st, _| {
-            let eff = if self.toggled_at_set {
-                st.auto_toggled_at = None;
-                st.last_open = Some(open);
-                self.toggled_at
-            } else {
-                match st.last_open {
-                    None => {
-                        st.last_open = Some(open);
-                        st.auto_toggled_at = None;
-                    }
-                    Some(prev) if prev != open => {
-                        st.last_open = Some(open);
-                        st.auto_toggled_at = Some(at);
-                    }
-                    Some(_) => {
-                        if let Some(started) = st.auto_toggled_at
-                            && motion::progress(started, DISCLOSURE_BODY_DURATION, at) >= 1.0
-                        {
-                            st.auto_toggled_at = None;
-                        }
-                    }
-                }
-                st.auto_toggled_at
-            };
-            (st.natural_height, eff)
-        });
+        let state_entity = window.use_keyed_state(state_id, cx, |_, _| DisclosureState::new(open));
 
         let has_body = !self.children.is_empty();
-        let p = disclosure_progress_at(open, effective_toggled_at, at);
-        let body_running = has_body
-            && effective_toggled_at.is_some_and(|s| {
-                !motion::reduced_motion() && motion::progress(s, DISCLOSURE_BODY_DURATION, at) < 1.0
+        let (measured_h, p, angle, body_running, chevron_running) =
+            state_entity.update(cx, |st, _| {
+                let target_p = if open { 1.0 } else { 0.0 };
+                let target_angle = if open { FRAC_PI_2 } else { 0.0 };
+                let explicit = self.toggled_at_set;
+                let toggled_changed = explicit && st.last_toggled_at != self.toggled_at;
+                let open_changed = st.last_open != open;
+
+                if !st.initialized {
+                    st.initialized = true;
+                    st.last_open = open;
+                    st.last_toggled_at = self.toggled_at;
+                    if explicit
+                        && let Some(start) = self.toggled_at
+                        && !motion::reduced_motion()
+                    {
+                        st.body_tween.set(1.0 - target_p);
+                        st.body_tween.to_at(
+                            target_p,
+                            DISCLOSURE_BODY_DURATION,
+                            motion::ease::SIGNATURE,
+                            start,
+                        );
+                        st.chevron_tween.set(FRAC_PI_2 - target_angle);
+                        st.chevron_tween.to_at(
+                            target_angle,
+                            DISCLOSURE_CHEVRON_DURATION,
+                            motion::ease::SIGNATURE,
+                            start,
+                        );
+                    } else {
+                        st.body_tween.set(target_p);
+                        st.chevron_tween.set(target_angle);
+                    }
+                } else if open_changed || toggled_changed {
+                    st.last_open = open;
+                    st.last_toggled_at = self.toggled_at;
+                    let start_at = if explicit { self.toggled_at } else { Some(at) };
+                    if let Some(start) = start_at
+                        && !motion::reduced_motion()
+                    {
+                        st.body_tween.to_at(
+                            target_p,
+                            DISCLOSURE_BODY_DURATION,
+                            motion::ease::SIGNATURE,
+                            start,
+                        );
+                        st.chevron_tween.to_at(
+                            target_angle,
+                            DISCLOSURE_CHEVRON_DURATION,
+                            motion::ease::SIGNATURE,
+                            start,
+                        );
+                    } else {
+                        st.body_tween.set(target_p);
+                        st.chevron_tween.set(target_angle);
+                    }
+                } else if motion::reduced_motion() {
+                    st.body_tween.set(target_p);
+                    st.chevron_tween.set(target_angle);
+                }
+
+                let p = st.body_tween.value_at(at).clamp(0.0, 1.0);
+                let angle = st.chevron_tween.value_at(at).clamp(0.0, FRAC_PI_2);
+                let body_running =
+                    has_body && !motion::reduced_motion() && st.body_tween.is_running_at(at);
+                let chevron_running =
+                    !motion::reduced_motion() && st.chevron_tween.is_running_at(at);
+                (st.natural_height, p, angle, body_running, chevron_running)
             });
-        let chevron_running = effective_toggled_at.is_some_and(|s| {
-            !motion::reduced_motion() && motion::progress(s, DISCLOSURE_CHEVRON_DURATION, at) < 1.0
-        });
 
         if body_running || chevron_running {
             motion::request_frame(window);
         }
 
-        let angle = disclosure_chevron_radians_at(open, effective_toggled_at, at);
         let chevron_color = if open { c.text } else { c.muted };
         let mut chevron = icon(Icon::ChevronRight, 16.0, chevron_color);
         if angle.abs() > f32::EPSILON {

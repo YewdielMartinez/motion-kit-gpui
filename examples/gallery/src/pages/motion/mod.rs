@@ -10,6 +10,7 @@
 //! | `elements.rs` | `press_squash`, `shake`, `ring_pulse`, `enter` / `exit`, `collapse` |
 //! | `text.rs` | `RollingText`, `TweenNumber` |
 //! | `indicator.rs` | `SlideIndicator` (`SWATCH` and `DOCK_PILL`), `Morph` |
+//! | `reflow.rs` | `ReflowState`, `reflow_container`, `reflow_item`, `ReflowEnter` |
 //! | `canvas.rs` | `Burst`, `DrawPath`, `Confetti` |
 //!
 //! Handlers that start an animation go through [`play`] so the frame counter measures it. Each
@@ -21,6 +22,7 @@ mod curves;
 mod elements;
 mod frames;
 mod indicator;
+mod reflow;
 mod springs;
 mod text;
 
@@ -74,6 +76,7 @@ pub struct State {
     elements: elements::Demo,
     text: text::Demo,
     indicator: indicator::Demo,
+    reflow: reflow::Demo,
     canvas: canvas::Demo,
 }
 
@@ -92,6 +95,7 @@ impl Default for State {
             elements: elements::Demo::default(),
             text: text::Demo::default(),
             indicator: indicator::Demo::default(),
+            reflow: reflow::Demo::default(),
             canvas: canvas::Demo::default(),
         }
     }
@@ -254,6 +258,13 @@ pub fn render(
         "mk_ui::motion",
     ));
     blocks.extend(indicator::blocks(g, p, window));
+    blocks.push(heading(
+        p,
+        "Reflow (FLIP)",
+        "Reflow (FLIP)",
+        "mk_ui::motion",
+    ));
+    blocks.extend(reflow::blocks(g, p));
     blocks.push(heading(p, "Canvas", "Canvas", "mk_ui::motion"));
     blocks.extend(canvas::blocks(g, p));
 

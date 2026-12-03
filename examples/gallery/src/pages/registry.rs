@@ -520,6 +520,67 @@ pub static REGISTRY: &[PageDef] = &[
     .aliases(&["statcard", "kpi"])
     .snippets(&["stat-card"]),
     PageDef::new(
+        "theme-picker",
+        Components,
+        same("ThemePicker"),
+        components::theme_picker::render,
+    )
+    .aliases(&["themepicker", "theme_picker"])
+    .snippets(&["theme-picker"]),
+    PageDef::new(
+        "color-slider",
+        Components,
+        same("ColorSlider"),
+        components::color_slider::render,
+    )
+    .snippets(&["color-slider"]),
+    PageDef::new(
+        "color-area",
+        Components,
+        same("ColorArea"),
+        components::color_area::render,
+    )
+    .snippets(&["color-area"]),
+    PageDef::new(
+        "color-field",
+        Components,
+        same("ColorField"),
+        components::color_field::render,
+    )
+    .snippets(&["color-field"]),
+    PageDef::new(
+        "color-picker",
+        Components,
+        same("ColorPicker"),
+        components::color_picker::render,
+    )
+    .aliases(&["colorpicker", "color_picker"])
+    .snippets(&["color-picker"])
+    .on_open(components::color_picker::open),
+    PageDef::new(
+        "chart",
+        Components,
+        same("Chart"),
+        components::chart::render,
+    )
+    .snippets(&["chart"]),
+    PageDef::new(
+        "chart-tooltip",
+        Components,
+        same("ChartTooltip"),
+        components::chart_tooltip::render,
+    )
+    .aliases(&["charttooltip"])
+    .snippets(&["chart-tooltip"]),
+    PageDef::new(
+        "radial-meter",
+        Components,
+        same("RadialMeter"),
+        components::radial_meter::render,
+    )
+    .aliases(&["radial-chart", "radial"])
+    .snippets(&["radial-meter"]),
+    PageDef::new(
         "empty-state",
         Components,
         same("EmptyState"),

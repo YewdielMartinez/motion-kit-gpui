@@ -11,14 +11,16 @@
 //!   450 ms) painting `theme.selected_fill()` behind the cards (`Radius::MD` = 16 px).
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    App, ClickEvent, Div, ElementId, FocusHandle, FontWeight, IntoElement, RenderOnce,
-    SharedString, Window, div, prelude::*, px,
+    App, ClickEvent, Div, ElementId, FocusHandle, FontWeight, IntoElement, MouseButton, RenderOnce,
+    SharedString, Window, canvas, div, prelude::*, px,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::{Radius, Theme};
 
+use crate::button::{finalize_button, is_squashing, press_state};
 use crate::focus;
 use crate::motion::{
     self, DISABLED_OPACITY, DrawPath, IndicatorMotion, Interaction, SlideIndicator, Tween,
@@ -122,7 +124,7 @@ impl RenderOnce for Checkbox {
         let interactive = !self.disabled && self.on_change.is_some();
         let focus = (interactive && self.focusable).then(|| focus::handle(window, cx, &id));
 
-        // Snap on first paint; animate 0 -> 1 over 250 ms when checked transitions from false to true.
+        // Snap on first paint; animate 0 -> 1 over 250 ms when checked or indeterminate activates.
         let anim_id =
             ElementId::NamedChild(Box::new(id.clone()), SharedString::new_static("ck-anim"));
         let anim = window.use_keyed_state(anim_id, cx, |_, _| {
@@ -131,6 +133,22 @@ impl RenderOnce for Checkbox {
         let check_progress = anim.update(cx, |tw, _| {
             if show_check {
                 tw.to(1.0_f32, motion::duration::FAST, motion::ease::SIGNATURE);
+            } else {
+                tw.set(0.0_f32);
+            }
+            tw.tick(window)
+        });
+
+        let ind_anim_id = ElementId::NamedChild(
+            Box::new(id.clone()),
+            SharedString::new_static("ck-ind-anim"),
+        );
+        let ind_anim = window.use_keyed_state(ind_anim_id, cx, |_, _| {
+            Tween::new(if indeterminate { 1.0_f32 } else { 0.0_f32 })
+        });
+        let dash_progress = ind_anim.update(cx, |tw, _| {
+            if indeterminate {
+                tw.to(1.0_f32, motion::duration::FAST, motion::ease::POP);
             } else {
                 tw.set(0.0_f32);
             }
@@ -155,11 +173,13 @@ impl RenderOnce for Checkbox {
                     .border_color(c.outline)
                     .bg(gpui::transparent_black())
             })
-            .when(indeterminate, |d| {
+            .when(indeterminate && dash_progress > 0.0, |d| {
+                let dash_w = (INDETERMINATE_W * dash_progress).max(0.0);
+                let dash_h = (INDETERMINATE_H * dash_progress.clamp(0.0, 1.15)).max(0.0);
                 d.child(
                     div()
-                        .w(px(INDETERMINATE_W))
-                        .h(px(INDETERMINATE_H))
+                        .w(px(dash_w))
+                        .h(px(dash_h))
                         .rounded(px(1.0))
                         .bg(c.on_accent),
                 )
@@ -215,7 +235,8 @@ impl RenderOnce for Checkbox {
 }
 
 /// Shared 18 × 18 px radio indicator: 2 px `outline` ring when off, `accent` circle with an
-/// animated `0 -> 8 px` inner dot in `on_accent` when on (snaps on first paint and reduced motion).
+/// animated `0 -> 8 px` inner dot in `on_accent` when on (`ease::POP`, snapping on first paint
+/// and reduced motion).
 fn radio_circle(id: &ElementId, on: bool, theme: &Theme, window: &mut Window, cx: &mut App) -> Div {
     let c = theme.colors;
     let anim_id = ElementId::NamedChild(Box::new(id.clone()), SharedString::new_static("rg-dot"));
@@ -224,13 +245,9 @@ fn radio_circle(id: &ElementId, on: bool, theme: &Theme, window: &mut Window, cx
     });
     let dot_size = anim.update(cx, |tw, _| {
         if on {
-            tw.to(
-                RADIO_DOT_SIZE,
-                motion::duration::FAST,
-                motion::ease::SIGNATURE,
-            );
+            tw.to(RADIO_DOT_SIZE, motion::duration::FAST, motion::ease::POP);
         } else {
-            tw.set(0.0_f32);
+            tw.to(0.0_f32, Duration::from_millis(180), motion::ease::CLOSE);
         }
         tw.tick(window)
     });
@@ -247,8 +264,13 @@ fn radio_circle(id: &ElementId, on: bool, theme: &Theme, window: &mut Window, cx
                 .border_color(c.outline)
                 .bg(gpui::transparent_black())
         })
-        .when(on && dot_size > 0.0, |d| {
-            d.child(div().size(px(dot_size)).rounded_full().bg(c.on_accent))
+        .when(dot_size > 0.05, |d| {
+            d.child(
+                div()
+                    .size(px(dot_size.max(0.0)))
+                    .rounded_full()
+                    .bg(c.on_accent),
+            )
         })
 }
 
@@ -371,9 +393,13 @@ impl RenderOnce for RadioGroup {
                     (None, None)
                 };
                 let dot = radio_circle(&row_id, on, &self.theme, window, cx);
+                let ps_entity = press_state(window, cx, &row_id);
+                let ps_val = *ps_entity.read(cx);
+                let squashing = is_squashing(ps_val, interactive);
                 let el = div()
                     .id(row_id.clone())
                     .occlude()
+                    .when(squashing.is_some(), |d| d.size_full())
                     .flex()
                     .flex_row()
                     .items_center()
@@ -405,7 +431,18 @@ impl RenderOnce for RadioGroup {
                             }
                         })
                     });
-                focus::wire(el, focus, &row_id, Radius::CONTROL, self.theme.focus_ring())
+                finalize_button(
+                    el,
+                    &row_id,
+                    focus,
+                    Radius::CONTROL,
+                    self.theme.focus_ring(),
+                    interactive,
+                    ps_entity,
+                    ps_val,
+                    squashing,
+                    window,
+                )
             })
             .collect();
         div()
@@ -626,13 +663,17 @@ impl RenderOnce for RadioCards {
                 let desc_fg = if on { on_selected } else { c.muted };
                 let dot = radio_circle(&card_id, on, &self.theme, window, cx);
                 let on_change = on_change.clone();
+                let ps_entity = press_state(window, cx, &card_id);
+                let ps_val = *ps_entity.read(cx);
+                let squashing = is_squashing(ps_val, interactive);
 
-                let el = div()
-                    .id(card_id.clone())
+                let inner_id =
+                    ElementId::NamedChild(Box::new(card_id.clone()), "card-inner".into());
+                let card_inner = div()
+                    .id(inner_id)
                     .relative()
-                    .occlude()
-                    .when(horizontal, |d| d.flex_grow().flex_shrink())
-                    .when(!horizontal, |d| d.w_full())
+                    .when(squashing.is_some(), |d| d.size_full())
+                    .when(squashing.is_none(), |d| d.w_full())
                     .rounded(px(Radius::MD))
                     .p(px(15.0))
                     .bg(gpui::transparent_black())
@@ -640,19 +681,9 @@ impl RenderOnce for RadioCards {
                     .flex_row()
                     .items_start()
                     .gap(px(12.0))
-                    .when(focus.is_some(), |d| d.key_context(RADIO_CONTEXT))
-                    .when(card_disabled, |d| d.opacity(DISABLED_OPACITY))
-                    .when(interactive, |d| d.cursor_pointer())
                     .when(interactive && !on, |d| {
                         d.hover(move |s| s.bg(hover)).active(move |s| s.bg(press))
                     })
-                    .when_some(prev_h, |d, h| {
-                        d.on_action(move |_: &RadioPrev, window, _| window.focus(&h))
-                    })
-                    .when_some(next_h, |d, h| {
-                        d.on_action(move |_: &RadioNext, window, _| window.focus(&h))
-                    })
-                    .child(indicator.item(ix))
                     .when(!on, |d| {
                         // Paint the 1 px border as an overlay so `indicator.item(ix)` measures
                         // the full outer card box and aligns pixel-for-pixel with `selected_fill()`.
@@ -699,7 +730,39 @@ impl RenderOnce for RadioCards {
                                         .child(desc),
                                 )
                             }),
-                    )
+                    );
+
+                let card_body = if let Some(sz) = squashing {
+                    motion::press_squash(card_inner, sz, ps_val.pressed_at).into_any_element()
+                } else {
+                    card_inner.into_any_element()
+                };
+
+                let ps_down = ps_entity.clone();
+                let mut el = div()
+                    .id(card_id.clone())
+                    .relative()
+                    .occlude()
+                    .when(horizontal, |d| d.flex_grow().flex_shrink())
+                    .when(!horizontal, |d| d.w_full())
+                    .rounded(px(Radius::MD))
+                    .when(focus.is_some(), |d| d.key_context(RADIO_CONTEXT))
+                    .when(card_disabled, |d| d.opacity(DISABLED_OPACITY))
+                    .when(interactive, |d| {
+                        d.cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                ps_down.update(cx, |s, _| s.pressed_at = Some(motion::now()));
+                                window.refresh();
+                            })
+                    })
+                    .when_some(prev_h, |d, h| {
+                        d.on_action(move |_: &RadioPrev, window, _| window.focus(&h))
+                    })
+                    .when_some(next_h, |d, h| {
+                        d.on_action(move |_: &RadioNext, window, _| window.focus(&h))
+                    })
+                    .child(indicator.item(ix))
+                    .child(card_body)
                     .when(interactive, |d| {
                         d.on_click(move |_: &ClickEvent, w, cx| {
                             if let Some(f) = &on_change {
@@ -707,6 +770,28 @@ impl RenderOnce for RadioCards {
                             }
                         })
                     });
+
+                if squashing.is_none() {
+                    let ps_measure = ps_entity;
+                    el = el.child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                ps_measure.update(cx, |s, _| s.last_size = Some(bounds.size));
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    );
+                    if interactive
+                        && !motion::reduced_motion()
+                        && motion::squash_running(ps_val.pressed_at, motion::now())
+                    {
+                        motion::request_frame(window);
+                    }
+                }
 
                 focus::wire(el, focus, &card_id, Radius::MD, focus_ring)
             })
@@ -1057,5 +1142,79 @@ mod tests {
         render_frame(vcx);
         click_id(vcx, "rc-test-2");
         assert_eq!(view.read_with(vcx, |v, _| v.selected), Some(0));
+    }
+
+    #[gpui::test]
+    fn checkbox_indeterminate_animates_with_pop_and_settles_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| CheckHost {
+            theme: Theme::dark(),
+            checked: false,
+            indeterminate: false,
+            disabled: false,
+            changes: Rc::new(Cell::new(0)),
+        });
+        testing::assert_idle(vcx);
+
+        let probe = FrameProbe::start();
+        view.update(vcx, |v, cx| {
+            v.indeterminate = true;
+            cx.notify();
+        });
+        render_frame(vcx);
+        assert!(
+            probe.requested() > 0,
+            "indeterminate dash animates with POP"
+        );
+
+        testing::settle(vcx);
+        testing::assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn radio_group_and_cards_press_squash_and_settle_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (_rg, vcx) = open_window(cx, |_, _| RadioHost {
+            theme: Theme::dark(),
+            selected: Some(0),
+            disabled: false,
+        });
+        testing::assert_idle(vcx);
+
+        let pos = bounds_of(vcx, "rg-test-1").unwrap().center();
+        vcx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::none());
+        render_frame(vcx);
+        advance(crate::motion::PRESS_DOWN);
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0, "radio row squashes on pointer press");
+        vcx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::none());
+        testing::settle(vcx);
+        testing::assert_idle(vcx);
+
+        let (_rc, vcx2) = open_window(cx, |_, _| CardsHost {
+            theme: Theme::dark(),
+            selected: Some(0),
+            horizontal: true,
+            disabled: false,
+            focusable: true,
+            card_disabled: false,
+        });
+        testing::assert_idle(vcx2);
+        let cpos = bounds_of(vcx2, "rc-test-2").unwrap().center();
+        vcx2.simulate_mouse_down(cpos, MouseButton::Left, gpui::Modifiers::none());
+        render_frame(vcx2);
+        advance(crate::motion::PRESS_DOWN);
+        let cprobe = FrameProbe::start();
+        render_frame(vcx2);
+        assert!(
+            cprobe.requested() > 0,
+            "radio card squashes on pointer press"
+        );
+        vcx2.simulate_mouse_up(cpos, MouseButton::Left, gpui::Modifiers::none());
+        testing::settle(vcx2);
+        testing::assert_idle(vcx2);
     }
 }

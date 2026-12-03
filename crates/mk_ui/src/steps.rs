@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, IntoElement, ParentElement, RenderOnce, Rgba,
-    SharedString, Window, div, prelude::*, px, relative,
+    SharedString, Window, div, prelude::*, px, relative, size,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::{Radius, Theme, motion::ease, rgb};
@@ -48,7 +48,9 @@ use crate::button::{Button, ButtonVariant};
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
 use crate::loading_button::{LoadingButton, LoadingState};
-use crate::motion::{self, HOVER_LAYER, PRESS_LAYER, Tween};
+use crate::motion::{
+    self, Enter, HOVER_LAYER, PRESS_LAYER, RollAlign, RollDirection, RollingText, Tween,
+};
 
 /// Duration of the step content lateral slide and dot capsule transition (`250 ms`).
 pub const STEP_TRANSITION_DURATION: Duration = Duration::from_millis(250);
@@ -258,6 +260,7 @@ struct StepIndicatorAnimState {
     entries: Vec<StepAnimEntry>,
     dot_widths: Vec<Tween<f32>>,
     compact_progress: Option<Tween<f32>>,
+    compact_roll: Option<(usize, RollingText)>,
 }
 
 struct ResolvedIndicatorAnim {
@@ -265,6 +268,71 @@ struct ResolvedIndicatorAnim {
     connector_changed_at: Vec<Option<Instant>>,
     dot_widths: Vec<f32>,
     compact_ratio: f32,
+    compact_roll: Option<gpui::AnyElement>,
+}
+
+fn step_counter_div(
+    slot: &mut Option<(usize, RollingText)>,
+    len: usize,
+    safe_current: usize,
+    separator: &str,
+    snap: bool,
+    style: (mk_theme::Typography, gpui::Rgba),
+    window: &mut Window,
+) -> gpui::AnyElement {
+    let (ty, color) = style;
+    let base = div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .whitespace_nowrap()
+        .font_family(ty.ui_family)
+        .text_size(px(ty.ui_size_sm))
+        .line_height(px(18.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color);
+
+    if len == 0 {
+        return base.child(format!("Paso 0{separator}0")).into_any_element();
+    }
+
+    let step_num = safe_current + 1;
+    let text = step_num.to_string();
+    let (prev, existing) = match slot.take() {
+        Some((p, r)) => (Some(p), r),
+        None => (None, RollingText::new(&text)),
+    };
+    let mut roll = existing
+        .font_family(ty.ui_family)
+        .text_size(px(ty.ui_size_sm))
+        .line_height(px(18.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .align(RollAlign::Right);
+    match prev {
+        None => roll.jump_to(&text),
+        Some(p) if p != step_num => {
+            if snap || motion::reduced_motion() {
+                roll.jump_to(&text);
+            } else {
+                let dir = if step_num >= p {
+                    RollDirection::Up
+                } else {
+                    RollDirection::Down
+                };
+                roll.set_with(&text, dir);
+            }
+        }
+        Some(_) => {}
+    }
+    let roll_el = roll.element(window);
+    *slot = Some((step_num, roll));
+
+    base.child("Paso ")
+        .child(roll_el)
+        .child(format!("{separator}{len}"))
+        .into_any_element()
 }
 
 /// Multi-step progress indicator supporting [`StepLayout::Horizontal`],
@@ -376,21 +444,41 @@ impl StepIndicator {
                         .animate_from(check_started),
                 )
                 .into_any_element(),
-            StepState::Current => base
-                .bg(self.theme.selected_fill())
-                .border_2()
-                .border_color(self.theme.focus_ring())
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .font_family(self.theme.typography.ui_family)
-                        .text_size(px(self.theme.typography.ui_size_sm))
-                        .line_height(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(self.theme.on_selected())
-                        .child((index + 1).to_string()),
-                )
-                .into_any_element(),
+            StepState::Current => {
+                let badge = div()
+                    .size_full()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(self.theme.selected_fill())
+                    .border_2()
+                    .border_color(self.theme.focus_ring())
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_family(self.theme.typography.ui_family)
+                            .text_size(px(self.theme.typography.ui_size_sm))
+                            .line_height(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(self.theme.on_selected())
+                            .child((index + 1).to_string()),
+                    );
+                div()
+                    .flex_none()
+                    .size(px(CIRCLE_SIZE_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(motion::enter_sized(
+                        badge,
+                        Enter::Pop,
+                        size(px(CIRCLE_SIZE_PX), px(CIRCLE_SIZE_PX)),
+                        0,
+                        check_started,
+                    ))
+                    .into_any_element()
+            }
             StepState::Pending => base
                 .bg(c.surface_3)
                 .child(
@@ -616,11 +704,26 @@ impl RenderOnce for StepIndicator {
                 target_compact_ratio
             };
 
+            let compact_roll = if self.layout == StepLayout::Compact {
+                Some(step_counter_div(
+                    &mut st.compact_roll,
+                    len,
+                    safe_current,
+                    " / ",
+                    explicit_snap,
+                    (self.theme.typography, self.theme.colors.muted),
+                    window,
+                ))
+            } else {
+                None
+            };
+
             ResolvedIndicatorAnim {
                 state_changed_at: st.entries.iter().map(|e| e.state_changed_at).collect(),
                 connector_changed_at: st.entries.iter().map(|e| e.connector_changed_at).collect(),
                 dot_widths,
                 compact_ratio,
+                compact_roll,
             }
         });
 
@@ -822,11 +925,9 @@ impl RenderOnce for StepIndicator {
                 col.into_any_element()
             }
             StepLayout::Compact => {
-                let counter_label = if len == 0 {
-                    SharedString::new_static("Paso 0 / 0")
-                } else {
-                    SharedString::from(format!("Paso {} / {}", safe_current + 1, len))
-                };
+                let counter_el = resolved
+                    .compact_roll
+                    .unwrap_or_else(|| div().into_any_element());
                 let current_title: SharedString = if len == 0 {
                     SharedString::new_static("")
                 } else {
@@ -846,17 +947,7 @@ impl RenderOnce for StepIndicator {
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .font_family(ty.ui_family)
-                            .text_size(px(ty.ui_size_sm))
-                            .line_height(px(18.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.muted)
-                            .child(counter_label),
-                    )
+                    .child(counter_el)
                     .when(!current_title.is_empty(), |d| {
                         d.child(
                             div()
@@ -972,10 +1063,11 @@ impl RenderOnce for StepIndicator {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct StepsSlideState {
     last_current: Option<usize>,
     auto_changed_at: Option<Instant>,
+    counter_roll: Option<(usize, RollingText)>,
 }
 
 /// Complete step-by-step wizard combining [`StepIndicator`], a laterally animated content slot,
@@ -1177,8 +1269,9 @@ impl RenderOnce for Steps {
         let slide_entity =
             window.use_keyed_state(slide_state_id, cx, |_, _| StepsSlideState::default());
 
-        let effective_changed_at = slide_entity.update(cx, |st, _| {
-            if self.changed_at_set {
+        let (effective_changed_at, counter_roll_el) = slide_entity.update(cx, |st, _| {
+            let explicit_snap = self.changed_at_set && self.changed_at.is_none();
+            let changed_at = if self.changed_at_set {
                 st.last_current = Some(safe_current);
                 st.auto_changed_at = None;
                 self.changed_at
@@ -1203,7 +1296,17 @@ impl RenderOnce for Steps {
                     }
                 }
                 st.auto_changed_at
-            }
+            };
+            let roll_el = step_counter_div(
+                &mut st.counter_roll,
+                len,
+                safe_current,
+                " de ",
+                explicit_snap,
+                (ty, c.muted),
+                window,
+            );
+            (changed_at, roll_el)
         });
 
         let mut indicator = StepIndicator::new(
@@ -1248,11 +1351,7 @@ impl RenderOnce for Steps {
             }
         });
 
-        let counter_label = if len == 0 {
-            SharedString::new_static("Paso 0 de 0")
-        } else {
-            SharedString::from(format!("Paso {} de {}", safe_current + 1, len))
-        };
+        let counter_el = counter_roll_el;
 
         let prev_id = self
             .prev_id
@@ -1300,17 +1399,7 @@ impl RenderOnce for Steps {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .font_family(ty.ui_family)
-                    .text_size(px(ty.ui_size_sm))
-                    .line_height(px(18.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c.muted)
-                    .child(counter_label),
-            )
+            .child(counter_el)
             .child(
                 div()
                     .flex_none()
@@ -1770,5 +1859,30 @@ mod tests {
                 assert!(bad.is_empty(), "{bad:?}");
             }
         }
+    }
+
+    #[gpui::test]
+    fn steps_counter_rolls_and_current_badge_pops_then_idles(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = testing::open_window(cx, |_, _| StepsHost {
+            layout: StepLayout::Horizontal,
+            current: 0,
+            direction: StepDirection::Forward,
+            changed_at: None,
+            busy: false,
+            finished: Rc::new(Cell::new(0)),
+        });
+        assert_idle(vcx);
+
+        let probe = FrameProbe::start();
+        testing::click_id(vcx, "wiz-next");
+        assert_eq!(view.read_with(vcx, |v, _| v.current), 1);
+        assert!(
+            probe.requested() > 0,
+            "rolling counter + pop badge should animate"
+        );
+        settle(vcx);
+        assert_idle(vcx);
     }
 }

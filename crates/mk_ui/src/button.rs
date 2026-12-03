@@ -711,6 +711,7 @@ impl RenderOnce for Button {
             let p = if enabled {
                 roll_state.read(cx).tween.tick(window).clamp(0.0, 1.0)
             } else {
+                roll_state.update(cx, |s, _| s.tween.set(0.0));
                 0.0
             };
             let bg_from = Rgba { a: 0.0, ..c.text };
@@ -1043,6 +1044,23 @@ mod tests {
         // Move off and settle back to rest.
         vcx.simulate_mouse_move(gpui::point(px(2.0), px(2.0)), None, gpui::Modifiers::none());
         render_frame(vcx);
+        settle(vcx);
+        assert_idle(vcx);
+
+        // Press squash also works on Button::roll() and settles back to idle.
+        let rest = bounds_of(vcx, "b-roll").unwrap().size;
+        vcx.simulate_mouse_down(center, MouseButton::Left, gpui::Modifiers::none());
+        render_frame(vcx);
+        advance(PRESS_DOWN);
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0, "roll button should squash on press");
+        let squashed = bounds_of(vcx, "b-roll").unwrap().size;
+        assert!(
+            f32::from(squashed.width) < f32::from(rest.width)
+                && f32::from(squashed.height) < f32::from(rest.height)
+        );
+        vcx.simulate_mouse_up(center, MouseButton::Left, gpui::Modifiers::none());
         settle(vcx);
         assert_idle(vcx);
     }

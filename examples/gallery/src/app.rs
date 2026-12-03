@@ -12,8 +12,8 @@ use gpui::{
 };
 use mk_theme::{Mode, Theme, parse_hex, rgb};
 use mk_ui::{
-    Icon, IconButton, Pill, Placement, Popover, ScrollArea, SectionLabel, SegmentedControl,
-    Select, SwatchRow, TextField, TextFieldEvent, icon,
+    Icon, IconButton, Pill, Placement, Popover, ScrollArea, SectionLabel, SegmentedControl, Select,
+    SwatchRow, TextField, TextFieldEvent, icon,
 };
 
 use crate::i18n::Lang;

@@ -15,18 +15,18 @@
 //!   and asks for zero animation frames at rest.
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Div, ElementId, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, RenderOnce, SharedString, StyleRefinement, Styled, Window, actions,
-    canvas, div, prelude::*, px,
+    AnyElement, App, Bounds, Div, ElementId, FontWeight, IntoElement, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, RenderOnce, SharedString, StyleRefinement, Styled, Window,
+    actions, canvas, div, prelude::*, px,
 };
-use mk_theme::Theme;
+use mk_theme::{Theme, motion::ease};
 
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
-use crate::motion::{Tween, ease};
+use crate::motion::{self, Tween, elevation};
 
 type ResizeFn = Rc<dyn Fn(Vec<f32>, &mut Window, &mut App) + 'static>;
 type CollapseFn = Rc<dyn Fn(usize, bool, &mut Window, &mut App) + 'static>;
@@ -37,6 +37,13 @@ const DEFAULT_STEP_RATIO: f32 = 0.05;
 const DEFAULT_HANDLE_SIZE: f32 = 8.0;
 const DEFAULT_COLLAPSE_MS: u64 = 320;
 const COLLAPSED_EPSILON: f32 = 0.001;
+const GRIP_REST_LEN: f32 = 28.0;
+const GRIP_HOVER_LEN: f32 = 40.0;
+const GRIP_DRAG_LEN: f32 = 56.0;
+const GRIP_MORPH_DUR: Duration = Duration::from_millis(300);
+const GRIP_POP_DUR: Duration = Duration::from_millis(400);
+const BUBBLE_FADE_IN_DUR: Duration = Duration::from_millis(200);
+const BUBBLE_FADE_OUT_DUR: Duration = Duration::from_millis(180);
 
 actions!(
     mk_resizable,
@@ -178,6 +185,62 @@ pub fn clamp_pane_ratios(
     out
 }
 
+/// Adjusts `ratios[handle_ix]` by `delta_ratio` with a `0.25x` rubber-band give past `mins`/`maxs`.
+///
+/// Within `[low, high]`, behaves identically to [`clamp_pane_ratios`]. Past either limit, moves
+/// one quarter of the excess so dragging against a boundary feels elastic before springing back
+/// on release (`450 ms` `ease::SWATCH`).
+pub fn rubber_band_pane_ratios(
+    ratios: &[f32],
+    handle_ix: usize,
+    delta_ratio: f32,
+    mins: &[f32],
+    maxs: &[f32],
+) -> Vec<f32> {
+    let mut out = normalize_ratios(ratios);
+    if handle_ix + 1 >= out.len() || !delta_ratio.is_finite() {
+        return out;
+    }
+    let a = out[handle_ix];
+    let b = out[handle_ix + 1];
+    let pair = a + b;
+    let min_a = mins.get(handle_ix).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    let max_a = maxs
+        .get(handle_ix)
+        .copied()
+        .unwrap_or(1.0)
+        .clamp(min_a, 1.0);
+    let min_b = mins
+        .get(handle_ix + 1)
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let max_b = maxs
+        .get(handle_ix + 1)
+        .copied()
+        .unwrap_or(1.0)
+        .clamp(min_b, 1.0);
+
+    let low = min_a.max(pair - max_b);
+    let high = max_a.min(pair - min_b);
+    let raw_a = a + delta_ratio;
+    let next_a = if low <= high {
+        if raw_a < low {
+            (low + (raw_a - low) * 0.25).clamp(0.0, pair)
+        } else if raw_a > high {
+            (high + (raw_a - high) * 0.25).clamp(0.0, pair)
+        } else {
+            raw_a
+        }
+    } else {
+        ((low + high) * 0.5).clamp(0.0, pair)
+    };
+    let next_b = (pair - next_a).max(0.0);
+    out[handle_ix] = next_a;
+    out[handle_ix + 1] = next_b;
+    out
+}
+
 fn fit_ratios(ratios: &[f32], count: usize) -> Vec<f32> {
     if count == 0 {
         return Vec::new();
@@ -297,6 +360,9 @@ struct DragState {
     origin_px: f32,
     start_ratios: Vec<f32>,
     available_px: f32,
+    moved: bool,
+    pointer_local: (f32, f32),
+    last_clamped: Vec<f32>,
 }
 
 struct PaneMotion {
@@ -307,7 +373,19 @@ struct PaneMotion {
 struct ResizableState {
     drag: Option<DragState>,
     available_px: f32,
+    root_bounds: Option<Bounds<Pixels>>,
     panes: Vec<PaneMotion>,
+    initial_ratios: Option<Vec<f32>>,
+    rubber_ratios: Option<Vec<f32>>,
+    ratio_from: Vec<f32>,
+    ratio_to: Vec<f32>,
+    ratio_tween: Tween<f32>,
+    bubble_alpha: Tween<f32>,
+    last_bubble_handle: usize,
+    last_bubble_pos: (f32, f32),
+    hovered_handles: Vec<bool>,
+    grip_lengths: Vec<Tween<f32>>,
+    grip_pop_at: Option<(usize, Instant)>,
 }
 
 /// Multi-pane resizable container with interactive splitters and animated collapse.
@@ -458,9 +536,12 @@ fn build_handle(
     step_ratio: f32,
     focusable: bool,
     is_dragging: bool,
+    grip_long: f32,
     pair_collapsed: bool,
     collapse_target: Option<(usize, bool)>,
     base_ratios: &[f32],
+    initial_ratios: &[f32],
+    collapsed_flags: &[bool],
     mins: &[f32],
     maxs: &[f32],
     state_entity: &gpui::Entity<ResizableState>,
@@ -480,7 +561,6 @@ fn build_handle(
     let line_color = if active { c.accent } else { c.outline_soft };
     let grip_color = if active { c.accent } else { c.outline };
     let line_thickness = if active { 2.0 } else { 1.0 };
-    let grip_long = if is_dragging { 32.0 } else { 24.0 };
     let grip_short = 4.0_f32.min((hs - 2.0).max(2.0));
 
     let line = if is_horizontal {
@@ -509,16 +589,17 @@ fn build_handle(
             .h(px(grip_long))
             .rounded_full()
             .bg(grip_color)
-            .group_hover(group_name.clone(), move |s| s.bg(c.accent).h(px(30.0)))
+            .group_hover(group_name.clone(), move |s| s.bg(c.accent))
     } else {
         div()
             .w(px(grip_long))
             .h(px(grip_short))
             .rounded_full()
             .bg(grip_color)
-            .group_hover(group_name.clone(), move |s| s.bg(c.accent).w(px(30.0)))
+            .group_hover(group_name.clone(), move |s| s.bg(c.accent))
     };
 
+    let st_hover = state_entity.clone();
     let mut el = div()
         .id(handle_id.clone())
         .group(group_name)
@@ -533,6 +614,21 @@ fn build_handle(
         })
         .when(!is_horizontal, |d| {
             d.h(handle_size).w_full().cursor_row_resize()
+        })
+        .on_hover(move |inside, window, cx| {
+            let changed = st_hover.update(cx, |s, _| {
+                if let Some(slot) = s.hovered_handles.get_mut(handle_ix)
+                    && *slot != *inside
+                {
+                    *slot = *inside;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                window.refresh();
+            }
         })
         .child(line)
         .child(grip);
@@ -589,11 +685,39 @@ fn build_handle(
 
     let st_down = state_entity.clone();
     let start_ratios = base_ratios.to_vec();
+    let reset_target = initial_ratios.to_vec();
+    let collapsed_snap = collapsed_flags.to_vec();
+    let on_resize_dbl = on_resize.cloned();
     let on_col_dbl = on_collapse.cloned();
     el = el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
         if ev.click_count >= 2 {
-            if let (Some((target_ix, next_collapsed)), Some(cb)) = (collapse_target, &on_col_dbl) {
-                cb(target_ix, next_collapsed, window, cx);
+            let needs_uncollapse = collapsed_snap.iter().any(|&c| c);
+            if needs_uncollapse && let Some(cb) = &on_col_dbl {
+                for (ix, &c) in collapsed_snap.iter().enumerate() {
+                    if c {
+                        cb(ix, false, window, cx);
+                    }
+                }
+            }
+            if ratios_differ(&start_ratios, &reset_target) || needs_uncollapse {
+                st_down.update(cx, |s, _| {
+                    s.drag = None;
+                    s.rubber_ratios = None;
+                    s.bubble_alpha.set(0.0);
+                    if !motion::reduced_motion() && ratios_differ(&start_ratios, &reset_target) {
+                        s.ratio_from = start_ratios.clone();
+                        s.ratio_to = reset_target.clone();
+                        s.ratio_tween.set(0.0);
+                        s.ratio_tween
+                            .to(1.0, motion::duration::BASE, ease::SIGNATURE);
+                    } else {
+                        s.ratio_tween.set(1.0);
+                    }
+                });
+                if let Some(cb) = &on_resize_dbl {
+                    cb(reset_target.clone(), window, cx);
+                }
+                window.refresh();
             }
             return;
         }
@@ -607,11 +731,25 @@ fn build_handle(
         };
         st_down.update(cx, |s, _| {
             if s.available_px > 0.0 {
+                let local = s
+                    .root_bounds
+                    .map(|b| {
+                        (
+                            f32::from(ev.position.x - b.origin.x),
+                            f32::from(ev.position.y - b.origin.y),
+                        )
+                    })
+                    .unwrap_or((0.0, 0.0));
+                s.ratio_tween.set(1.0);
+                s.rubber_ratios = None;
                 s.drag = Some(DragState {
                     handle_ix,
                     origin_px,
                     start_ratios: start_ratios.clone(),
                     available_px: s.available_px,
+                    moved: false,
+                    pointer_local: local,
+                    last_clamped: start_ratios.clone(),
                 });
             }
         });
@@ -647,10 +785,40 @@ impl RenderOnce for Resizable {
         let state_entity = window.use_keyed_state(state_key, cx, |_, _| ResizableState {
             drag: None,
             available_px: 0.0,
+            root_bounds: None,
             panes: Vec::new(),
+            initial_ratios: None,
+            rubber_ratios: None,
+            ratio_from: Vec::new(),
+            ratio_to: Vec::new(),
+            ratio_tween: Tween::new(1.0),
+            bubble_alpha: Tween::new(0.0),
+            last_bubble_handle: 0,
+            last_bubble_pos: (0.0, 0.0),
+            hovered_handles: Vec::new(),
+            grip_lengths: Vec::new(),
+            grip_pop_at: None,
         });
 
-        let (open_factors, active_drag_handle, available_px) = state_entity.update(cx, |st, _| {
+        let handle_count = n.saturating_sub(1);
+        let at = motion::now();
+
+        let (
+            open_factors,
+            visual_ratios,
+            initial_ratios,
+            active_drag_handle,
+            available_px,
+            root_bounds,
+            bubble_alpha,
+            bubble_handle,
+            bubble_pos,
+            grip_lengths,
+        ) = state_entity.update(cx, |st, _| {
+            if st.initial_ratios.as_ref().is_none_or(|r| r.len() != n) {
+                st.initial_ratios = Some(base_ratios.clone());
+            }
+
             if st.panes.len() < n {
                 for c in collapsed.iter().skip(st.panes.len()) {
                     st.panes.push(PaneMotion {
@@ -660,6 +828,14 @@ impl RenderOnce for Resizable {
                 }
             }
             st.panes.truncate(n);
+
+            if st.hovered_handles.len() != handle_count {
+                st.hovered_handles.resize(handle_count, false);
+            }
+            if st.grip_lengths.len() != handle_count {
+                st.grip_lengths
+                    .resize(handle_count, Tween::new(GRIP_REST_LEN));
+            }
 
             let mut factors = Vec::with_capacity(n);
             for (pm, &c) in st.panes.iter_mut().zip(collapsed.iter()) {
@@ -673,15 +849,89 @@ impl RenderOnce for Resizable {
                 }
                 factors.push(pm.open_tween.tick(window));
             }
+
+            let ratio_k = st.ratio_tween.tick(window);
+            let visual_ratios = if let Some(rubber) = &st.rubber_ratios
+                && rubber.len() == n
+            {
+                rubber.clone()
+            } else if st.ratio_tween.is_running()
+                && st.ratio_from.len() == n
+                && st.ratio_to.len() == n
+            {
+                st.ratio_from
+                    .iter()
+                    .zip(st.ratio_to.iter())
+                    .map(|(&a, &b)| (a + (b - a) * ratio_k).clamp(0.0, 1.0))
+                    .collect()
+            } else {
+                base_ratios.clone()
+            };
+
+            let active_drag_handle = st.drag.as_ref().map(|d| d.handle_ix);
+            let drag_moved = st.drag.as_ref().is_some_and(|d| d.moved);
+            if drag_moved {
+                st.bubble_alpha.to(1.0, BUBBLE_FADE_IN_DUR, ease::FLOW);
+                if let Some(d) = &st.drag {
+                    st.last_bubble_handle = d.handle_ix;
+                    st.last_bubble_pos = d.pointer_local;
+                }
+            } else {
+                st.bubble_alpha.to(0.0, BUBBLE_FADE_OUT_DUR, ease::FLOW);
+            }
+            let bubble_alpha = st.bubble_alpha.tick(window).clamp(0.0, 1.0);
+
+            if let Some((pop_ix, pop_t0)) = st.grip_pop_at {
+                if motion::reduced_motion() || at.saturating_duration_since(pop_t0) >= GRIP_POP_DUR
+                {
+                    st.grip_pop_at = None;
+                } else {
+                    let _ = pop_ix;
+                }
+            }
+
+            let mut grip_lens = Vec::with_capacity(handle_count);
+            for ix in 0..handle_count {
+                let target_len = if active_drag_handle == Some(ix) {
+                    GRIP_DRAG_LEN
+                } else if st.hovered_handles[ix] {
+                    GRIP_HOVER_LEN
+                } else {
+                    GRIP_REST_LEN
+                };
+                st.grip_lengths[ix].to(target_len, GRIP_MORPH_DUR, ease::SWATCH);
+                let mut len = st.grip_lengths[ix].tick(window).max(12.0);
+                if !motion::reduced_motion()
+                    && let Some((pop_ix, pop_t0)) = st.grip_pop_at
+                    && pop_ix == ix
+                {
+                    let p = motion::progress(pop_t0, GRIP_POP_DUR, at);
+                    if p < 1.0 {
+                        motion::request_frame(window);
+                        let s = 1.25 - 0.25 * ease::POP.solve(p);
+                        len *= s.max(0.8);
+                    }
+                }
+                grip_lens.push(len);
+            }
+
             (
                 factors,
-                st.drag.as_ref().map(|d| d.handle_ix),
+                visual_ratios,
+                st.initial_ratios
+                    .clone()
+                    .unwrap_or_else(|| base_ratios.clone()),
+                active_drag_handle,
                 st.available_px,
+                st.root_bounds,
+                bubble_alpha,
+                st.last_bubble_handle,
+                st.last_bubble_pos,
+                grip_lens,
             )
         });
 
-        let eff = effective_ratios(&base_ratios, &open_factors);
-        let handle_count = n.saturating_sub(1);
+        let eff = effective_ratios(&visual_ratios, &open_factors);
         let total_handles_px = f32::from(self.handle_size) * (handle_count as f32);
 
         let st_measure = state_entity.clone();
@@ -700,6 +950,7 @@ impl RenderOnce for Resizable {
                 let avail = (axis - total_handles_px).max(1.0);
                 st_measure.update(cx, |s, _| {
                     s.available_px = avail;
+                    s.root_bounds = Some(bounds);
                 });
             },
             move |_, (), window, _| {
@@ -723,7 +974,8 @@ impl RenderOnce for Resizable {
                     } else {
                         f32::from(ev.position.y)
                     };
-                    let delta_ratio = (pos - drag.origin_px) / drag.available_px;
+                    let delta_px = pos - drag.origin_px;
+                    let delta_ratio = delta_px / drag.available_px;
                     let next = clamp_pane_ratios(
                         &drag.start_ratios,
                         drag.handle_ix,
@@ -731,14 +983,61 @@ impl RenderOnce for Resizable {
                         &mins_move,
                         &maxs_move,
                     );
+                    let rubber = rubber_band_pane_ratios(
+                        &drag.start_ratios,
+                        drag.handle_ix,
+                        delta_ratio,
+                        &mins_move,
+                        &maxs_move,
+                    );
+                    let moved_now = drag.moved || delta_px.abs() > 1.5;
+                    st_move.update(cx, |s, _| {
+                        let local = s
+                            .root_bounds
+                            .map(|b| {
+                                (
+                                    f32::from(ev.position.x - b.origin.x),
+                                    f32::from(ev.position.y - b.origin.y),
+                                )
+                            })
+                            .unwrap_or((0.0, 0.0));
+                        if let Some(d) = &mut s.drag {
+                            d.moved = moved_now;
+                            d.pointer_local = local;
+                            d.last_clamped = next.clone();
+                        }
+                        if !motion::reduced_motion() && ratios_differ(&rubber, &next) {
+                            s.rubber_ratios = Some(rubber);
+                        } else {
+                            s.rubber_ratios = None;
+                        }
+                    });
                     if let Some(f) = &on_resize_move {
                         f(next, window, cx);
                     }
+                    window.refresh();
                 });
                 let st_up = st_events;
                 window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                     if phase == gpui::DispatchPhase::Capture && ev.button == MouseButton::Left {
-                        let was_dragging = st_up.update(cx, |s, _| s.drag.take().is_some());
+                        let was_dragging = st_up.update(cx, |s, _| {
+                            let Some(drag) = s.drag.take() else {
+                                return false;
+                            };
+                            if let Some(rubber) = s.rubber_ratios.take()
+                                && !motion::reduced_motion()
+                                && ratios_differ(&rubber, &drag.last_clamped)
+                            {
+                                s.ratio_from = rubber;
+                                s.ratio_to = drag.last_clamped;
+                                s.ratio_tween.set(0.0);
+                                s.ratio_tween.to(1.0, motion::duration::BASE, ease::SWATCH);
+                            }
+                            if drag.moved && !motion::reduced_motion() {
+                                s.grip_pop_at = Some((drag.handle_ix, motion::now()));
+                            }
+                            true
+                        });
                         if was_dragging {
                             window.refresh();
                         }
@@ -815,9 +1114,12 @@ impl RenderOnce for Resizable {
                     self.step_ratio,
                     self.focusable,
                     active_drag_handle == Some(i),
+                    grip_lengths.get(i).copied().unwrap_or(GRIP_REST_LEN),
                     pair_collapsed,
                     collapse_target,
                     &base_ratios,
+                    &initial_ratios,
+                    &collapsed,
                     &mins,
                     &maxs,
                     &state_entity,
@@ -830,6 +1132,52 @@ impl RenderOnce for Resizable {
             }
         }
 
+        let bubble_el = (bubble_alpha > 0.01 && bubble_handle + 1 < eff.len()).then(|| {
+            let pct_a = (eff[bubble_handle] * 100.0).round() as i32;
+            let pct_b = (eff[bubble_handle + 1] * 100.0).round() as i32;
+            let label = SharedString::from(format!("{pct_a} % · {pct_b} %"));
+            let hs = f32::from(self.handle_size);
+            let before_share: f32 = eff[..=bubble_handle].iter().sum();
+            let handle_center =
+                before_share * available_px + (bubble_handle as f32) * hs + hs * 0.5;
+            let (root_w, root_h) = root_bounds
+                .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
+                .unwrap_or((available_px, available_px));
+            let est_w = 88.0_f32;
+            let est_h = 24.0_f32;
+            let (bx, by) = if is_horizontal {
+                let x = (handle_center - est_w * 0.5).clamp(4.0, (root_w - est_w - 4.0).max(4.0));
+                let y = (bubble_pos.1 - est_h * 0.5).clamp(4.0, (root_h - est_h - 4.0).max(4.0));
+                (x, y)
+            } else {
+                let x = (bubble_pos.0 - est_w * 0.5).clamp(4.0, (root_w - est_w - 4.0).max(4.0));
+                let y = (handle_center - est_h * 0.5).clamp(4.0, (root_h - est_h - 4.0).max(4.0));
+                (x, y)
+            };
+            let c = self.theme.colors;
+            let ty = self.theme.typography;
+            let bubble_sel = format!("{root_id_str}-resize-bubble");
+            div()
+                .id(ElementId::from(SharedString::from(bubble_sel.clone())))
+                .debug_selector(move || bubble_sel)
+                .absolute()
+                .left(px(bx))
+                .top(px(by))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(c.text)
+                .text_color(c.surface_1)
+                .font_family(ty.ui_family)
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .shadow(elevation::shadow_soft(&self.theme))
+                .opacity(bubble_alpha)
+                .child(label)
+        });
+
         let root = self
             .base
             .relative()
@@ -837,6 +1185,7 @@ impl RenderOnce for Resizable {
             .when(is_horizontal, |d| d.flex_row())
             .when(!is_horizontal, |d| d.flex_col())
             .children(children)
+            .when_some(bubble_el, |d, b| d.child(b))
             .child(probe_canvas);
 
         layout_probe::mark(root, BoxKind::Region, root_id_str, false)
@@ -859,7 +1208,9 @@ mod tests {
     use super::*;
     use crate::layout_audit::{audit_scene, check_texts, measure};
     use crate::layout_probe::{BoxKind, mark};
-    use crate::motion::testing::{assert_idle, freeze_clock, reduced_motion_override, settle};
+    use crate::motion::testing::{
+        advance, assert_idle, freeze_clock, reduced_motion_override, render_frame, settle,
+    };
     use crate::testing;
 
     #[test]
@@ -1078,6 +1429,72 @@ mod tests {
             click_count: 1,
         });
         vcx.run_until_parked();
+        settle(vcx);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn rubber_band_bubble_and_double_click_reset_animate_and_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let last_ratios = Rc::new(RefCell::new(Vec::new()));
+        let last_collapse = Rc::new(Cell::new(None));
+        let (view, vcx) = testing::open_window(cx, |_, _| ResizableHost {
+            direction: SplitDirection::Horizontal,
+            ratios: vec![0.35, 0.65],
+            collapsed0: false,
+            collapsible0: true,
+            last_ratios: last_ratios.clone(),
+            last_collapse: last_collapse.clone(),
+        });
+        assert_idle(vcx);
+
+        let hb = testing::bounds_of(vcx, "rs-test-handle-0").expect("handle bounds");
+        let start = hb.center();
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: start,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        // Drag far right past max_ratio (0.85) -> triggers rubber band + percentage bubble.
+        vcx.simulate_event(MouseMoveEvent {
+            position: point(start.x + px(420.0), start.y),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        });
+        advance(Duration::from_millis(60));
+        render_frame(vcx);
+        assert!(
+            testing::bounds_of(vcx, "rs-test-resize-bubble").is_some(),
+            "percentage bubble should be visible during drag"
+        );
+        // Release -> springs back to 0.85 / 0.15 over 450 ms SWATCH and fades bubble.
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(start.x + px(420.0), start.y),
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        });
+        settle(vcx);
+        assert_idle(vcx);
+        let r = last_ratios.borrow().clone();
+        assert!((r[0] - 0.85).abs() < 1e-5);
+
+        // Double-click divider -> smoothly returns to initial [0.35, 0.65] over 450 ms SIGNATURE.
+        let hb2 = testing::bounds_of(vcx, "rs-test-handle-0").expect("handle bounds");
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: hb2.center(),
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        let after_dbl = view.read_with(vcx, |h, _| h.ratios.clone());
+        assert!((after_dbl[0] - 0.35).abs() < 1e-5);
+        settle(vcx);
         assert_idle(vcx);
     }
 

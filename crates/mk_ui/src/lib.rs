@@ -21,8 +21,9 @@
 //! | Inputs | [`TextField`] / [`TextArea`] (entity, IME, clipboard, undo/redo, [`FieldSize`]), [`Field`], [`Select`], [`Checkbox`], [`RadioGroup`], [`RadioCards`] ([`RadioCard`]), [`NumberStepper`], [`UndoHistory`] / [`History`] |
 //! | Icons | re-exported from [`mk_icons`]: [`Icon`] (+ [`Rotation`]), [`IconSet`], [`icon`], [`icon_in`], [`icon_rotated`], [`icon_rotated_in`], [`icon_set`], [`set_icon_set`], plus [`AnimatedCheck`] |
 //! | Feedback | [`DitherMeter`], [`Progress`] ([`ProgressKind`], [`ProgressTone`]), [`Skeleton`] ([`SkeletonKind`], [`SkeletonAnimation`]), [`SaveStatus`] ([`SavePhase`]), [`AsyncState`] ([`AsyncPhase`]), [`FadeIn`], [`Spinner`], [`StatusGlyph`], [`StatusDot`], [`StatusPill`], [`StatusTone`], [`NotificationBell`], [`Tooltip`] ([`TooltipWrap`], [`TooltipTimer`]), [`Toaster`] / [`Toast`], [`ToastManager`] |
-//! | Data | [`TreeView`] ([`TreeNode`], [`FlatTreeRow`], [`CheckState`]), [`FileExplorer`] ([`FileEntry`], [`FileViewMode`]), [`JsonViewer`] ([`JsonValue`], [`parse_json`]), [`CodeBlock`], [`Timeline`] ([`TimelineItem`], [`TimelineTone`]), [`ActivityFeed`] ([`ActivityItem`]), [`Heatmap`] ([`HeatmapDay`], [`HeatmapPalette`]), [`Sparkline`], [`StatCard`] ([`TrendDirection`]) |
-//! | Settings | [`SettingRow`], [`SegmentedControl`], [`Tabs`] ([`TabItem`], [`TabsVariant`]), [`Toggle`], [`Slider`], [`RangeSlider`], [`SwatchRow`] |
+//! | Data | [`TreeView`] ([`TreeNode`], [`FlatTreeRow`], [`CheckState`]), [`FileExplorer`] ([`FileEntry`], [`FileViewMode`], [`FileSortKey`], [`FileSortDir`], [`FileChange`]), [`JsonViewer`] ([`JsonValue`], [`parse_json`]), [`CodeBlock`], [`Timeline`] ([`TimelineItem`], [`TimelineTone`]), [`ActivityFeed`] ([`ActivityItem`]), [`Heatmap`] ([`HeatmapDay`], [`HeatmapPalette`]), [`Sparkline`], [`StatCard`] ([`TrendDirection`]), [`Chart`] ([`ChartKind`], [`ChartSeries`]), [`ChartTooltip`] ([`ChartTooltipEntry`]), [`RadialMeter`] ([`RadialRing`]) |
+//! | Color | [`ThemePicker`], [`ColorPicker`], [`ColorArea`], [`ColorSlider`] ([`ColorChannel`]), [`ColorField`] ([`SwatchSide`]), [`SwatchRow`], [`color_math`] ([`Hsva`], [`ColorFormat`], [`parse_color`], [`format_color`]) |
+//! | Settings | [`SettingRow`], [`SegmentedControl`], [`Tabs`] ([`TabItem`], [`TabsVariant`]), [`Toggle`], [`Slider`], [`RangeSlider`] |
 //! | Overlays | [`Popover`], [`Positioned`] ([`positioner`]), [`Menu`], [`ContextMenu`], [`Dialog`], [`Drawer`], [`CommandPalette`] ([`CommandItem`], [`CommandGroup`], [`fuzzy_match`]) |
 //! | Text | [`SelectableText`] + [`SelectionGroup`] (drag, word and paragraph selection, `Ctrl+C`, `Ctrl+A`, links) |
 //! | Lists | [`VirtualList`], [`ListRow`], [`RadioRow`], [`FocusCard`], [`EmptyState`], [`DropZone`] |
@@ -60,9 +61,16 @@ pub mod animated_check;
 pub mod async_state;
 pub mod breadcrumb;
 mod button;
+pub mod chart;
+pub mod chart_tooltip;
 mod checkbox;
 mod chip;
 pub mod code_block;
+pub mod color_area;
+pub mod color_field;
+pub mod color_math;
+pub mod color_picker;
+pub mod color_slider;
 pub mod command_palette;
 pub mod context_menu;
 pub mod copy_button;
@@ -93,6 +101,7 @@ mod pill;
 mod popover;
 pub mod positioner;
 pub mod progress;
+pub mod radial_meter;
 pub mod resizable;
 mod rows;
 pub mod save_status;
@@ -113,6 +122,7 @@ mod surface;
 mod swatch;
 mod tabs;
 pub mod text_field;
+pub mod theme_picker;
 pub mod timeline;
 pub mod toast;
 pub mod toast_manager;
@@ -152,14 +162,34 @@ mod tests;
 mod text_layout_tests;
 
 pub use action_button::{ActionButton, ActionSize};
-pub use activity_feed::{ActivityFeed, ActivityItem, group_activities_by_day};
+pub use activity_feed::{
+    ACTIVITY_LIVE_HIGHLIGHT_DURATION, ActivityFeed, ActivityItem, activity_live_highlight_at,
+    actor_avatar_color, actor_avatar_ink, actor_initials, group_activities_by_day,
+};
 pub use animated_check::{ANIMATED_CHECK_DURATION, AnimatedCheck, animated_check_done_at};
 pub use async_state::{ASYNC_TRANSITION_DURATION, AsyncPhase, AsyncState, async_transition_at};
 pub use breadcrumb::{Breadcrumb, BreadcrumbItem, BreadcrumbSlot, collapse_breadcrumb_indices};
 pub use button::{Button, ButtonKind, ButtonSize, ButtonVariant, GhostButton, IconButton};
+pub use chart::{
+    CHART_ENTER_DURATION, Chart, ChartDomain, ChartKind, ChartSeries, chart_series_color,
+    compute_chart_domain, contiguous_runs, nearest_point_index, value_to_y, x_of_index,
+};
+pub use chart_tooltip::{
+    CHART_TOOLTIP_POP_DURATION, ChartTooltip, ChartTooltipEntry, DeltaTrend, compute_delta_pct,
+    compute_share_pct, default_format_value, format_delta,
+};
 pub use checkbox::{Checkbox, RadioCard, RadioCards, RadioGroup};
 pub use chip::{Chip, ChipKind};
 pub use code_block::CodeBlock;
+pub use color_area::ColorArea;
+pub use color_field::{ColorField, SwatchSide};
+pub use color_math::{
+    ColorFormat, Hsva, composite_over, contrast_ratio, contrasting_text, contrasting_text_on,
+    format_color, hsla_to_rgba, hsva_to_rgba, parse_color, relative_luminance, rgba_to_hsla,
+    rgba_to_hsva, same_color_8bit,
+};
+pub use color_picker::{ColorPicker, DEFAULT_SWATCHES, default_swatches};
+pub use color_slider::{ColorChannel, ColorSlider};
 pub use command_palette::{
     CommandCancel as CommandPaletteCancel, CommandGroup, CommandItem, CommandPalette, FuzzyMatch,
     fuzzy_match,
@@ -173,10 +203,16 @@ pub use disclosure::{
 };
 pub use drawer::{Cancel as DrawerCancel, Drawer, DrawerSide, DrawerSize};
 pub use drop_zone::{DropZone, debug_forced as drop_debug_forced};
-pub use empty_state::EmptyState;
+pub use empty_state::{EMPTY_STATE_STAGGER, EmptyState};
 pub use fade_in::{FadeIn, fade_in_done_at};
 pub use field::Field;
-pub use file_explorer::{FileEntry, FileExplorer, FileViewMode, file_entries_to_tree};
+pub use file_explorer::{
+    FileChange, FileEntry, FileExplorer, FileFamily, FileSortDir, FileSortKey, FileViewMode,
+    create_folder_in, delete_entries_in, entry_highlight_at, file_dirs_to_tree,
+    file_entries_to_tree, file_extension, file_family, folder_transition_at, is_file_name_taken,
+    item_press_at, move_entries_to, rename_entry_in, sort_file_entries, unique_file_name,
+    view_switch_item_at,
+};
 pub use focus::{FocusNext, FocusPrev, InputModality, debug_force_focus_ring, input_modality};
 pub use heatmap::{Heatmap, HeatmapDay, HeatmapPalette, heatmap_level, heatmap_level_color};
 pub use json_viewer::{JsonParseError, JsonValue, JsonViewer, json_to_tree, parse_json};
@@ -209,11 +245,16 @@ pub use positioner::{
     effective_viewport, resolve_position, resolve_side, side_origin,
 };
 pub use progress::{
-    PROGRESS_INDETERMINATE_PERIOD_MS, Progress, ProgressKind, ProgressTone,
-    progress_indeterminate_bar_at, progress_indeterminate_ring_at,
+    PROGRESS_INDETERMINATE_PERIOD_MS, PROGRESS_VALUE_DURATION, Progress, ProgressKind,
+    ProgressTone, progress_indeterminate_bar_at, progress_indeterminate_ring_at,
+};
+pub use radial_meter::{
+    RADIAL_SWEEP_DURATION, RadialLegendPlacement, RadialMeter, RadialRing, radial_ring_radii,
+    radial_start_angle,
 };
 pub use resizable::{
     Resizable, ResizablePane, SplitDirection, clamp_pane_ratios, normalize_ratios,
+    rubber_band_pane_ratios,
 };
 pub use rows::{FocusCard, RADIO_CONTEXT, RADIO_ROLE, RadioNext, RadioPrev, RadioRow};
 pub use save_status::{SavePhase, SaveStatus};
@@ -235,7 +276,9 @@ pub use skeleton::{
     SKELETON_SHIMMER_PERIOD_MS, Skeleton, SkeletonAnimation, SkeletonKind, skeleton_shimmer_at,
 };
 pub use slider::{RangeSlider, Slider};
-pub use sparkline::{SPARKLINE_DRAW_DURATION, Sparkline, sparkline_points};
+pub use sparkline::{
+    SPARKLINE_DOT_POP_DURATION, SPARKLINE_DRAW_DURATION, Sparkline, sparkline_points,
+};
 pub use split_view::SplitView;
 pub use stat_card::{StatCard, TrendDirection};
 pub use status::{STATUS_PULSE_PERIOD_MS, StatusDot, StatusPill, StatusTone, status_pulse_at};
@@ -250,8 +293,11 @@ pub use text_field::{
     EnterMode, FieldSize, Nav, TextArea, TextBuf, TextChange, TextField, TextFieldAlt,
     TextFieldEvent,
 };
+pub use theme_picker::{RADIUS_HOVER, ThemePicker};
 pub use timeline::{
-    TIMELINE_DRAW_DURATION, Timeline, TimelineItem, TimelineTone, timeline_line_progress_at,
+    TIMELINE_DRAW_DURATION, TIMELINE_HIGHLIGHT_DURATION, TIMELINE_POP_DURATION, Timeline,
+    TimelineItem, TimelineTone, timeline_highlight_alpha_at, timeline_line_progress_at,
+    timeline_node_pop_scale_at, timeline_pulse_at, timeline_reached_index,
 };
 pub use toast::{Toast, ToastAction, ToastPlacement, ToastTone, Toaster};
 pub use toast_manager::{ToastConfig, ToastEntry, ToastManager, ToastPhase};
