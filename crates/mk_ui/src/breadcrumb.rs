@@ -545,7 +545,10 @@ impl RenderOnce for Breadcrumb {
                         .items_center()
                         .gap(px(4.0))
                         .when(is_last_slot, |d| {
-                            d.min_w(px(0.0)).max_w_full().flex_shrink().overflow_hidden()
+                            d.min_w(px(0.0))
+                                .max_w_full()
+                                .flex_shrink()
+                                .overflow_hidden()
                         })
                         .when(!is_last_slot, |d| d.flex_none())
                         .child(div().flex_none().opacity(0.6).child(icon(
@@ -557,7 +560,12 @@ impl RenderOnce for Breadcrumb {
                         .into_any_element()
                 };
 
-                reflow_item(&reflow, slot_key, enter_rank, slot_el)
+                let reflowed = reflow_item(&reflow, slot_key, enter_rank, slot_el);
+                if is_last_slot {
+                    reflowed.shrink()
+                } else {
+                    reflowed.flex_none()
+                }
             })
             .collect();
 
@@ -910,10 +918,7 @@ mod tests {
         {
             let _r = reduced_motion_override(true);
             let (view, vcx) = testing::open_window(cx, |_, _| DynamicBreadcrumbHost {
-                items: vec![
-                    BreadcrumbItem::new("Inicio"),
-                    BreadcrumbItem::new("Crates"),
-                ],
+                items: vec![BreadcrumbItem::new("Inicio"), BreadcrumbItem::new("Crates")],
             });
             view.update(vcx, |h, cx| {
                 h.items.push(BreadcrumbItem::new("Nuevo"));
@@ -933,7 +938,9 @@ mod tests {
             items: vec![
                 BreadcrumbItem::new("Inicio"),
                 BreadcrumbItem::new("Componentes"),
-                BreadcrumbItem::new("NombreDeArchivoMuyLargoParaTruncarConElipsisEnContenedorEstrecho"),
+                BreadcrumbItem::new(
+                    "NombreDeArchivoMuyLargoParaTruncarConElipsisEnContenedorEstrecho",
+                ),
             ],
         });
         let frame = measure(vcx, 360.0, 180.0);

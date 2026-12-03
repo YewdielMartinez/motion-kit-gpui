@@ -315,8 +315,12 @@ impl DialogState {
                 self.prev_focus = current;
             }
             window.focus(&self.focus);
-            self.backdrop
-                .to_at(1.0, motion::DIALOG_CLOSE_DURATION, motion::ease::SIGNATURE, at);
+            self.backdrop.to_at(
+                1.0,
+                motion::DIALOG_CLOSE_DURATION,
+                motion::ease::SIGNATURE,
+                at,
+            );
             match variant {
                 DialogVariant::Morph => self.morph.open_at(at),
                 DialogVariant::Sheet => {
@@ -396,6 +400,7 @@ fn trap_focus(dialog_focus: &FocusHandle, forward: bool, window: &mut Window, cx
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)]
 enum SurfaceMotion {
     Morph {
         state: Morph,
@@ -479,109 +484,109 @@ impl Element for DialogSurfaceElement {
         let child_bounds = window.layout_bounds(layout.child_layout);
         let vp = window.viewport_size();
 
-        let (rect, radii, delta, surface_alpha, shadow_alpha, face_color, face_alpha) =
-            match self.motion {
-                SurfaceMotion::Morph {
-                    state,
-                    origin,
+        let (rect, radii, delta, surface_alpha, shadow_alpha, face_color, face_alpha) = match self
+            .motion
+        {
+            SurfaceMotion::Morph {
+                state,
+                origin,
+                origin_color,
+                origin_radius,
+                final_radius,
+            } => {
+                let final_x = ((vp.width - child_bounds.size.width) * 0.5).max(px(0.0));
+                let final_y = ((vp.height - child_bounds.size.height) * 0.5).max(px(0.0));
+                let final_bounds = Bounds::new(point(final_x, final_y), child_bounds.size);
+
+                let frame = state.surface_tick(window, origin, final_bounds);
+                let _ = &self.state_entity;
+
+                let (rect, progress, face_opacity, surface_opacity) = match frame {
+                    Some(f) => (f.rect, f.progress, f.face_opacity, f.surface_opacity),
+                    None => (origin.unwrap_or(final_bounds), 0.0, 0.0, 0.0),
+                };
+                let start_r = match origin {
+                    Some(orig) => origin_radius
+                        .unwrap_or_else(|| (f32::from(orig.size.height) * 0.5).min(final_radius)),
+                    None => origin_radius.unwrap_or(final_radius),
+                };
+                let r = motion::lerp(start_r, final_radius, progress).max(0.0);
+                let radii = Corners::all(px(r)).clamp_radii_for_quad_size(rect.size);
+
+                // `shapeOf` alignment: anchor the child's clamped opener region to `rect` so
+                // corners near the trigger grow outward instead of pulling the header off-clip.
+                let content_origin = match origin {
+                    Some(orig) => {
+                        let cw = orig.size.width.min(final_bounds.size.width);
+                        let ch = orig.size.height.min(final_bounds.size.height);
+                        let clamped_left = (orig.origin.x - final_bounds.origin.x)
+                            .clamp(px(0.0), (final_bounds.size.width - cw).max(px(0.0)));
+                        let clamped_top = (orig.origin.y - final_bounds.origin.y)
+                            .clamp(px(0.0), (final_bounds.size.height - ch).max(px(0.0)));
+                        let t_inv = (1.0 - progress).max(0.0);
+                        point(
+                            rect.origin.x + ((orig.size.width - cw) * 0.5 - clamped_left) * t_inv,
+                            rect.origin.y + ((orig.size.height - ch) * 0.5 - clamped_top) * t_inv,
+                        )
+                    }
+                    None => {
+                        let c = rect.center();
+                        point(
+                            c.x - child_bounds.size.width * 0.5,
+                            c.y - child_bounds.size.height * 0.5,
+                        )
+                    }
+                };
+                let delta = content_origin - child_bounds.origin;
+                let delta = point(delta.x.round(), delta.y.round());
+                let shadow_alpha = (progress * surface_opacity).clamp(0.0, 1.0);
+                let face_alpha = if origin_color.is_some() {
+                    (face_opacity * surface_opacity).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (
+                    rect,
+                    radii,
+                    delta,
+                    surface_opacity,
+                    shadow_alpha,
                     origin_color,
-                    origin_radius,
-                    final_radius,
-                } => {
-                    let final_x = ((vp.width - child_bounds.size.width) * 0.5).max(px(0.0));
-                    let final_y = ((vp.height - child_bounds.size.height) * 0.5).max(px(0.0));
-                    let final_bounds = Bounds::new(point(final_x, final_y), child_bounds.size);
-
-                    let frame = state.surface_tick(window, origin, final_bounds);
-                    let _ = &self.state_entity;
-
-                    let (rect, progress, face_opacity, surface_opacity) = match frame {
-                        Some(f) => (f.rect, f.progress, f.face_opacity, f.surface_opacity),
-                        None => (origin.unwrap_or(final_bounds), 0.0, 0.0, 0.0),
-                    };
-                    let start_r = match origin {
-                        Some(orig) => origin_radius
-                            .unwrap_or_else(|| (f32::from(orig.size.height) * 0.5).min(final_radius)),
-                        None => origin_radius.unwrap_or(final_radius),
-                    };
-                    let r = motion::lerp(start_r, final_radius, progress).max(0.0);
-                    let radii = Corners::all(px(r)).clamp_radii_for_quad_size(rect.size);
-
-                    // `shapeOf` alignment: anchor the child's clamped opener region to `rect` so
-                    // corners near the trigger grow outward instead of pulling the header off-clip.
-                    let content_origin = match origin {
-                        Some(orig) => {
-                            let cw = orig.size.width.min(final_bounds.size.width);
-                            let ch = orig.size.height.min(final_bounds.size.height);
-                            let clamped_left = (orig.origin.x - final_bounds.origin.x)
-                                .clamp(px(0.0), (final_bounds.size.width - cw).max(px(0.0)));
-                            let clamped_top = (orig.origin.y - final_bounds.origin.y)
-                                .clamp(px(0.0), (final_bounds.size.height - ch).max(px(0.0)));
-                            let t_inv = (1.0 - progress).max(0.0);
-                            point(
-                                rect.origin.x
-                                    + ((orig.size.width - cw) * 0.5 - clamped_left) * t_inv,
-                                rect.origin.y
-                                    + ((orig.size.height - ch) * 0.5 - clamped_top) * t_inv,
-                            )
-                        }
-                        None => {
-                            let c = rect.center();
-                            point(
-                                c.x - child_bounds.size.width * 0.5,
-                                c.y - child_bounds.size.height * 0.5,
-                            )
-                        }
-                    };
-                    let delta = content_origin - child_bounds.origin;
-                    let delta = point(delta.x.round(), delta.y.round());
-                    let shadow_alpha = (progress * surface_opacity).clamp(0.0, 1.0);
-                    let face_alpha = if origin_color.is_some() {
-                        (face_opacity * surface_opacity).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    (
-                        rect,
-                        radii,
-                        delta,
-                        surface_opacity,
-                        shadow_alpha,
-                        origin_color,
-                        face_alpha,
-                    )
-                }
-                SurfaceMotion::Sheet {
-                    state,
-                    final_radius,
-                } => {
-                    let final_x = ((vp.width - child_bounds.size.width) * 0.5).max(px(0.0));
-                    let final_y = (vp.height - child_bounds.size.height).max(px(0.0));
-                    let progress = state.tick(window).clamp(0.0, 1.0);
-                    let offset_y = child_bounds.size.height * (1.0 - progress);
-                    let rect = Bounds::new(point(final_x, final_y + offset_y), child_bounds.size);
-                    let radii = Corners {
-                        top_left: px(final_radius),
-                        top_right: px(final_radius),
-                        bottom_right: px(0.0),
-                        bottom_left: px(0.0),
-                    };
-                    let delta = rect.origin - child_bounds.origin;
-                    let delta = point(delta.x.round(), delta.y.round());
-                    (rect, radii, delta, 1.0, progress, None, 0.0)
-                }
-            };
-
-        let prepaint_mask = if self.open {
-            rect
-        } else {
-            Bounds::default()
+                    face_alpha,
+                )
+            }
+            SurfaceMotion::Sheet {
+                state,
+                final_radius,
+            } => {
+                let final_x = ((vp.width - child_bounds.size.width) * 0.5).max(px(0.0));
+                let final_y = (vp.height - child_bounds.size.height).max(px(0.0));
+                let progress = state.tick(window).clamp(0.0, 1.0);
+                let offset_y = child_bounds.size.height * (1.0 - progress);
+                let rect = Bounds::new(point(final_x, final_y + offset_y), child_bounds.size);
+                let radii = Corners {
+                    top_left: px(final_radius),
+                    top_right: px(final_radius),
+                    bottom_right: px(0.0),
+                    bottom_left: px(0.0),
+                };
+                let delta = rect.origin - child_bounds.origin;
+                let delta = point(delta.x.round(), delta.y.round());
+                (rect, radii, delta, 1.0, progress, None, 0.0)
+            }
         };
-        window.with_content_mask(Some(ContentMask { bounds: prepaint_mask }), |window| {
-            window.with_element_offset(delta, |window| {
-                self.child.prepaint(window, cx);
-            });
-        });
+
+        let prepaint_mask = if self.open { rect } else { Bounds::default() };
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: prepaint_mask,
+            }),
+            |window| {
+                window.with_element_offset(delta, |window| {
+                    self.child.prepaint(window, cx);
+                });
+            },
+        );
 
         DialogSurfacePrepaint {
             rect,

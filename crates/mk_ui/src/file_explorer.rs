@@ -27,29 +27,28 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, Corner, DispatchPhase, Div, ElementId, Entity, FontWeight,
-    IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PathBuilder, Pixels, Point, RenderOnce, SharedString, StyleRefinement, Styled,
-    Subscription, Transformation, UniformListScrollHandle, Window, anchored, canvas, deferred, div,
-    point, prelude::*, px, radians, size,
+    IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathBuilder, Pixels, Point, RenderOnce, SharedString, StyleRefinement, Styled, Subscription,
+    Transformation, Window, anchored, canvas, deferred, div, point, prelude::*, px, radians, size,
 };
 use mk_icons::{FileIcon, Icon, icon};
 use mk_theme::Theme;
 use mk_theme::motion::ease;
 
-use crate::breadcrumb::{Breadcrumb, BreadcrumbItem, BreadcrumbSlot, collapse_breadcrumb_indices};
+use crate::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use crate::button::IconButton;
 use crate::empty_state::EmptyState;
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
 use crate::motion::{
-    self, Interaction, PRESS_SQUASH_X, PRESS_SQUASH_Y, REFLOW_DURATION, REFLOW_EASE,
+    self, Enter, Interaction, PRESS_SQUASH_X, PRESS_SQUASH_Y, REFLOW_DURATION, REFLOW_EASE,
     RING_PULSE_DURATION, ReflowEnter, ReflowState, SHAKE_AMPLITUDE, SpringValue, Stagger,
     elevation, progress, reflow_container, reflow_item, ring_pulse, shake, spring, state_layer,
 };
 use crate::scroll_area::ScrollArea;
 use crate::segmented::{Segment, SegmentedControl};
 use crate::text_field::{TextField, TextFieldEvent};
-use crate::tree_view::{TreeNode, TreeView, flatten_tree};
+use crate::tree_view::{TreeNode, TreeView};
 
 const NAV_TRANSITION_DURATION: Duration = Duration::from_millis(340);
 const NAV_ENTER_DELAY: Duration = Duration::from_millis(70);
@@ -760,9 +759,8 @@ pub fn folder_transition_at(nav_at: Option<Instant>, forward: bool, at: Instant)
     if elapsed < NAV_ENTER_DELAY {
         return (NAV_SLIDE_DISTANCE * dir_sign, 0.0);
     }
-    let raw = ((elapsed - NAV_ENTER_DELAY).as_secs_f32()
-        / NAV_TRANSITION_DURATION.as_secs_f32())
-    .clamp(0.0, 1.0);
+    let raw = ((elapsed - NAV_ENTER_DELAY).as_secs_f32() / NAV_TRANSITION_DURATION.as_secs_f32())
+        .clamp(0.0, 1.0);
     let eased = ease::SIGNATURE.solve(raw);
     let opacity = eased.clamp(0.0, 1.0).powi(2);
     (NAV_SLIDE_DISTANCE * dir_sign * (1.0 - eased), opacity)
@@ -1047,10 +1045,7 @@ struct ExplorerUiState {
     drag_ctx: Rc<RefCell<DragContext>>,
     item_bounds: Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>,
     drop_targets: Rc<RefCell<Vec<DropTarget>>>,
-    tree_scroll: UniformListScrollHandle,
-    tree_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    typed: String,
-    typed_at: Option<Instant>,
+    _tree_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl Default for ExplorerUiState {
@@ -1098,10 +1093,7 @@ impl Default for ExplorerUiState {
             drag_ctx: Rc::new(RefCell::new(DragContext::default())),
             item_bounds: Rc::new(RefCell::new(HashMap::new())),
             drop_targets: Rc::new(RefCell::new(Vec::new())),
-            tree_scroll: UniformListScrollHandle::new(),
-            tree_bounds: Rc::new(Cell::new(None)),
-            typed: String::new(),
-            typed_at: None,
+            _tree_bounds: Rc::new(Cell::new(None)),
         }
     }
 }
@@ -1427,17 +1419,41 @@ fn emit_selection(
     }
 }
 
+#[derive(Clone, Copy)]
+struct GlyphTransform {
+    sx: f32,
+    sy: f32,
+    scale: f32,
+    rotate_rad: f32,
+    ext_alpha: f32,
+}
+
+impl Default for GlyphTransform {
+    fn default() -> Self {
+        Self {
+            sx: 1.0,
+            sy: 1.0,
+            scale: 1.0,
+            rotate_rad: 0.0,
+            ext_alpha: 1.0,
+        }
+    }
+}
+
 fn entry_glyph_transformed(
     entry: &FileEntry,
     size_px: f32,
     is_selected: bool,
     t: &Theme,
-    sx: f32,
-    sy: f32,
-    icon_scale: f32,
-    icon_rotate_rad: f32,
-    ext_alpha: f32,
+    xf: GlyphTransform,
 ) -> AnyElement {
+    let GlyphTransform {
+        sx,
+        sy,
+        scale: icon_scale,
+        rotate_rad: icon_rotate_rad,
+        ext_alpha,
+    } = xf;
     let c = t.colors;
     let fam = file_family(entry);
     let tint = if is_selected {
@@ -1586,7 +1602,11 @@ fn render_leaving_snapshot(snap: &FolderSnapshot, t: &Theme) -> AnyElement {
                             .items_center()
                             .gap(px(8.0))
                             .child(div().flex_none().child(entry_glyph_transformed(
-                                entry, 15.0, is_sel, t, 1.0, 1.0, 1.0, 0.0, 1.0,
+                                entry,
+                                15.0,
+                                is_sel,
+                                t,
+                                GlyphTransform::default(),
                             )))
                             .child(
                                 div()
@@ -1646,7 +1666,11 @@ fn render_leaving_snapshot(snap: &FolderSnapshot, t: &Theme) -> AnyElement {
                     .items_center()
                     .gap(px(6.0))
                     .child(entry_glyph_transformed(
-                        entry, 24.0, is_sel, t, 1.0, 1.0, 1.0, 0.0, 1.0,
+                        entry,
+                        24.0,
+                        is_sel,
+                        t,
+                        GlyphTransform::default(),
                     ))
                     .child(
                         div()
@@ -1781,16 +1805,16 @@ fn paint_tilted_card_surface(
     };
 
     let shadow_rgb = mk_theme::rgb(t.mk_roles().shadow_color);
-    if shadow_rgb.a > 0.0 || !t.is_dark {
-        if let Ok(sh_path) = build_rounded(1.0, 5.0) {
-            window.paint_path(
-                sh_path,
-                gpui::Rgba {
-                    a: 0.14 * opacity,
-                    ..shadow_rgb
-                },
-            );
-        }
+    if (shadow_rgb.a > 0.0 || t.mode == mk_theme::Mode::Light)
+        && let Ok(sh_path) = build_rounded(1.0, 5.0)
+    {
+        window.paint_path(
+            sh_path,
+            gpui::Rgba {
+                a: 0.14 * opacity,
+                ..shadow_rgb
+            },
+        );
     }
     if let Ok(fill_path) = build_rounded(0.0, 0.0) {
         window.paint_path(
@@ -1823,16 +1847,28 @@ fn paint_tilted_card_surface(
     }
 }
 
-fn render_drag_ghost(
-    entry: &FileEntry,
-    count: usize,
-    gx: f32,
-    gy: f32,
+#[derive(Clone, Copy)]
+struct DragGhostPose {
+    x: f32,
+    y: f32,
     tilt_deg: f32,
     scale: f32,
     opacity: f32,
+}
+
+fn render_drag_ghost(
+    entry: &FileEntry,
+    count: usize,
+    pose: DragGhostPose,
     t: &Theme,
 ) -> AnyElement {
+    let DragGhostPose {
+        x: gx,
+        y: gy,
+        tilt_deg,
+        scale,
+        opacity,
+    } = pose;
     let c = t.colors;
     let label = if count <= 1 {
         entry.name.clone()
@@ -1875,7 +1911,15 @@ fn render_drag_ghost(
             )
         })
         .child(div().flex_none().child(entry_glyph_transformed(
-            entry, 20.0, false, t, 1.0, 1.0, scale, tilt_rad, 1.0,
+            entry,
+            20.0,
+            false,
+            t,
+            GlyphTransform {
+                scale,
+                rotate_rad: tilt_rad,
+                ..GlyphTransform::default()
+            },
         )))
         .child(
             div()
@@ -1936,6 +1980,30 @@ impl RenderOnce for FileExplorer {
         let dir_str = self.current_dir.as_ref().trim_matches('/').to_string();
         let current_dir = SharedString::from(dir_str.clone());
 
+        let now = motion::now();
+        let slice = find_dir_entries(&self.entries, &dir_str).unwrap_or(&self.entries);
+        let q_lower = self.query.trim().to_lowercase();
+        let filtered: Vec<FileEntry> = if q_lower.is_empty() {
+            slice.to_vec()
+        } else {
+            slice
+                .iter()
+                .filter(|e| e.name.to_lowercase().contains(&q_lower))
+                .cloned()
+                .collect()
+        };
+        let visible = sort_file_entries(&filtered, self.sort_key, self.sort_dir);
+        let visible_paths: Vec<SharedString> = visible.iter().map(|e| e.path.clone()).collect();
+        let selection_set: HashSet<SharedString> = self
+            .selection
+            .iter()
+            .filter(|p| visible_paths.iter().any(|vp| vp == *p))
+            .cloned()
+            .collect();
+
+        let total_nav_dur = NAV_ENTER_DELAY + NAV_TRANSITION_DURATION;
+        let view_total_dur = ICON_FLIP_DURATION.max(VIEW_TEXT_FADE_DELAY + VIEW_TEXT_FADE_DURATION);
+
         let (
             renaming_path,
             rename_field,
@@ -1944,47 +2012,100 @@ impl RenderOnce for FileExplorer {
             cut_set,
             nav_at,
             nav_forward,
+            leaving_snapshot,
             view_changed_at,
             highlight_path,
             highlight_at,
             pressed_item,
             pressed_at,
             anchor_cur,
+            item_reflow,
+            icon_reflow,
+            deleting_info,
+            completed_del,
+            dragging_ids,
+            drop_hover_target,
+            drop_pulse,
+            ghost_render,
         ) = ui_state.update(cx, |st, cx| {
-            let now_ts = motion::now();
-            // Detect external or internal folder changes to run lateral transition.
+            let now_ts = now;
+            // Detect external or internal folder changes to run lateral transition + leaving snapshot.
             let prev_dir = st.last_dir.as_ref().map(|d| d.as_ref().to_string());
+            let mut dir_changed = false;
             if let Some(prev) = prev_dir
                 && prev != dir_str
             {
-                st.nav_forward = dir_str.len() >= prev.len();
-                st.nav_at = (!motion::reduced_motion()).then_some(now_ts);
+                dir_changed = true;
+                st.nav_forward = dir_depth(&dir_str) >= dir_depth(&prev);
+                if !motion::reduced_motion() {
+                    st.nav_at = Some(now_ts);
+                    st.leaving_snapshot = st
+                        .last_snapshot
+                        .take()
+                        .filter(|s| !s.entries.is_empty())
+                        .map(|s| LeavingSnapshot {
+                            entries: s.entries,
+                            view_mode: s.view_mode,
+                            selection: s.selection,
+                            started_at: now_ts,
+                            forward: st.nav_forward,
+                        });
+                } else {
+                    st.nav_at = None;
+                    st.leaving_snapshot = None;
+                    st.last_snapshot = None;
+                }
                 st.renaming_path = None;
                 st.rename_field = None;
                 st.rename_sub = None;
                 st.error_note = None;
                 st.view_changed_at = None;
+                st.deleting = None;
+                st.drag = None;
+                st.ghost_land = None;
+                st.item_reflow.borrow_mut().reset();
+                st.icon_reflow.borrow_mut().reset();
             }
             st.last_dir = Some(current_dir.clone());
 
-            // Detect List <-> Grid view mode changes for soft staggered entrance.
-            if let Some(prev_mode) = st.last_view_mode
+            if st
+                .nav_at
+                .is_some_and(|s| now_ts.saturating_duration_since(s) >= total_nav_dur)
+            {
+                st.nav_at = None;
+            }
+            if st.leaving_snapshot.as_ref().is_some_and(|ls| {
+                folder_leaving_at(Some(ls.started_at), ls.forward, now_ts).is_none()
+            }) {
+                st.leaving_snapshot = None;
+            }
+
+            // Detect List <-> Grid view mode changes for icon FLIP + label reveal.
+            if !dir_changed
+                && let Some(prev_mode) = st.last_view_mode
                 && prev_mode != self.view_mode
             {
                 st.view_changed_at = (!motion::reduced_motion()).then_some(now_ts);
+                st.item_reflow.borrow_mut().reset();
             }
             st.last_view_mode = Some(self.view_mode);
 
-            if st.view_changed_at.is_some_and(|s| {
-                let stg = Stagger::new(
-                    VIEW_SWITCH_DURATION,
-                    VIEW_SWITCH_STAGGER_GAP,
-                    Duration::ZERO,
-                );
-                stg.is_done(now_ts.saturating_duration_since(s), VIEW_SWITCH_MAX_ITEMS)
-            }) {
+            if st
+                .view_changed_at
+                .is_some_and(|s| now_ts.saturating_duration_since(s) >= view_total_dur)
+            {
                 st.view_changed_at = None;
             }
+
+            // Finish pending shrink-out deletion cleanly once 220 ms elapses.
+            let completed_del = if let Some(del) = st.deleting.as_ref()
+                && delete_shrink_at(Some(del.started_at), now_ts).is_none()
+            {
+                st.deleting.take()
+            } else {
+                None
+            };
+
             if st
                 .highlight_at
                 .is_some_and(|s| progress(s, ENTRY_HIGHLIGHT_DURATION, now_ts) >= 1.0)
@@ -1999,11 +2120,26 @@ impl RenderOnce for FileExplorer {
                 st.pressed_at = None;
                 st.pressed_item = None;
             }
+            if st
+                .drop_pulse
+                .as_ref()
+                .is_some_and(|(_, _, s)| progress(*s, RING_PULSE_DURATION, now_ts) >= 1.0)
+            {
+                st.drop_pulse = None;
+            }
+            if st.ghost_land.as_ref().is_some_and(|g| {
+                motion::reduced_motion() || progress(g.started_at, g.duration, now_ts) >= 1.0
+            }) {
+                st.ghost_land = None;
+            }
+            if motion::reduced_motion() {
+                st.drag = None;
+            }
 
             st.cut
                 .retain(|p| find_entry(&self.entries, p.as_ref()).is_some());
 
-            // Keep rename context up to date for callbacks.
+            // Keep rename & drag context up to date for callbacks.
             if let Some(target) = &st.renaming_path {
                 let mut ctx = st.rename_ctx.borrow_mut();
                 ctx.entries = self.entries.clone();
@@ -2020,10 +2156,101 @@ impl RenderOnce for FileExplorer {
                 ctx.on_change = self.on_change.clone();
                 ctx.on_selection_change = self.on_selection_change.clone();
             }
+            {
+                let mut dctx = st.drag_ctx.borrow_mut();
+                dctx.entries = self.entries.clone();
+                dctx.read_only = self.read_only;
+                dctx.on_change = self.on_change.clone();
+                dctx.on_selection_change = self.on_selection_change.clone();
+                dctx.on_select = self.on_select.clone();
+            }
 
             if let Some(tf) = &st.rename_field {
                 tf.update(cx, |f, cx| f.set_theme(t, cx));
             }
+
+            // Prepare Reflow trackers for this render pass.
+            if !dir_changed && visible.len() <= REFLOW_MAX_ITEMS && st.view_changed_at.is_none() {
+                st.item_reflow.borrow_mut().begin_frame(now_ts);
+            }
+            if !dir_changed && visible.len() <= ICON_FLIP_MAX_ITEMS {
+                st.icon_reflow.borrow_mut().begin_frame(now_ts);
+            }
+            st.last_visible_paths = visible_paths.clone();
+            st.last_snapshot = Some(FolderSnapshot {
+                entries: visible.clone(),
+                view_mode: self.view_mode,
+                selection: selection_set.clone(),
+            });
+            st.item_bounds.borrow_mut().clear();
+            st.drop_targets.borrow_mut().clear();
+
+            let deleting_info = st.deleting.as_ref().and_then(|del| {
+                delete_shrink_at(Some(del.started_at), now_ts)
+                    .map(|(sc, op)| (del.paths.iter().cloned().collect::<HashSet<_>>(), sc, op))
+            });
+
+            let dragging_ids: HashSet<SharedString> = st
+                .drag
+                .as_ref()
+                .filter(|d| d.started)
+                .map(|d| d.ids.iter().cloned().collect())
+                .unwrap_or_default();
+            let drop_hover_target = st
+                .drag
+                .as_ref()
+                .filter(|d| d.started)
+                .and_then(|d| d.hover_target.clone());
+
+            let ghost_render = if let Some(d) = &mut st.drag
+                && d.started
+            {
+                let gx = d.ghost_x.tick(window);
+                let gy = d.ghost_y.tick(window);
+                let tilt = d.tilt_deg.tick(window);
+                let p_app = d
+                    .appear_at
+                    .map_or(1.0, |a| progress(a, GHOST_APPEAR_DURATION, now_ts));
+                let e_app = 1.0 - (1.0 - p_app).powi(3);
+                Some(render_drag_ghost(
+                    &d.first_entry,
+                    d.ids.len(),
+                    DragGhostPose {
+                        x: gx,
+                        y: gy,
+                        tilt_deg: tilt,
+                        scale: 0.85 + 0.15 * e_app,
+                        opacity: e_app,
+                    },
+                    &t,
+                ))
+            } else if let Some(g) = &st.ghost_land {
+                let raw = progress(g.started_at, g.duration, now_ts);
+                let eased = if g.is_drop {
+                    raw.powi(3)
+                } else {
+                    ease::SWATCH.solve(raw)
+                };
+                let gx = g.from_x + (g.to_x - g.from_x) * eased;
+                let gy = g.from_y + (g.to_y - g.from_y) * eased;
+                let tilt = g.from_tilt * (1.0 - eased);
+                let sc = 1.0 + (g.end_scale - 1.0) * eased;
+                let op = (1.0 - eased).clamp(0.0, 1.0);
+                Some(render_drag_ghost(
+                    &g.first_entry,
+                    g.count,
+                    DragGhostPose {
+                        x: gx,
+                        y: gy,
+                        tilt_deg: tilt,
+                        scale: sc,
+                        opacity: op,
+                    },
+                    &t,
+                ))
+            } else {
+                None
+            };
 
             let cut_set: HashSet<SharedString> = st.cut.iter().cloned().collect();
             (
@@ -2034,14 +2261,41 @@ impl RenderOnce for FileExplorer {
                 cut_set,
                 st.nav_at,
                 st.nav_forward,
+                st.leaving_snapshot.clone(),
                 st.view_changed_at,
                 st.highlight_path.clone(),
                 st.highlight_at,
                 st.pressed_item.clone(),
                 st.pressed_at,
                 st.anchor.clone(),
+                st.item_reflow.clone(),
+                st.icon_reflow.clone(),
+                deleting_info,
+                completed_del,
+                dragging_ids,
+                drop_hover_target,
+                st.drop_pulse.clone(),
+                ghost_render,
             )
         });
+
+        if let Some(done_del) = completed_del {
+            window.defer(cx, move |window, cx| {
+                if let Some(f) = &done_del.on_change {
+                    f(
+                        FileChange::Delete {
+                            paths: done_del.paths,
+                            entries: done_del.updated_entries,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                if let Some(f) = &done_del.on_selection_change {
+                    f(Vec::new(), window, cx);
+                }
+            });
+        }
 
         // Breadcrumb items: root ("Inicio") -> segments of `current_dir`.
         let mut crumb_paths: Vec<SharedString> = vec![SharedString::new_static("")];
@@ -2072,27 +2326,6 @@ impl RenderOnce for FileExplorer {
                 f(p.clone(), window, cx);
             }
         });
-
-        // Current folder slice + filtering + sorting.
-        let slice = find_dir_entries(&self.entries, &dir_str).unwrap_or(&self.entries);
-        let q_lower = self.query.trim().to_lowercase();
-        let filtered: Vec<FileEntry> = if q_lower.is_empty() {
-            slice.to_vec()
-        } else {
-            slice
-                .iter()
-                .filter(|e| e.name.to_lowercase().contains(&q_lower))
-                .cloned()
-                .collect()
-        };
-        let visible = sort_file_entries(&filtered, self.sort_key, self.sort_dir);
-        let visible_paths: Vec<SharedString> = visible.iter().map(|e| e.path.clone()).collect();
-        let selection_set: HashSet<SharedString> = self
-            .selection
-            .iter()
-            .filter(|p| visible_paths.iter().any(|vp| vp == *p))
-            .cloned()
-            .collect();
 
         // Toolbar buttons: Up, [New Folder, Rename, Delete], List/Grid switcher.
         let at_root = dir_str.is_empty();
@@ -2197,6 +2430,7 @@ impl RenderOnce for FileExplorer {
                 .cloned()
                 .collect();
             let entries_del = self.entries.clone();
+            let st_del = ui_state.clone();
             let on_chg_del = self.on_change.clone();
             let on_sel_chg_del = self.on_selection_change.clone();
             let del_btn = IconButton::new(format!("{}-del", self.id), &t, Icon::Trash)
@@ -2205,22 +2439,15 @@ impl RenderOnce for FileExplorer {
                 .disabled(!has_sel)
                 .tooltip("Eliminar (Supr)")
                 .on_click(move |_, window, cx| {
-                    if !sel_del.is_empty() {
-                        let updated = delete_entries_in(&entries_del, &sel_del);
-                        if let Some(f) = &on_chg_del {
-                            f(
-                                FileChange::Delete {
-                                    paths: sel_del.clone(),
-                                    entries: updated,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        if let Some(f) = &on_sel_chg_del {
-                            f(Vec::new(), window, cx);
-                        }
-                    }
+                    trigger_delete(
+                        &st_del,
+                        sel_del.clone(),
+                        &entries_del,
+                        on_chg_del.clone(),
+                        on_sel_chg_del.clone(),
+                        window,
+                        cx,
+                    );
                 });
 
             div()
@@ -2329,25 +2556,42 @@ impl RenderOnce for FileExplorer {
         });
 
         // Directional slide offset on folder navigation + container-driven animations.
-        let now = motion::now();
         let (slide_x, fade_alpha) = folder_transition_at(nav_at, nav_forward, now);
         if nav_at.is_some()
             && !motion::reduced_motion()
-            && now.saturating_duration_since(nav_at.unwrap_or(now)) < NAV_TRANSITION_DURATION
+            && now.saturating_duration_since(nav_at.unwrap_or(now)) < total_nav_dur
         {
             motion::request_frame(window);
         }
-        let view_anim_count = visible.len().min(VIEW_SWITCH_MAX_ITEMS);
+        let leaving_overlay = leaving_snapshot.as_ref().and_then(|ls| {
+            folder_leaving_at(Some(ls.started_at), ls.forward, now).map(|(lx, lalpha)| {
+                motion::request_frame(window);
+                let snap = FolderSnapshot {
+                    entries: ls.entries.clone(),
+                    view_mode: ls.view_mode,
+                    selection: ls.selection.clone(),
+                };
+                div()
+                    .id(SharedString::new_static("fe-leaving-layer"))
+                    .debug_selector(|| "fe-leaving-layer".to_string())
+                    .absolute()
+                    .top_0()
+                    .left(px(lx))
+                    .w_full()
+                    .opacity(lalpha)
+                    .child(render_leaving_snapshot(&snap, &t))
+            })
+        });
         if let Some(started) = view_changed_at
             && !motion::reduced_motion()
-            && view_anim_count > 0
-            && !Stagger::new(
-                VIEW_SWITCH_DURATION,
-                VIEW_SWITCH_STAGGER_GAP,
-                Duration::ZERO,
-            )
-            .is_done(now.saturating_duration_since(started), view_anim_count)
+            && now.saturating_duration_since(started) < view_total_dur
         {
+            motion::request_frame(window);
+        }
+        if deleting_info.is_some() && !motion::reduced_motion() {
+            motion::request_frame(window);
+        }
+        if drop_pulse.is_some() && !motion::reduced_motion() {
             motion::request_frame(window);
         }
         if let Some(started) = highlight_at
@@ -2366,6 +2610,9 @@ impl RenderOnce for FileExplorer {
                 .is_some_and(|pp| visible_paths.iter().any(|vp| vp == pp))
             && progress(started, ITEM_PRESS_DURATION, now) < 1.0
         {
+            motion::request_frame(window);
+        }
+        if ghost_render.is_some() && !motion::reduced_motion() {
             motion::request_frame(window);
         }
 
@@ -2466,7 +2713,12 @@ impl RenderOnce for FileExplorer {
                 )
                 .into_any_element()
         } else {
-            match self.view_mode {
+            let label_fade = view_switch_label_opacity_at(view_changed_at, now);
+            let icon_flip_scale = view_switch_icon_scale_at(view_changed_at, self.view_mode, now);
+            let use_item_reflow = visible.len() <= REFLOW_MAX_ITEMS && view_changed_at.is_none();
+            let use_icon_reflow = visible.len() <= ICON_FLIP_MAX_ITEMS && nav_at.is_none();
+
+            let inner_items: AnyElement = match self.view_mode {
                 FileViewMode::List => div()
                     .w_full()
                     .p(px(6.0))
@@ -2477,6 +2729,13 @@ impl RenderOnce for FileExplorer {
                         let path = entry.path.clone();
                         let is_sel = selection_set.contains(&path);
                         let is_cut = cut_set.contains(&path);
+                        let is_dragging = dragging_ids.contains(&path);
+                        let is_drop_target = drop_hover_target
+                            .as_ref()
+                            .is_some_and(|dt| dt.where_at == DropWhere::Pane && dt.path == path);
+                        let has_drop_pulse = drop_pulse.as_ref().and_then(|(dp, dw, t0)| {
+                            (*dw == DropWhere::Pane && dp == &path).then_some(*t0)
+                        });
                         let is_renaming = renaming_path.as_ref() == Some(&path);
                         let is_highlighted = highlight_path.as_ref() == Some(&path);
                         let flash_alpha = if is_highlighted {
@@ -2484,13 +2743,16 @@ impl RenderOnce for FileExplorer {
                         } else {
                             0.0
                         };
+                        let del_shrink = deleting_info
+                            .as_ref()
+                            .and_then(|(set, sc, op)| set.contains(&path).then_some((*sc, *op)));
                         let view_anim = view_switch_item_at(view_changed_at, ix, now);
                         let row_press = (pressed_item.as_ref() == Some(&path))
                             .then_some(pressed_at)
                             .flatten();
                         let (sx, sy, push_y) = item_press_at(row_press, now);
 
-                        let base_bg = if is_sel {
+                        let base_bg = if is_drop_target || is_sel {
                             t.selected_fill()
                         } else {
                             Rgba_transparent()
@@ -2500,29 +2762,20 @@ impl RenderOnce for FileExplorer {
                         } else {
                             base_bg
                         };
-                        let fg = if is_sel { t.on_selected() } else { c.text };
-                        let hover_bg = state_layer(bg, fg, Interaction::Hover);
-                        let size_text = if entry.is_dir {
-                            let n = entry.children.len();
-                            SharedString::from(if n == 0 {
-                                "Vacía".to_string()
-                            } else if n == 1 {
-                                "1 elemento".to_string()
-                            } else {
-                                format!("{n} elementos")
-                            })
+                        let fg = if is_sel || is_drop_target {
+                            t.on_selected()
                         } else {
-                            entry
-                                .size
-                                .clone()
-                                .unwrap_or_else(|| SharedString::new_static("—"))
+                            c.text
                         };
+                        let hover_bg = state_layer(bg, fg, Interaction::Hover);
+                        let size_text = entry_size_label(entry);
                         let date_text = entry
                             .modified
                             .clone()
                             .unwrap_or_else(|| SharedString::new_static("—"));
 
-                        let label_alpha = view_anim.map_or(1.0, |(_, _, la)| la);
+                        let label_alpha =
+                            view_anim.map_or(label_fade, |(_, _, la)| la.min(label_fade));
                         let name_slot: AnyElement = if is_renaming {
                             if let Some(tf) = &rename_field {
                                 shake(div().w_full().child(tf.clone()), shake_at, SHAKE_AMPLITUDE)
@@ -2547,10 +2800,37 @@ impl RenderOnce for FileExplorer {
                                 .into_any_element()
                         };
 
+                        let glyph = entry_glyph_transformed(
+                            entry,
+                            15.0,
+                            is_sel || is_drop_target,
+                            &t,
+                            GlyphTransform {
+                                sx,
+                                sy,
+                                scale: icon_flip_scale,
+                                rotate_rad: 0.0,
+                                ext_alpha: label_alpha,
+                            },
+                        );
+                        let glyph_slot: AnyElement = if use_icon_reflow {
+                            reflow_item(
+                                &icon_reflow,
+                                SharedString::from(format!("icon:{}", entry.path)),
+                                ix,
+                                div().flex_none().child(glyph),
+                            )
+                            .into_any_element()
+                        } else {
+                            div().flex_none().child(glyph).into_any_element()
+                        };
+
                         let st_click = ui_state.clone();
                         let st_press = ui_state.clone();
+                        let st_meas = ui_state.clone();
                         let path_click = path.clone();
-                        let path_press = path;
+                        let path_press = path.clone();
+                        let path_meas = path.clone();
                         let vis_paths = visible_paths.clone();
                         let sel_snapshot = self.selection.clone();
                         let on_sel_c = on_sel.clone();
@@ -2558,6 +2838,7 @@ impl RenderOnce for FileExplorer {
                         let on_open_c = on_open.clone();
                         let on_nav_c = on_nav.clone();
                         let entry_open = entry.clone();
+                        let entry_drag = entry.clone();
                         let row_sel = format!("fe-row-{ix}");
 
                         let inner = div()
@@ -2577,9 +2858,7 @@ impl RenderOnce for FileExplorer {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(div().flex_none().child(entry_glyph_squashed(
-                                        entry, 15.0, is_sel, &t, sx, sy,
-                                    )))
+                                    .child(glyph_slot)
                                     .child(div().flex_1().min_w_0().child(name_slot)),
                             )
                             .child(
@@ -2603,6 +2882,7 @@ impl RenderOnce for FileExplorer {
                                     .child(date_text),
                             );
 
+                        let is_dir_item = entry.is_dir;
                         let mut row = div()
                             .id(ElementId::Name(SharedString::from(format!(
                                 "fe-row-{ix}-{}",
@@ -2616,11 +2896,31 @@ impl RenderOnce for FileExplorer {
                             .rounded(px(8.0))
                             .bg(bg)
                             .text_color(fg)
-                            .when(is_cut, |d| d.opacity(0.45))
+                            .when(is_cut || is_dragging, |d| d.opacity(0.45))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .child(inner)
-                            .when(flash_alpha > 0.01, |d| {
+                            .child(
+                                canvas(
+                                    move |bounds, _, cx| {
+                                        let st = st_meas.read(cx);
+                                        st.item_bounds
+                                            .borrow_mut()
+                                            .insert(path_meas.clone(), bounds);
+                                        if is_dir_item {
+                                            st.drop_targets.borrow_mut().push(DropTarget {
+                                                path: path_meas.clone(),
+                                                where_at: DropWhere::Pane,
+                                                bounds,
+                                            });
+                                        }
+                                    },
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .when(flash_alpha > 0.01 || is_drop_target, |d| {
                                 d.child(
                                     div()
                                         .absolute()
@@ -2628,22 +2928,84 @@ impl RenderOnce for FileExplorer {
                                         .rounded(px(8.0))
                                         .border_1()
                                         .border_color(gpui::Rgba {
-                                            a: 0.45 * flash_alpha,
+                                            a: if is_drop_target {
+                                                0.85
+                                            } else {
+                                                0.45 * flash_alpha
+                                            },
                                             ..c.accent
                                         }),
                                 )
+                            })
+                            .when_some(has_drop_pulse, |d, pulse_t| {
+                                d.child(ring_pulse(Some(pulse_t), c.accent).rounded(px(8.0)))
                             });
                         if !is_renaming {
+                            let allow_drag = !self.read_only;
+                            let sel_for_drag = self.selection.clone();
+                            let entries_for_drag = self.entries.clone();
                             row = row
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                                     st_press.update(cx, |st, _| {
                                         st.pressed_item = Some(path_press.clone());
                                         st.pressed_at =
                                             (!motion::reduced_motion()).then(motion::now);
+                                        if allow_drag && st.drag.is_none() {
+                                            let ids = if sel_for_drag.contains(&path_press) {
+                                                sel_for_drag.clone()
+                                            } else {
+                                                vec![path_press.clone()]
+                                            };
+                                            let first_entry = ids
+                                                .first()
+                                                .and_then(|p| {
+                                                    find_entry(&entries_for_drag, p.as_ref())
+                                                })
+                                                .cloned()
+                                                .unwrap_or_else(|| entry_drag.clone());
+                                            let origin_bounds =
+                                                st.item_bounds.borrow().get(&path_press).copied();
+                                            let sx = f32::from(ev.position.x) + 14.0;
+                                            let sy = f32::from(ev.position.y) + 12.0;
+                                            st.drag = Some(DragState {
+                                                ids,
+                                                first_entry,
+                                                start_pos: ev.position,
+                                                last_pos: ev.position,
+                                                last_move_at: motion::now(),
+                                                started: false,
+                                                origin_bounds,
+                                                appear_at: None,
+                                                ghost_x: SpringValue::new(
+                                                    sx,
+                                                    spring::CURSOR_FOLLOW,
+                                                ),
+                                                ghost_y: SpringValue::new(
+                                                    sy,
+                                                    spring::CURSOR_FOLLOW,
+                                                ),
+                                                tilt_deg: SpringValue::new(
+                                                    0.0,
+                                                    spring::BENTO_REPEL,
+                                                ),
+                                                hover_target: None,
+                                            });
+                                        }
                                     });
                                     window.refresh();
                                 })
                                 .on_click(move |ev, window, cx| {
+                                    let suppress = st_click.update(cx, |st, _| {
+                                        if st.suppress_next_click {
+                                            st.suppress_next_click = false;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                    if suppress {
+                                        return;
+                                    }
                                     let mods = ev.modifiers();
                                     let ctrl = mods.control || mods.platform;
                                     let shift = mods.shift;
@@ -2672,7 +3034,7 @@ impl RenderOnce for FileExplorer {
                             layout_probe::mark(row, BoxKind::Widget, format!("fe-row-{ix}"), false);
                         let popped = if is_highlighted && highlight_at.is_some() {
                             let pop_timing =
-                                Stagger::new(ENTRY_POP_DURATION, Duration::ZERO, Duration::ZERO);
+                                Stagger::new(REFLOW_POP_DURATION, Duration::ZERO, Duration::ZERO);
                             motion::enter_with(
                                 marked,
                                 Enter::Pop,
@@ -2685,7 +3047,14 @@ impl RenderOnce for FileExplorer {
                         } else {
                             marked.into_any_element()
                         };
-                        if let Some((item_y, item_alpha, _)) = view_anim {
+                        let maybe_del = if let Some((_d_scale, d_alpha)) = del_shrink {
+                            div()
+                                .relative()
+                                .opacity(d_alpha)
+                                .overflow_hidden()
+                                .child(popped)
+                                .into_any_element()
+                        } else if let Some((item_y, item_alpha, _)) = view_anim {
                             div()
                                 .relative()
                                 .top(px(item_y))
@@ -2694,6 +3063,11 @@ impl RenderOnce for FileExplorer {
                                 .into_any_element()
                         } else {
                             popped
+                        };
+                        if use_item_reflow {
+                            reflow_item(&item_reflow, path, ix, maybe_del).into_any_element()
+                        } else {
+                            maybe_del
                         }
                     }))
                     .into_any_element(),
@@ -2710,6 +3084,13 @@ impl RenderOnce for FileExplorer {
                         let path = entry.path.clone();
                         let is_sel = selection_set.contains(&path);
                         let is_cut = cut_set.contains(&path);
+                        let is_dragging = dragging_ids.contains(&path);
+                        let is_drop_target = drop_hover_target
+                            .as_ref()
+                            .is_some_and(|dt| dt.where_at == DropWhere::Pane && dt.path == path);
+                        let has_drop_pulse = drop_pulse.as_ref().and_then(|(dp, dw, t0)| {
+                            (*dw == DropWhere::Pane && dp == &path).then_some(*t0)
+                        });
                         let is_renaming = renaming_path.as_ref() == Some(&path);
                         let is_highlighted = highlight_path.as_ref() == Some(&path);
                         let flash_alpha = if is_highlighted {
@@ -2717,13 +3098,16 @@ impl RenderOnce for FileExplorer {
                         } else {
                             0.0
                         };
+                        let del_shrink = deleting_info
+                            .as_ref()
+                            .and_then(|(set, sc, op)| set.contains(&path).then_some((*sc, *op)));
                         let view_anim = view_switch_item_at(view_changed_at, ix, now);
                         let card_press = (pressed_item.as_ref() == Some(&path))
                             .then_some(pressed_at)
                             .flatten();
                         let (sx, sy, push_y) = item_press_at(card_press, now);
 
-                        let base_bg = if is_sel {
+                        let base_bg = if is_drop_target || is_sel {
                             t.selected_fill()
                         } else {
                             c.surface_2
@@ -2733,10 +3117,15 @@ impl RenderOnce for FileExplorer {
                         } else {
                             base_bg
                         };
-                        let fg = if is_sel { t.on_selected() } else { c.text };
+                        let fg = if is_sel || is_drop_target {
+                            t.on_selected()
+                        } else {
+                            c.text
+                        };
                         let hover_bg = state_layer(bg, fg, Interaction::Hover);
 
-                        let label_alpha = view_anim.map_or(1.0, |(_, _, la)| la);
+                        let label_alpha =
+                            view_anim.map_or(label_fade, |(_, _, la)| la.min(label_fade));
                         let name_slot: AnyElement = if is_renaming {
                             if let Some(tf) = &rename_field {
                                 shake(div().w_full().child(tf.clone()), shake_at, SHAKE_AMPLITUDE)
@@ -2761,10 +3150,37 @@ impl RenderOnce for FileExplorer {
                                 .into_any_element()
                         };
 
+                        let glyph = entry_glyph_transformed(
+                            entry,
+                            24.0,
+                            is_sel || is_drop_target,
+                            &t,
+                            GlyphTransform {
+                                sx,
+                                sy,
+                                scale: icon_flip_scale,
+                                rotate_rad: 0.0,
+                                ext_alpha: label_alpha,
+                            },
+                        );
+                        let glyph_slot: AnyElement = if use_icon_reflow {
+                            reflow_item(
+                                &icon_reflow,
+                                SharedString::from(format!("icon:{}", entry.path)),
+                                ix,
+                                div().flex_none().child(glyph),
+                            )
+                            .into_any_element()
+                        } else {
+                            glyph
+                        };
+
                         let st_click = ui_state.clone();
                         let st_press = ui_state.clone();
+                        let st_meas = ui_state.clone();
                         let path_click = path.clone();
-                        let path_press = path;
+                        let path_press = path.clone();
+                        let path_meas = path.clone();
                         let vis_paths = visible_paths.clone();
                         let sel_snapshot = self.selection.clone();
                         let on_sel_c = on_sel.clone();
@@ -2772,6 +3188,7 @@ impl RenderOnce for FileExplorer {
                         let on_open_c = on_open.clone();
                         let on_nav_c = on_nav.clone();
                         let entry_open = entry.clone();
+                        let entry_drag = entry.clone();
                         let card_sel = format!("fe-card-{ix}");
 
                         let inner = div()
@@ -2782,7 +3199,7 @@ impl RenderOnce for FileExplorer {
                             .flex_col()
                             .items_center()
                             .gap(px(6.0))
-                            .child(entry_glyph_squashed(entry, 24.0, is_sel, &t, sx, sy))
+                            .child(glyph_slot)
                             .child(name_slot)
                             .when_some(entry.size.clone(), |d, sz| {
                                 d.child(
@@ -2795,6 +3212,7 @@ impl RenderOnce for FileExplorer {
                                 )
                             });
 
+                        let is_dir_item = entry.is_dir;
                         let mut card = div()
                             .id(ElementId::Name(SharedString::from(format!(
                                 "fe-card-{ix}-{}",
@@ -2807,11 +3225,31 @@ impl RenderOnce for FileExplorer {
                             .rounded(px(10.0))
                             .bg(bg)
                             .text_color(fg)
-                            .when(is_cut, |d| d.opacity(0.45))
+                            .when(is_cut || is_dragging, |d| d.opacity(0.45))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .child(inner)
-                            .when(flash_alpha > 0.01, |d| {
+                            .child(
+                                canvas(
+                                    move |bounds, _, cx| {
+                                        let st = st_meas.read(cx);
+                                        st.item_bounds
+                                            .borrow_mut()
+                                            .insert(path_meas.clone(), bounds);
+                                        if is_dir_item {
+                                            st.drop_targets.borrow_mut().push(DropTarget {
+                                                path: path_meas.clone(),
+                                                where_at: DropWhere::Pane,
+                                                bounds,
+                                            });
+                                        }
+                                    },
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .when(flash_alpha > 0.01 || is_drop_target, |d| {
                                 d.child(
                                     div()
                                         .absolute()
@@ -2819,22 +3257,84 @@ impl RenderOnce for FileExplorer {
                                         .rounded(px(10.0))
                                         .border_1()
                                         .border_color(gpui::Rgba {
-                                            a: 0.45 * flash_alpha,
+                                            a: if is_drop_target {
+                                                0.85
+                                            } else {
+                                                0.45 * flash_alpha
+                                            },
                                             ..c.accent
                                         }),
                                 )
+                            })
+                            .when_some(has_drop_pulse, |d, pulse_t| {
+                                d.child(ring_pulse(Some(pulse_t), c.accent).rounded(px(10.0)))
                             });
                         if !is_renaming {
+                            let allow_drag = !self.read_only;
+                            let sel_for_drag = self.selection.clone();
+                            let entries_for_drag = self.entries.clone();
                             card = card
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                                     st_press.update(cx, |st, _| {
                                         st.pressed_item = Some(path_press.clone());
                                         st.pressed_at =
                                             (!motion::reduced_motion()).then(motion::now);
+                                        if allow_drag && st.drag.is_none() {
+                                            let ids = if sel_for_drag.contains(&path_press) {
+                                                sel_for_drag.clone()
+                                            } else {
+                                                vec![path_press.clone()]
+                                            };
+                                            let first_entry = ids
+                                                .first()
+                                                .and_then(|p| {
+                                                    find_entry(&entries_for_drag, p.as_ref())
+                                                })
+                                                .cloned()
+                                                .unwrap_or_else(|| entry_drag.clone());
+                                            let origin_bounds =
+                                                st.item_bounds.borrow().get(&path_press).copied();
+                                            let sx = f32::from(ev.position.x) + 14.0;
+                                            let sy = f32::from(ev.position.y) + 12.0;
+                                            st.drag = Some(DragState {
+                                                ids,
+                                                first_entry,
+                                                start_pos: ev.position,
+                                                last_pos: ev.position,
+                                                last_move_at: motion::now(),
+                                                started: false,
+                                                origin_bounds,
+                                                appear_at: None,
+                                                ghost_x: SpringValue::new(
+                                                    sx,
+                                                    spring::CURSOR_FOLLOW,
+                                                ),
+                                                ghost_y: SpringValue::new(
+                                                    sy,
+                                                    spring::CURSOR_FOLLOW,
+                                                ),
+                                                tilt_deg: SpringValue::new(
+                                                    0.0,
+                                                    spring::BENTO_REPEL,
+                                                ),
+                                                hover_target: None,
+                                            });
+                                        }
                                     });
                                     window.refresh();
                                 })
                                 .on_click(move |ev, window, cx| {
+                                    let suppress = st_click.update(cx, |st, _| {
+                                        if st.suppress_next_click {
+                                            st.suppress_next_click = false;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                    if suppress {
+                                        return;
+                                    }
                                     let mods = ev.modifiers();
                                     let next_sel = compute_click_selection(
                                         &st_click,
@@ -2865,7 +3365,7 @@ impl RenderOnce for FileExplorer {
                         );
                         let popped = if is_highlighted && highlight_at.is_some() {
                             let pop_timing =
-                                Stagger::new(ENTRY_POP_DURATION, Duration::ZERO, Duration::ZERO);
+                                Stagger::new(REFLOW_POP_DURATION, Duration::ZERO, Duration::ZERO);
                             motion::enter_with(
                                 marked,
                                 Enter::Pop,
@@ -2878,7 +3378,14 @@ impl RenderOnce for FileExplorer {
                         } else {
                             marked.into_any_element()
                         };
-                        if let Some((item_y, item_alpha, _)) = view_anim {
+                        let maybe_del = if let Some((_d_scale, d_alpha)) = del_shrink {
+                            div()
+                                .relative()
+                                .opacity(d_alpha)
+                                .overflow_hidden()
+                                .child(popped)
+                                .into_any_element()
+                        } else if let Some((item_y, item_alpha, _)) = view_anim {
                             div()
                                 .relative()
                                 .top(px(item_y))
@@ -2887,10 +3394,17 @@ impl RenderOnce for FileExplorer {
                                 .into_any_element()
                         } else {
                             popped
+                        };
+                        if use_item_reflow {
+                            reflow_item(&item_reflow, path, ix, maybe_del).into_any_element()
+                        } else {
+                            maybe_del
                         }
                     }))
                     .into_any_element(),
-            }
+            };
+            reflow_container(item_reflow, reflow_container(icon_reflow, inner_items))
+                .into_any_element()
         };
 
         let animated_pane = div()
@@ -2900,6 +3414,13 @@ impl RenderOnce for FileExplorer {
             .opacity(fade_alpha)
             .child(pane_items);
 
+        let pane_stage = div()
+            .w_full()
+            .relative()
+            .child(animated_pane)
+            .children(leaving_overlay);
+
+        let st_pane_bounds = ui_state.clone();
         let pane_scroll = layout_probe::mark(
             ScrollArea::new(
                 ElementId::NamedChild(
@@ -2911,7 +3432,17 @@ impl RenderOnce for FileExplorer {
             .flex_1()
             .w_full()
             .min_h_0()
-            .child(animated_pane),
+            .child(pane_stage)
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        st_pane_bounds.read(cx).drag_ctx.borrow_mut().pane_bounds = Some(bounds);
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            ),
             BoxKind::Region,
             "file_explorer_pane",
             false,
@@ -3054,23 +3585,49 @@ impl RenderOnce for FileExplorer {
                         }
                     }
                     "delete" if !read_only && !sel_key.is_empty() => {
-                        let updated = delete_entries_in(&entries_pane, &sel_key);
-                        if let Some(f) = &on_chg_k {
-                            f(
-                                FileChange::Delete {
-                                    paths: sel_key.clone(),
-                                    entries: updated,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        if let Some(f) = &on_sel_chg_k {
-                            f(Vec::new(), window, cx);
-                        }
+                        trigger_delete(
+                            &st_key,
+                            sel_key.clone(),
+                            &entries_pane,
+                            on_chg_k.clone(),
+                            on_sel_chg_k.clone(),
+                            window,
+                            cx,
+                        );
                         cx.stop_propagation();
                     }
                     "escape" => {
+                        let cancelled_drag = st_key.update(cx, |st, _| {
+                            if let Some(d) = st.drag.take()
+                                && d.started
+                            {
+                                let gx = d.ghost_x.value();
+                                let gy = d.ghost_y.value();
+                                let origin = d.origin_bounds;
+                                st.ghost_land = (!motion::reduced_motion()).then(|| GhostLanding {
+                                    first_entry: d.first_entry,
+                                    count: d.ids.len(),
+                                    from_x: gx,
+                                    from_y: gy,
+                                    to_x: origin.map_or(gx, |b| f32::from(b.origin.x)),
+                                    to_y: origin.map_or(gy, |b| f32::from(b.origin.y)),
+                                    from_tilt: d.tilt_deg.value(),
+                                    started_at: motion::now(),
+                                    duration: GHOST_CANCEL_DURATION,
+                                    end_scale: 0.9,
+                                    is_drop: false,
+                                });
+                                st.error_note =
+                                    Some(SharedString::new_static("Movimiento cancelado"));
+                                return true;
+                            }
+                            false
+                        });
+                        if cancelled_drag {
+                            window.refresh();
+                            cx.stop_propagation();
+                            return;
+                        }
                         let cleared_cut = st_key.update(cx, |st, _| {
                             let had = !st.cut.is_empty();
                             st.cut.clear();
@@ -3219,6 +3776,167 @@ impl RenderOnce for FileExplorer {
                 )
             });
 
+        let has_drag = ui_state.read(cx).drag.is_some();
+        let drag_probe = has_drag.then(|| {
+            let st_drag = ui_state.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    let st_move = st_drag.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let changed = st_move.update(cx, |st, _| {
+                            let Some(d) = &mut st.drag else {
+                                return false;
+                            };
+                            let now_ts = motion::now();
+                            if !d.started {
+                                let dx = f32::from(ev.position.x - d.start_pos.x);
+                                let dy = f32::from(ev.position.y - d.start_pos.y);
+                                if dx.hypot(dy) < DRAG_THRESHOLD_PX {
+                                    return false;
+                                }
+                                d.started = true;
+                                d.appear_at = (!motion::reduced_motion()).then_some(now_ts);
+                            }
+                            let speed_x = f32::from(ev.position.x - d.last_pos.x);
+                            d.last_pos = ev.position;
+                            d.last_move_at = now_ts;
+                            d.ghost_x
+                                .set_target_at(f32::from(ev.position.x) + 14.0, now_ts);
+                            d.ghost_y
+                                .set_target_at(f32::from(ev.position.y) + 12.0, now_ts);
+                            d.tilt_deg
+                                .set_target_at(drag_tilt_for_speed(speed_x), now_ts);
+                            let dctx = st.drag_ctx.borrow();
+                            let targets = st.drop_targets.borrow();
+                            d.hover_target =
+                                hit_test_drop_target(ev.position, &d.ids, &dctx, &targets);
+                            true
+                        });
+                        if changed {
+                            window.refresh();
+                        }
+                    });
+                    let st_up = st_drag;
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                            return;
+                        }
+                        enum DropOutcome {
+                            None,
+                            CancelOnly,
+                            LandGhost,
+                            MoveTo {
+                                dest: SharedString,
+                                updated: Vec<FileEntry>,
+                                ids: Vec<SharedString>,
+                                on_change: Option<ChangeFn>,
+                                on_sel_chg: Option<SelectionFn>,
+                            },
+                        }
+                        let outcome = st_up.update(cx, |st, _| {
+                            let Some(d) = st.drag.take() else {
+                                return DropOutcome::None;
+                            };
+                            if !d.started {
+                                return DropOutcome::CancelOnly;
+                            }
+                            st.suppress_next_click = true;
+                            let now_ts = motion::now();
+                            let gx = d.ghost_x.value();
+                            let gy = d.ghost_y.value();
+                            let dctx = st.drag_ctx.borrow().clone();
+                            let target = d.hover_target.or_else(|| {
+                                let targets = st.drop_targets.borrow();
+                                hit_test_drop_target(ev.position, &d.ids, &dctx, &targets)
+                            });
+                            if let Some(t_target) = target
+                                && let Some(updated) =
+                                    move_entries_to(&dctx.entries, &d.ids, t_target.path.as_ref())
+                            {
+                                st.drop_pulse =
+                                    Some((t_target.path.clone(), t_target.where_at, now_ts));
+                                st.ghost_land = (!motion::reduced_motion()).then(|| {
+                                    let c = t_target.bounds.center();
+                                    GhostLanding {
+                                        first_entry: d.first_entry,
+                                        count: d.ids.len(),
+                                        from_x: gx,
+                                        from_y: gy,
+                                        to_x: f32::from(c.x) - 40.0,
+                                        to_y: f32::from(c.y) - 16.0,
+                                        from_tilt: d.tilt_deg.value(),
+                                        started_at: now_ts,
+                                        duration: GHOST_DROP_DURATION,
+                                        end_scale: 0.2,
+                                        is_drop: true,
+                                    }
+                                });
+                                return DropOutcome::MoveTo {
+                                    dest: t_target.path,
+                                    updated,
+                                    ids: d.ids,
+                                    on_change: dctx.on_change,
+                                    on_sel_chg: dctx.on_selection_change,
+                                };
+                            }
+                            st.ghost_land = (!motion::reduced_motion()).then(|| {
+                                let origin = d.origin_bounds;
+                                GhostLanding {
+                                    first_entry: d.first_entry,
+                                    count: d.ids.len(),
+                                    from_x: gx,
+                                    from_y: gy,
+                                    to_x: origin.map_or(gx, |b| f32::from(b.origin.x)),
+                                    to_y: origin.map_or(gy, |b| f32::from(b.origin.y)),
+                                    from_tilt: d.tilt_deg.value(),
+                                    started_at: now_ts,
+                                    duration: GHOST_CANCEL_DURATION,
+                                    end_scale: 0.9,
+                                    is_drop: false,
+                                }
+                            });
+                            DropOutcome::LandGhost
+                        });
+                        match outcome {
+                            DropOutcome::None | DropOutcome::CancelOnly => {}
+                            DropOutcome::LandGhost => {
+                                window.refresh();
+                            }
+                            DropOutcome::MoveTo {
+                                dest,
+                                updated,
+                                ids,
+                                on_change,
+                                on_sel_chg,
+                            } => {
+                                if let Some(f) = &on_change {
+                                    f(
+                                        FileChange::Move {
+                                            paths: ids,
+                                            to: dest,
+                                            entries: updated,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                if let Some(f) = &on_sel_chg {
+                                    f(Vec::new(), window, cx);
+                                }
+                                window.refresh();
+                            }
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
+
         let root_focus_id =
             ElementId::NamedChild(Box::new(self.id.clone()), SharedString::new_static("root"));
         let root_el = self
@@ -3231,7 +3949,9 @@ impl RenderOnce for FileExplorer {
             .overflow_hidden()
             .child(header)
             .child(workspace)
-            .child(status_bar);
+            .child(status_bar)
+            .children(drag_probe)
+            .children(ghost_render);
         let root_el = focus::wire(
             root_el,
             Some(list_focus),
@@ -3306,7 +4026,8 @@ mod tests {
     use super::*;
     use crate::layout_audit::{audit_scene, check_texts, measure};
     use crate::motion::testing::{
-        FrameProbe, assert_idle, freeze_clock, reduced_motion_override, render_frame, settle,
+        FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
+        settle,
     };
     use crate::testing::{bounds_of, click_id, open_window, press, type_text};
 
@@ -3669,6 +4390,102 @@ mod tests {
         click_id(vcx, "fe-card-0");
         render_frame(vcx);
         click_probe.assert_none("grid card click under reduced motion");
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn directional_folder_transition_and_sort_reflow_settle_idle(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| ExplorerHarness::default());
+        assert_idle(vcx);
+
+        // Navigating into a subdirectory runs directional folder push-slide and settles idle.
+        let nav_probe = FrameProbe::start();
+        view.update(vcx, |h, cx| {
+            h.current_dir = SharedString::from("docs");
+            h.selection.clear();
+            cx.notify();
+        });
+        render_frame(vcx);
+        assert!(nav_probe.requested() > 0, "entering folder should animate");
+        advance(ms(120));
+        render_frame(vcx);
+        assert!(vcx.read(|cx| view.read(cx).current_dir.as_ref() == "docs"));
+        settle(vcx);
+        assert_idle(vcx);
+
+        // Changing sort direction triggers FLIP item Reflow and settles idle.
+        let sort_probe = FrameProbe::start();
+        view.update(vcx, |h, cx| {
+            h.sort_dir = FileSortDir::Desc;
+            cx.notify();
+        });
+        render_frame(vcx);
+        assert!(
+            sort_probe.requested() > 0,
+            "sort change should animate Reflow"
+        );
+        settle(vcx);
+        assert_idle(vcx);
+
+        // Reduced motion performs directory navigation without requesting animation frames.
+        drop(_r);
+        let _reduced = reduced_motion_override(true);
+        let snap_probe = FrameProbe::start();
+        view.update(vcx, |h, cx| {
+            h.current_dir = SharedString::new_static("");
+            cx.notify();
+        });
+        render_frame(vcx);
+        snap_probe.assert_none("reduced motion directory navigation snaps");
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn delete_shrinks_out_over_220ms_before_removing_and_honors_reduced_motion(
+        cx: &mut TestAppContext,
+    ) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (view, vcx) = open_window(cx, |_, _| ExplorerHarness::default());
+        assert_idle(vcx);
+        assert!(vcx.read(|cx| find_entry(&view.read(cx).entries, "crates").is_some()));
+
+        // Clicking Delete begins the 220 ms shrink-out; item remains until completion.
+        let del_probe = FrameProbe::start();
+        click_id(vcx, "fe-test-del");
+        render_frame(vcx);
+        assert!(
+            del_probe.requested() > 0,
+            "delete shrink-out should animate"
+        );
+        advance(ms(100));
+        render_frame(vcx);
+        assert!(
+            vcx.read(|cx| find_entry(&view.read(cx).entries, "crates").is_some()),
+            "entry remains visible mid-shrink at 100 ms"
+        );
+
+        settle(vcx);
+        assert!(
+            vcx.read(|cx| find_entry(&view.read(cx).entries, "crates").is_none()),
+            "entry is removed once shrink completes"
+        );
+        assert_idle(vcx);
+
+        // Under reduced motion, Delete removes immediately without frames.
+        drop(_r);
+        let _reduced = reduced_motion_override(true);
+        view.update(vcx, |h, cx| {
+            h.selection = vec![SharedString::from("README.md")];
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let snap_probe = FrameProbe::start();
+        click_id(vcx, "fe-test-del");
+        assert!(vcx.read(|cx| find_entry(&view.read(cx).entries, "README.md").is_none()));
+        snap_probe.assert_none("reduced motion delete removes immediately");
         assert_idle(vcx);
     }
 }

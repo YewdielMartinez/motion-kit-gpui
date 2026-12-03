@@ -40,7 +40,11 @@ pub fn render(
         BreadcrumbItem::new(p.tr("Movimiento", "Motion")),
         BreadcrumbItem::new("reflow.rs"),
     ];
-    let source = if st.alt_route { &alt_items } else { &main_items };
+    let source = if st.alt_route {
+        &alt_items
+    } else {
+        &main_items
+    };
     let depth = if st.depth == 0 {
         3
     } else {

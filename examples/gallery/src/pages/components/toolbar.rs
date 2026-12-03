@@ -61,10 +61,10 @@ pub fn render(
         "tb-icons",
         t,
         vec![
-            ToolbarItem::new("files", "").icon(Icon::Files),
-            ToolbarItem::new("git", "").icon(Icon::GitBranch),
-            ToolbarItem::new("term", "").icon(Icon::Terminal),
-            ToolbarItem::new("settings", "").icon(Icon::Settings),
+            ToolbarItem::new("files", p.tr("Archivos", "Files")).icon(Icon::Files),
+            ToolbarItem::new("git", p.tr("Ramas", "Branches")).icon(Icon::GitBranch),
+            ToolbarItem::new("term", p.tr("Terminal", "Terminal")).icon(Icon::Terminal),
+            ToolbarItem::new("settings", p.tr("Ajustes", "Settings")).icon(Icon::Settings),
         ],
         st.icons,
     )
@@ -75,7 +75,7 @@ pub fn render(
         s.icons_at = Some(at);
     }));
 
-    let vertical = Toolbar::new(
+    let labeled = Toolbar::new(
         "tb-vert",
         t,
         vec![
@@ -85,11 +85,30 @@ pub fn render(
         ],
         st.vert,
     )
+    .show_labels(true)
     .orientation(ToolbarOrientation::Vertical)
     .changed_at(st.vert_at)
     .on_change(set_tool(&p.this, |s, ix, at| {
         s.vert = ix;
         s.vert_at = Some(at);
+    }));
+
+    let vertical_rail = Toolbar::new(
+        "tb-rail-vert",
+        t,
+        vec![
+            ToolbarItem::new("edit", p.tr("Editar", "Edit")).icon(Icon::Edit),
+            ToolbarItem::new("find", p.tr("Buscar", "Find")).icon(Icon::Search),
+            ToolbarItem::new("layers", p.tr("Capas", "Layers")).icon(Icon::Layers),
+            ToolbarItem::new("tune", p.tr("Ajustes", "Tune")).icon(Icon::Tune),
+        ],
+        st.horiz,
+    )
+    .orientation(ToolbarOrientation::Vertical)
+    .changed_at(st.horiz_at)
+    .on_change(set_tool(&p.this, |s, ix, at| {
+        s.horiz = ix;
+        s.horiz_at = Some(at);
     }));
 
     let states = p
@@ -163,18 +182,24 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Barra de herramientas cápsula (surface_2) con píldora elástica tipo slime (420 ms, retardo de 80 ms en el borde trasero, ease::SWATCH). Soporta orientación horizontal/vertical, compacto, press_squash y navegación por flechas / Home / End.",
-            "Capsule toolbar (surface_2) with an elastic slime pill (420 ms, 80 ms trailing-edge lag, ease::SWATCH). Supports horizontal/vertical orientation, compact mode, press_squash and arrow / Home / End keyboard navigation.",
+            "Barra de herramientas de cápsula invertida (color-mix text 86% / bg) con gota slime elástica en 3 fases (680 ms: avance delantero en 200 ms, compresión transversal a 0.84, arrastre SWATCH desde 160 ms y rebote elástico), squish al pulsar la herramienta activa, zoom 1.1x en iconos y píldora tooltip deslizante.",
+            "Inverted capsule toolbar (color-mix text 86% / bg) with a 3-stage elastic slime blob (680 ms: 200 ms leading advance + 0.84 cross squeeze, 160 ms delayed SWATCH trail, elastic relax), re-click squish, 1.1x icon hover zoom, and a gliding tooltip pill.",
         ),
         vec![
             p.example(
-                p.tr("Horizontal con etiquetas", "Horizontal with labels"),
+                p.tr("Raíl icónico (vertical y horizontal con tooltip)", "Iconic rail (vertical & horizontal with gliding tip)"),
                 None,
-                div().flex().child(horiz),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(28.0))
+                    .child(vertical_rail)
+                    .child(horiz),
                 Some("toolbar"),
             ),
             p.example(
-                p.tr("Solo iconos (compact) y vertical", "Icon-only (compact) & vertical"),
+                p.tr("Compacto e inline (show_labels)", "Compact & inline labels (show_labels)"),
                 None,
                 div()
                     .flex()
@@ -182,7 +207,7 @@ pub fn render(
                     .items_start()
                     .gap(px(24.0))
                     .child(icons_only)
-                    .child(vertical),
+                    .child(labeled),
                 None,
             ),
             p.example(p.tr("Estados", "States"), None, states, None),

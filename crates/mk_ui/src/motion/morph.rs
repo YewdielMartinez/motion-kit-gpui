@@ -204,8 +204,7 @@ impl Morph {
         self.shape.to_at(0.0, self.close_dur, ease::SIGNATURE, at);
         self.content
             .to_at(0.0, self.close_dur.mul_f32(CONTENT_OUT), ease::CLOSE, at);
-        self.face
-            .to_at(1.0, self.close_dur, ease::SIGNATURE, at);
+        self.face.to_at(1.0, self.close_dur, ease::SIGNATURE, at);
     }
 
     /// Opens or closes according to `open`.

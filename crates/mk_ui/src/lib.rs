@@ -208,10 +208,10 @@ pub use fade_in::{FadeIn, fade_in_done_at};
 pub use field::Field;
 pub use file_explorer::{
     FileChange, FileEntry, FileExplorer, FileFamily, FileSortDir, FileSortKey, FileViewMode,
-    create_folder_in, delete_entries_in, entry_highlight_at, file_dirs_to_tree,
-    file_entries_to_tree, file_extension, file_family, folder_transition_at, is_file_name_taken,
-    item_press_at, move_entries_to, rename_entry_in, sort_file_entries, unique_file_name,
-    view_switch_item_at,
+    create_folder_in, delete_entries_in, delete_shrink_at, entry_highlight_at, file_dirs_to_tree,
+    file_entries_to_tree, file_extension, file_family, folder_leaving_at, folder_transition_at,
+    is_file_name_taken, item_press_at, move_entries_to, rename_entry_in, sort_file_entries,
+    unique_file_name, view_switch_item_at,
 };
 pub use focus::{FocusNext, FocusPrev, InputModality, debug_force_focus_ring, input_modality};
 pub use heatmap::{Heatmap, HeatmapDay, HeatmapPalette, heatmap_level, heatmap_level_color};
@@ -229,8 +229,9 @@ pub use mk_icons::{
 };
 pub use motion::{
     Burst, Confetti, DISABLED_OPACITY, DrawPath, Enter, Exit, IndicatorMotion, Interaction, Morph,
-    MotionPreference, NumberFormat, RollingText, SlideIndicator, SpringValue, Stagger, Tween,
-    TweenNumber, collapse, elevation, enter, exit, press_squash, reduced_motion, ring_pulse,
+    MotionPreference, NumberFormat, ReflowContainer, ReflowEnter, ReflowItem, ReflowState,
+    RollingText, SlideIndicator, SpringValue, Stagger, Tween, TweenNumber, collapse, elevation,
+    enter, exit, press_squash, reduced_motion, reflow_container, reflow_item, ring_pulse,
     set_motion_preference, set_reduced_motion, shake, state_layer,
 };
 pub use notification_bell::{
@@ -303,8 +304,8 @@ pub use toast::{Toast, ToastAction, ToastPlacement, ToastTone, Toaster};
 pub use toast_manager::{ToastConfig, ToastEntry, ToastManager, ToastPhase};
 pub use toggle::Toggle;
 pub use toolbar::{
-    TOOLBAR_SLIME_DURATION, TOOLBAR_SLIME_LAG, Toolbar, ToolbarItem, ToolbarOrientation,
-    slime_bounds_at,
+    TOOLBAR_SLIME_DURATION, TOOLBAR_SLIME_LAG, TOOLBAR_SQUISH_DURATION, Toolbar, ToolbarItem,
+    ToolbarOrientation, slime_bounds_at, slime_cross_scale_at, slime_squish_scale_at,
 };
 pub use tooltip::{Tooltip, TooltipTimer, TooltipWrap};
 pub use tree_view::{

@@ -239,8 +239,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Explorador de dos paneles con árbol de carpetas a la izquierda, Breadcrumb + barra de acciones (Subir, Nueva carpeta, Renombrar, Eliminar, Lista/Grid), ordenación natural, renombrado inline con sacudida si el nombre existe, destello accent_soft + Enter::Pop al crear/renombrar, empuje de clic (350 ms) y transición escalonada al cambiar Lista ↔ Grid.",
-            "Dual-pane file explorer with folder tree on the left, Breadcrumb + action toolbar (Up, New folder, Rename, Delete, List/Grid), natural sorting, inline rename with shake validation, Enter::Pop + accent_soft flash on create/rename, 350 ms click squash, and staggered List ↔ Grid view transitions.",
+            "Explorador de dos paneles con deslizamiento direccional entre carpetas, Reflow FLIP en ordenación y cambios, vuelo de iconos Lista ↔ Grid, reducción de 220 ms al eliminar, renombrado inline con sacudida, destello accent_soft + Enter::Pop, arrastre con fantasma inclinado por velocidad y pulso en carpetas destino.",
+            "Dual-pane file explorer with directional folder push-slide, FLIP Reflow on sorting and CRUD, List ↔ Grid icon flight, 220 ms shrink-out delete, inline rename with shake validation, Enter::Pop + accent_soft flash, velocity-tilted drag ghost card, and drop-target ring pulse.",
         ),
         vec![p.example(
             p.tr("Explorador interactivo", "Interactive explorer"),

@@ -66,7 +66,7 @@ use crate::motion::{
     self, DISABLED_OPACITY, Enter, Interaction, Morph, Pose, Stagger, elevation, enter_pose,
     reduced_motion, state_layer,
 };
-use crate::positioner::{Align, PositionRequest, ResolvedPosition, Side, resolve_position};
+use crate::positioner::{Align, PositionRequest, Side, resolve_position};
 
 actions!(
     mk_menu,
@@ -572,6 +572,7 @@ impl MenuList {
         self
     }
 
+    #[allow(dead_code)]
     pub(crate) fn extra_overlay(mut self, el: impl IntoElement) -> Self {
         self.extra_overlay = Some(el.into_any_element());
         self
@@ -753,26 +754,29 @@ pub(crate) fn menu_item_row(env: &RowEnv, ix: usize, item: &MenuItem, pose: Pose
                     let on_hover_hl = env.on_highlight.cloned();
                     let on_click_sel = env.on_select.cloned();
                     let was_kb = env.keyboard_nav;
-                    d.cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .active(move |s| s.bg(press_bg))
-                        .on_hover(move |hovered, window, cx| {
-                            if let Some(f) = &on_hover_hl {
-                                if *hovered {
-                                    f(Some(ix), false, window, cx);
-                                } else if is_highlighted && !was_kb {
-                                    f(None, false, window, cx);
+                    let has_click = on_click_sel.is_some();
+                    d.when(has_click, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(press_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, window, cx| {
+                                if let Some(f) = &on_click_sel {
+                                    f(ix, window, cx);
                                 }
+                            })
+                    })
+                    .when_some(on_hover_hl, |d, on_hover_hl| {
+                        d.on_hover(move |hovered, window, cx| {
+                            if *hovered {
+                                on_hover_hl(Some(ix), false, window, cx);
+                            } else if is_highlighted && !was_kb {
+                                on_hover_hl(None, false, window, cx);
                             }
                         })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_, window, cx| {
-                            if let Some(f) = &on_click_sel {
-                                f(ix, window, cx);
-                            }
-                        })
+                    })
                 })
                 .when(env.any_icon, |d| {
                     d.child(
@@ -933,19 +937,21 @@ impl RenderOnce for MenuList {
             })
             .collect();
 
-        let mut panel = div()
-            .id(self.id)
-            .min_w(px(self.min_width))
-            .max_w(px(self.max_width))
-            .p(px(4.0))
-            .font_family(ty.ui_family)
-            .text_color(c.text)
-            .text_size(px(ty.ui_size_md))
-            .flex()
-            .flex_col()
-            .when(self.occlude, |d| d.occlude())
-            .key_context(CONTEXT)
-            .when_some(self.focus, |d, f| d.track_focus(&f))
+        let mut panel =
+            div()
+                .id(self.id)
+                .debug_selector(|| "menu-panel".to_string())
+                .min_w(px(self.min_width))
+                .max_w(px(self.max_width))
+                .p(px(4.0))
+                .font_family(ty.ui_family)
+                .text_color(c.text)
+                .text_size(px(ty.ui_size_md))
+                .flex()
+                .flex_col()
+                .when(self.occlude, |d| d.occlude())
+                .key_context(CONTEXT)
+                .when_some(self.focus, |d, f| d.track_focus(&f))
                 .on_action({
                     let items = items_arc.clone();
                     let on_hl = self.on_highlight.clone();
@@ -1276,19 +1282,14 @@ impl Element for MorphMenuElement {
         let final_bounds = resolved.bounds(popup_size);
         self.panel_bounds.set(final_bounds);
 
-        let frame = self
-            .morph
-            .surface_tick(window, morph_origin, final_bounds);
+        let frame = self.morph.surface_tick(window, morph_origin, final_bounds);
         let (raw_rect, progress, face_opacity, surface_opacity) = match frame {
             Some(f) => (f.rect, f.progress, f.face_opacity, f.surface_opacity),
             None => (morph_origin.unwrap_or(final_bounds), 0.0, 0.0, 0.0),
         };
         let panel_rect = Bounds::new(
             point(raw_rect.origin.x.round(), raw_rect.origin.y.round()),
-            size(
-                raw_rect.size.width.round(),
-                raw_rect.size.height.round(),
-            ),
+            size(raw_rect.size.width.round(), raw_rect.size.height.round()),
         );
 
         let start_r = match morph_origin {
@@ -1302,7 +1303,7 @@ impl Element for MorphMenuElement {
 
         let hit_bounds = panel_rect.union(&final_bounds);
         if self.open {
-            window.insert_hitbox(panel_rect, HitboxBehavior::BlockMouse);
+            window.insert_hitbox(final_bounds, HitboxBehavior::BlockMouse);
         }
 
         let content_origin = match morph_origin {
@@ -1331,11 +1332,16 @@ impl Element for MorphMenuElement {
         let delta = point(delta.x.round(), delta.y.round());
 
         if self.open {
-            window.with_content_mask(Some(ContentMask { bounds: panel_rect }), |window| {
-                window.with_element_offset(delta, |window| {
-                    self.inner.prepaint(window, cx);
-                });
-            });
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: final_bounds,
+                }),
+                |window| {
+                    window.with_element_offset(delta, |window| {
+                        self.inner.prepaint(window, cx);
+                    });
+                },
+            );
         } else {
             // Prevent hitboxes inside the shrinking menu from catching clicks while closing.
             window.with_content_mask(
@@ -1660,6 +1666,8 @@ impl RenderOnce for Menu {
         });
 
         let visible = self.open || morph_state.is_visible_at(at);
+        #[cfg(test)]
+        crate::render_log::note(&format!("{}-panel", self.id), visible);
 
         if self.open && self.esc_interceptor {
             let esc_id = ElementId::NamedChild(Box::new(base_id.clone()), "esc".into());
@@ -1781,14 +1789,15 @@ impl RenderOnce for Menu {
                 .entrance_side(resolved_side_cell.get())
                 .content_opacity(content_opacity)
                 .animate_items(self.open)
-                .occlude(self.open)
-                .scroll(scroll)
-                .on_highlight(on_highlight)
-                .on_select(on_select)
-                .on_dismiss(on_dismiss.clone())
-                .on_tab(on_tab);
+                .occlude(false)
+                .scroll(scroll);
             if self.open {
-                list = list.focus(panel_focus);
+                list = list
+                    .focus(panel_focus)
+                    .on_highlight(on_highlight)
+                    .on_select(on_select)
+                    .on_dismiss(on_dismiss.clone())
+                    .on_tab(on_tab);
             }
 
             deferred(MorphMenuElement {
@@ -1817,7 +1826,7 @@ impl RenderOnce for Menu {
         if fill {
             root = root.size_full();
         } else {
-            root = root.flex_none();
+            root = root.flex_none().items_start();
             root.style().align_self = Some(gpui::AlignSelf::FlexStart);
         }
         root.child(trigger).children(panel)
@@ -2154,9 +2163,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn menu_morph_grows_from_trigger_folds_back_on_close_and_settles_idle(
-        cx: &mut TestAppContext,
-    ) {
+    fn menu_morph_grows_from_trigger_folds_back_on_close_and_settles_idle(cx: &mut TestAppContext) {
         let _r = reduced_motion_override(false);
         let _clock = freeze_clock();
         let (view, vcx) = open_host(cx, false, false);
@@ -2194,14 +2201,14 @@ mod tests {
         crate::motion::testing::advance(Duration::from_millis(120));
         render_frame(vcx);
         assert!(
-            testing::bounds_of(vcx, "menu-panel").is_some(),
+            crate::render_log::visible("m-panel"),
             "menu panel stays visible while folding back into trigger"
         );
 
         settle(vcx);
         assert_idle(vcx);
         assert!(
-            testing::bounds_of(vcx, "menu-panel").is_none(),
+            !crate::render_log::visible("m-panel"),
             "menu panel unmounts once morph close lands"
         );
     }

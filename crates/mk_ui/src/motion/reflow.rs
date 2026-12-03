@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, Point, SharedString, Style, Window, div, point, prelude::*, px,
+    LayoutId, Length, Pixels, Point, SharedString, Size, Style, Window, div, point, prelude::*, px,
 };
 use mk_theme::motion::Ease;
 
@@ -406,6 +406,10 @@ impl Element for ReflowContainer {
         let style = Style {
             flex_grow: 1.0,
             flex_shrink: 1.0,
+            min_size: Size {
+                width: Length::Definite(px(0.0).into()),
+                height: Length::Auto,
+            },
             ..Style::default()
         };
         let layout_id = window.request_layout(style, [child_layout], cx);
@@ -491,6 +495,8 @@ pub fn reflow_item(
         }
         div()
             .relative()
+            .min_w_0()
+            .flex_shrink()
             .when(pose.offset_x.abs() > 0.1, |d| d.left(px(pose.offset_x)))
             .when(pose.offset_y.abs() > 0.1, |d| d.top(px(pose.offset_y)))
             .opacity(pose.opacity)
@@ -503,6 +509,8 @@ pub fn reflow_item(
         key,
         at,
         enter_running: pose.running,
+        flex_shrink: 1.0,
+        min_w_0: false,
         child: content,
     }
 }
@@ -513,7 +521,26 @@ pub struct ReflowItem {
     key: SharedString,
     at: Instant,
     enter_running: bool,
+    flex_shrink: f32,
+    min_w_0: bool,
     child: AnyElement,
+}
+
+impl ReflowItem {
+    /// Allows the wrapped item to shrink below its content's intrinsic minimum width (useful for
+    /// truncating trailing items inside flex rows).
+    pub fn shrink(mut self) -> Self {
+        self.flex_shrink = 1.0;
+        self.min_w_0 = true;
+        self
+    }
+
+    /// Prevents the wrapped item from shrinking inside a tight flex container.
+    pub fn flex_none(mut self) -> Self {
+        self.flex_shrink = 0.0;
+        self.min_w_0 = false;
+        self
+    }
 }
 
 impl IntoElement for ReflowItem {
@@ -559,7 +586,13 @@ impl Element for ReflowItem {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let child_layout = self.child.request_layout(window, cx);
-        let style = Style::default();
+        let mut style = Style {
+            flex_shrink: self.flex_shrink,
+            ..Style::default()
+        };
+        if self.min_w_0 {
+            style.min_size.width = Length::Definite(px(0.0).into());
+        }
         let layout_id = window.request_layout(style, [child_layout], cx);
         (layout_id, child_layout)
     }
@@ -575,7 +608,7 @@ impl Element for ReflowItem {
     ) -> Self::PrepaintState {
         let (delta, need_frame) = {
             let mut st = self.state.borrow_mut();
-            let origin = st.container_origin.unwrap_or_else(Point::default);
+            let origin = st.container_origin.unwrap_or_default();
             let rel_bounds = Bounds::new(bounds.origin - origin, bounds.size);
             let mounted = st.mounted;
             let travel_duration = st.travel_duration;
@@ -673,22 +706,25 @@ mod tests {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let at = now();
             self.state.borrow_mut().begin_frame(at);
-            let rows = div().flex().flex_col().gap(px(8.0)).children(
-                self.items.iter().enumerate().map(|(ix, &name)| {
-                    let sel = format!("rf-{name}");
-                    reflow_item(
-                        &self.state,
-                        SharedString::from(name),
-                        ix,
-                        div()
-                            .id(SharedString::from(sel.clone()))
-                            .debug_selector(move || sel.clone())
-                            .w(px(120.0))
-                            .h(px(32.0))
-                            .child(name),
-                    )
-                }),
-            );
+            let rows =
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(self.items.iter().enumerate().map(|(ix, &name)| {
+                        let sel = format!("rf-{name}");
+                        reflow_item(
+                            &self.state,
+                            SharedString::from(name),
+                            ix,
+                            div()
+                                .id(SharedString::from(sel.clone()))
+                                .debug_selector(move || sel)
+                                .w(px(120.0))
+                                .h(px(32.0))
+                                .child(name),
+                        )
+                    }));
             div()
                 .size_full()
                 .pt(px(self.scroll_y))

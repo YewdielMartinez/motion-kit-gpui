@@ -704,6 +704,8 @@ impl Render for Select {
             self.opened_at = None;
         }
         let visible = (self.open || self.morph.is_visible_at(at)) && !self.options.is_empty();
+        #[cfg(test)]
+        crate::render_log::note(&format!("{}-panel", self.id), visible);
         let panel = visible.then(|| {
             if self.open && self.trigger_bounds.get().is_none() {
                 window.refresh();
@@ -741,8 +743,8 @@ impl Render for Select {
                 // Virtualized: only the visible rows are built, each by the shared menu row.
                 let items: Rc<[MenuItem]> = items.into();
                 let prefix = base.clone();
-                let on_hl = on_highlight.clone();
-                let on_sel = on_select.clone();
+                let on_hl = self.open.then_some(on_highlight);
+                let on_sel = self.open.then_some(on_select);
                 let elapsed = self.opened_at.map(|s| at.saturating_duration_since(s));
                 let resolved_side = self.resolved_side.get();
                 let total_anim = Stagger::MENU.total(n.min(10));
@@ -757,7 +759,6 @@ impl Render for Select {
                     .text_size(px(ty.ui_size_md))
                     .flex()
                     .flex_col()
-                    .when(self.open, |d| d.occlude())
                     .when(content_opacity < 1.0, |d| d.opacity(content_opacity))
                     .child(
                         VirtualList::new(
@@ -772,8 +773,8 @@ impl Render for Select {
                                     &prefix,
                                 );
                                 env.highlighted = hi;
-                                env.on_highlight = Some(&on_hl);
-                                env.on_select = Some(&on_sel);
+                                env.on_highlight = on_hl.as_ref();
+                                env.on_select = on_sel.as_ref();
                                 range
                                     .clone()
                                     .map(|ix| {
@@ -809,10 +810,11 @@ impl Render for Select {
                             .w(px(0.0))
                             .h(px(0.0)),
                         )
-                    });
+                    })
+                    .debug_selector(|| "menu-panel".to_string());
                 layout_probe::mark(vpanel, BoxKind::Region, "menu-panel", false).into_any_element()
             } else {
-                MenuList::new(panel_id, &theme, items)
+                let mut ml = MenuList::new(panel_id, &theme, items)
                     .item_id_prefix(base.clone())
                     .min_width(width)
                     .max_width(width)
@@ -822,11 +824,12 @@ impl Render for Select {
                     .entrance_side(self.resolved_side.get())
                     .content_opacity(content_opacity)
                     .animate_items(self.open)
-                    .occlude(self.open)
-                    .scroll(self.scroll.clone())
-                    .on_highlight(on_highlight)
-                    .on_select(on_select)
-                    .into_any_element()
+                    .occlude(false)
+                    .scroll(self.scroll.clone());
+                if self.open {
+                    ml = ml.on_highlight(on_highlight).on_select(on_select);
+                }
+                ml.into_any_element()
             };
 
             deferred(MorphMenuElement {
@@ -1022,18 +1025,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn select_morph_opens_from_trigger_folds_back_and_passes_layout_audit(
-        cx: &mut TestAppContext,
-    ) {
+    fn select_morph_opens_from_trigger_folds_back_and_passes_layout_audit(cx: &mut TestAppContext) {
+        struct MorphSelectHost {
+            select: Entity<Select>,
+        }
+
+        impl Render for MorphSelectHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().p(px(24.0)).child(self.select.clone())
+            }
+        }
+
         let _r = reduced_motion_override(false);
         let _clock = freeze_clock();
-        let (view, vcx) = testing::open_window(cx, |_, cx| {
-            let select = cx.new(|cx| {
+        let (view, vcx) = testing::open_window(cx, |_, cx| MorphSelectHost {
+            select: cx.new(|cx| {
                 Select::new("morph-sel", Theme::dark(), cx)
-                    .options((0..5).map(|i| SelectOption::new(format!("o{i}"), format!("Opción {i}"))))
+                    .options(
+                        (0..5).map(|i| SelectOption::new(format!("o{i}"), format!("Opción {i}"))),
+                    )
                     .with_value("o0")
-            });
-            div().size_full().p(px(24.0)).child(select)
+            }),
         });
         assert_idle(vcx);
 
@@ -1061,16 +1077,16 @@ mod tests {
         // Esc closes the model at once, folds the morph surface back over 320 ms, then settles idle.
         press(vcx, "escape");
         vcx.run_until_parked();
-        assert!(!view.read_with(vcx, |_, _| false));
+        assert!(!view.read_with(vcx, |h, cx| h.select.read(cx).is_open()));
         crate::motion::testing::advance(Duration::from_millis(120));
         render_frame(vcx);
         assert!(
-            testing::bounds_of(vcx, "menu-panel").is_some(),
+            crate::render_log::visible("morph-sel-panel"),
             "select panel remains visible while folding back"
         );
 
         crate::motion::testing::settle(vcx);
         assert_idle(vcx);
-        assert!(testing::bounds_of(vcx, "menu-panel").is_none());
+        assert!(!crate::render_log::visible("morph-sel-panel"));
     }
 }
