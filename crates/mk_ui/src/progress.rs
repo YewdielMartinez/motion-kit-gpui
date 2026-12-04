@@ -6,15 +6,21 @@
 //! [`DitherMeter`](crate::DitherMeter).
 //!
 //! Look (`progress.css`): a `10 px` fully rounded bar or a `72 px` ring (stroke `5/48` of its
-//! size, starting at 12 o'clock) on a `surface_4` track; the accent only for the value; the value
-//! (`42 %`) beside the bar in `muted` (`text` once complete) or inside the ring at `0.24 x` size.
+//! size, starting at 12 o'clock, round caps) on a `surface_3` track (`--mk-surface-4`); the accent
+//! only for the value; the value (`42 %`) beside the bar in `muted` (`text` once complete) or
+//! inside the ring at `0.24 x` size.
+//!
+//! The value domain is `0.0..=1.0` by default. [`Progress::range`] maps another domain onto the
+//! track (the web `min`/`max`, e.g. `range(0.0, 60.0)`), and [`Progress::format_value`] replaces
+//! the default `42 %` text (the web `formatValue(value, ratio)`).
 //!
 //! # Motion & idle guarantees
 //!
 //! - **Determinate**: a value change glides over [`PROGRESS_VALUE_DURATION`] (`700 ms`,
-//!   `ease::SWATCH`) and the figure rolls (`rollDigits`, up or down with the change). Going up, a
-//!   light flashes at the head of the bar (`opacity 1 -> 0`, `scale .4 -> 1.6`, 600 ms
-//!   `power2.out`); the ring breathes (`scale 1.06` up / `0.95` down `-> 1`, 500 ms `CLICK`).
+//!   `ease::SWATCH`; [`Progress::duration`] overrides it, `0` jumps) and the figure rolls
+//!   (`rollDigits`, up or down with the change). Going up, a light flashes at the head of the bar
+//!   (`opacity 1 -> 0`, `scale .4 -> 1.6`, 600 ms `power2.out`); the ring breathes (`scale 1.06`
+//!   up / `0.95` down `-> 1`, 500 ms `CLICK`).
 //!   Reaching the maximum fires a small [`Burst`] (6 pairs, 22 px; `progress/engine.ts:145-152`).
 //!   The first render does not animate. **0 frames** at rest.
 //! - **Indeterminate**: the bar sweeps a 38 % segment from `-100 %` to `265 %` of its own width
@@ -29,10 +35,10 @@
 //! use mk_ui::progress::{Progress, ProgressKind, ProgressTone};
 //!
 //! let theme = Theme::dark();
-//! let bar = Progress::bar(&theme, 0.65)
+//! let bar = Progress::bar(&theme, 65.0)
 //!     .tone(ProgressTone::Success)
 //!     .show_value(true);
-//! let ring = Progress::ring(&theme, 0.42).size(px(48.0)).show_value(true);
+//! let ring = Progress::ring(&theme, 42.0).size(px(48.0)).show_value(true);
 //! let busy = Progress::indeterminate(&theme).kind(ProgressKind::Ring);
 //! # let _ = (bar, ring, busy);
 //! ```
@@ -50,7 +56,7 @@ use mk_theme::{
 };
 
 use crate::motion::{self, Burst, RollDirection, RollingText, Tween};
-use crate::paint::{paint_arc, paint_disc, paint_ring, rgba_bits};
+use crate::paint::{circle_point, paint_arc, paint_disc, paint_ring, rgba_bits};
 
 /// Cycle of the indeterminate bar sweep (`mk-progress-slide 1.4s`, `progress.css:60`).
 pub const PROGRESS_SLIDE_PERIOD: Duration = Duration::from_millis(1400);
@@ -76,6 +82,13 @@ const RING_STROKE_RATIO: f32 = 5.0 / 48.0;
 const VALUE_GAP: f32 = 14.0;
 /// `min-width: 4.5ch` of the value at 14 px.
 const VALUE_MIN_WIDTH: f32 = 38.0;
+/// `.mk-progress [data-mk-part='value']` font size of the linear variant (`0.875rem`).
+const BAR_VALUE_SIZE: f32 = 14.0;
+/// Ring figure size as a share of the ring (`font-size: calc(size * 0.24)`).
+const RING_VALUE_RATIO: f32 = 0.24;
+/// Radius of the head light's gradient as a share of its box (`radial-gradient(circle, ...
+/// transparent 70%)` with the default farthest-corner size: `0.7 / sqrt(2)` of the side).
+const HEAD_GRADIENT_RADIUS: f32 = 0.7 * std::f32::consts::FRAC_1_SQRT_2;
 const INDETERMINATE_BAR_WIDTH: f32 = 0.38;
 /// The segment travels to `translate: 265%` of its own width (`progress.css:121`).
 const INDETERMINATE_BAR_TRAVEL: f32 = 3.65;
@@ -105,6 +118,9 @@ fn wrap_phase(phase: f32) -> f32 {
 fn value_label(ratio: f32) -> String {
     format!("{} %", (ratio * 100.0).round() as i32)
 }
+
+/// Custom value text: receives the value in the domain of [`Progress::range`] and its ratio.
+type ValueFormat = Box<dyn Fn(f32, f32) -> String>;
 
 /// Semantic color tone for [`Progress`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,7 +228,12 @@ pub struct Progress {
     theme: Theme,
     kind: ProgressKind,
     tone: ProgressTone,
+    /// Value in the domain `min..=max` (finite; out-of-range values are clamped on read).
     value: f32,
+    min: f32,
+    max: f32,
+    format: Option<ValueFormat>,
+    duration: Duration,
     indeterminate: bool,
     height: Pixels,
     size: Pixels,
@@ -222,20 +243,73 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// Creates a determinate linear progress bar with `value` clamped to `0.0..=1.0`.
+    /// Creates a determinate linear progress bar with `value` in `0.0..=100.0`, like the web
+    /// default (`min = 0`, `max = 100`). Use [`bar_ratio`](Self::bar_ratio) for a `0.0..=1.0`
+    /// value, or [`range`](Self::range) for any other domain.
     pub fn bar(theme: &Theme, value: f32) -> Self {
+        Self::bar_ratio(theme, value).range(0.0, 100.0)
+    }
+
+    /// Creates a determinate linear progress bar with `value` as a ratio in `0.0..=1.0`.
+    pub fn bar_ratio(theme: &Theme, value: f32) -> Self {
         Self {
             id: None,
             theme: *theme,
             kind: ProgressKind::Bar,
             tone: ProgressTone::default(),
-            value: clamp_ratio(value),
+            value: if value.is_finite() { value } else { 0.0 },
+            min: 0.0,
+            max: 1.0,
+            format: None,
+            duration: PROGRESS_VALUE_DURATION,
             indeterminate: false,
             height: px(DEFAULT_BAR_HEIGHT),
             size: px(DEFAULT_RING_SIZE),
             stroke_width: None,
             show_value: false,
             track_color: None,
+        }
+    }
+
+    /// The fill ratio `0.0..=1.0` of the current value within the domain.
+    pub fn ratio(&self) -> f32 {
+        clamp_ratio((self.value - self.min) / (self.max - self.min))
+    }
+
+    /// Maps the value domain onto the track (web `min` / `max`). Ignored unless both are finite
+    /// and `max > min`. The value is kept and re-clamped into the new domain.
+    #[must_use]
+    pub fn range(mut self, min: f32, max: f32) -> Self {
+        if min.is_finite() && max.is_finite() && max > min {
+            self.min = min;
+            self.max = max;
+        }
+        self
+    }
+
+    /// Replaces the default `42 %` text. `format(value, ratio)` receives the value in the
+    /// [`range`](Self::range) domain (clamped) and its `0.0..=1.0` ratio (web `formatValue`).
+    #[must_use]
+    pub fn format_value(mut self, format: impl Fn(f32, f32) -> String + 'static) -> Self {
+        self.format = Some(Box::new(format));
+        self
+    }
+
+    /// Sets the glide duration of determinate changes (web `duration`, default `700 ms`).
+    /// [`Duration::ZERO`] jumps.
+    #[must_use]
+    pub fn duration(mut self, duration: Duration) -> Self {
+        self.duration = duration;
+        self
+    }
+
+    /// The text shown for the current value (custom format or the default percentage).
+    fn label_text(&self) -> String {
+        let ratio = self.ratio();
+        let value = self.value.clamp(self.min, self.max);
+        match &self.format {
+            Some(format) => format(value, ratio),
+            None => value_label(ratio),
         }
     }
 
@@ -247,15 +321,20 @@ impl Progress {
         self
     }
 
-    /// Creates a determinate circular progress ring with `value` clamped to `0.0..=1.0`.
+    /// Creates a determinate circular progress ring with `value` in `0.0..=100.0` (web default).
     pub fn ring(theme: &Theme, value: f32) -> Self {
         Self::bar(theme, value).kind(ProgressKind::Ring)
+    }
+
+    /// Creates a determinate circular progress ring with `value` as a ratio in `0.0..=1.0`.
+    pub fn ring_ratio(theme: &Theme, value: f32) -> Self {
+        Self::bar_ratio(theme, value).kind(ProgressKind::Ring)
     }
 
     /// Creates an indeterminate progress indicator (`ProgressKind::Bar` by default; chain
     /// `.kind(ProgressKind::Ring)` for a spinning ring).
     pub fn indeterminate(theme: &Theme) -> Self {
-        Self::bar(theme, 0.0).with_indeterminate(true)
+        Self::bar_ratio(theme, 0.0).with_indeterminate(true)
     }
 
     /// Sets whether this indicator renders as a linear bar or a circular ring.
@@ -310,7 +389,8 @@ impl Progress {
         self
     }
 
-    /// Overrides the track background color (default `theme.colors.surface_4`).
+    /// Overrides the track background color (default `theme.colors.surface_3`, the web
+    /// `--mk-surface-4` step).
     #[must_use]
     pub fn track_color(mut self, color: Rgba) -> Self {
         self.track_color = Some(color);
@@ -325,7 +405,7 @@ fn paint_head_light(window: &mut Window, cx: f32, cy: f32, diameter: f32, color:
     if alpha <= 0.001 || diameter <= 0.0 {
         return;
     }
-    let outer = diameter * 0.5 * 0.7;
+    let outer = diameter * HEAD_GRADIENT_RADIUS;
     let step_alpha = alpha / RINGS as f32;
     for k in (0..RINGS).rev() {
         let r = outer * (k + 1) as f32 / RINGS as f32;
@@ -361,23 +441,29 @@ impl RenderOnce for Progress {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = self.theme.colors;
         let fill_color = self.tone.color(&self.theme);
-        let track_color = self.track_color.unwrap_or(c.surface_4);
+        // `--mk-progress-track: var(--mk-surface-4)`, i.e. the 4th surface step (`surface_3`).
+        let track_color = self.track_color.unwrap_or(c.surface_3);
         let indeterminate = self.indeterminate;
-        let target_value = self.value;
+        let target_value = self.ratio();
+        let target_label = self.label_text();
+        let duration = self.duration;
         let reduced = motion::reduced_motion();
         let complete = !indeterminate && target_value >= 1.0;
 
         let ring_size = self.size.max(px(8.0));
+        // The web inherits `font-family: var(--mk-font)` (DM Sans) from the root. Its ring figure
+        // also uses `letter-spacing: -0.02em`, which gpui 0.2.2 cannot set: the figure keeps the
+        // font's default tracking. (`RollingText` already draws every digit at the widest advance,
+        // so the web `font-variant-numeric: tabular-nums` holds.)
+        let ui_family = self.theme.typography.ui_family;
         let (label_size, label_color) = match self.kind {
-            ProgressKind::Bar => (
-                self.theme.typography.ui_size_sm.max(14.0),
-                if complete { c.text } else { c.muted },
-            ),
-            ProgressKind::Ring => ((f32::from(ring_size) * 0.24).max(8.5), c.text),
+            ProgressKind::Bar => (BAR_VALUE_SIZE, if complete { c.text } else { c.muted }),
+            ProgressKind::Ring => (f32::from(ring_size) * RING_VALUE_RATIO, c.text),
         };
         let label_key = (rgba_bits(label_color), label_size.to_bits());
         let make_label = move |text: &str| {
             RollingText::new(text)
+                .font_family(ui_family)
                 .text_size(px(label_size))
                 .line_height(px((label_size * 1.25).ceil()))
                 .font_weight(FontWeight::MEDIUM)
@@ -398,7 +484,7 @@ impl RenderOnce for Progress {
             prev_prev_value: target_value,
             colliding: false,
             was_indeterminate: indeterminate,
-            label: make_label(&value_label(target_value)),
+            label: make_label(&target_label),
             label_key,
             head_at: None,
             breath: None,
@@ -423,7 +509,7 @@ impl RenderOnce for Progress {
                 st.prev_value = target_value;
                 st.prev_prev_value = target_value;
                 st.tween.set(target_value);
-                st.label.jump_to(value_label(target_value));
+                st.label.jump_to(target_label.clone());
             } else if (st.prev_value - target_value).abs() > 1e-5 {
                 if !has_explicit_id && (target_value - st.prev_prev_value).abs() <= 1e-5 {
                     st.colliding = true;
@@ -431,22 +517,22 @@ impl RenderOnce for Progress {
                 let previous = st.prev_value;
                 st.prev_prev_value = std::mem::replace(&mut st.prev_value, target_value);
                 let up = target_value >= previous;
-                if reduced || st.colliding {
-                    // Two id-less instances sharing one state key: no motion at all.
+                if reduced || st.colliding || duration.is_zero() {
+                    // Reduced motion, a zero duration, or two id-less instances sharing one
+                    // state key: the final state at once, no motion.
                     st.tween.set(target_value);
-                    st.label.jump_to(value_label(target_value));
+                    st.label.jump_to(target_label.clone());
                     st.head_at = None;
                     st.breath = None;
                     st.burst_at = None;
                 } else {
-                    st.tween
-                        .to(target_value, PROGRESS_VALUE_DURATION, ease::SWATCH);
+                    st.tween.to(target_value, duration, ease::SWATCH);
                     let dir = if up {
                         RollDirection::Up
                     } else {
                         RollDirection::Down
                     };
-                    st.label.set_with(value_label(target_value), dir);
+                    st.label.set_with(target_label.clone(), dir);
                     if up {
                         st.head_at = Some(at);
                     }
@@ -626,6 +712,17 @@ impl RenderOnce for Progress {
                         } else {
                             (-FRAC_PI_2, value * TAU)
                         };
+                        if !indeterminate && value <= 1e-4 {
+                            // `stroke-dasharray: 0 C` with round caps paints a dot at 12 o'clock.
+                            let cap = circle_point(centre, radius, start_rad);
+                            paint_disc(
+                                window,
+                                f32::from(cap.x),
+                                f32::from(cap.y),
+                                stroke * 0.5,
+                                fill_color,
+                            );
+                        }
                         paint_arc(
                             window, centre, radius, stroke, start_rad, sweep_rad, fill_color,
                         );
@@ -672,13 +769,34 @@ mod tests {
     #[test]
     fn value_is_clamped_and_sanitized() {
         let t = Theme::dark();
-        assert_eq!(Progress::bar(&t, -0.5).value, 0.0);
-        assert_eq!(Progress::bar(&t, 0.42).value, 0.42);
-        assert_eq!(Progress::bar(&t, 2.5).value, 1.0);
-        assert_eq!(Progress::bar(&t, f32::NAN).value, 0.0);
-        assert_eq!(Progress::bar(&t, f32::INFINITY).value, 0.0);
-        assert_eq!(Progress::ring(&t, -1.0).value, 0.0);
-        assert_eq!(Progress::ring(&t, 1.8).value, 1.0);
+        assert_eq!(Progress::bar_ratio(&t, -0.5).ratio(), 0.0);
+        assert_eq!(Progress::bar_ratio(&t, 0.42).ratio(), 0.42);
+        assert_eq!(Progress::bar_ratio(&t, 2.5).ratio(), 1.0);
+        assert_eq!(Progress::bar_ratio(&t, f32::NAN).ratio(), 0.0);
+        assert_eq!(Progress::bar_ratio(&t, f32::INFINITY).ratio(), 0.0);
+        assert_eq!(Progress::ring_ratio(&t, -1.0).ratio(), 0.0);
+        assert_eq!(Progress::ring_ratio(&t, 1.8).ratio(), 1.0);
+    }
+
+    #[test]
+    fn range_maps_the_domain_and_formats_like_the_web() {
+        // progress/engine.ts: ratio = (v - min) / (max - min), formatValue(v, ratio).
+        let t = Theme::dark();
+        let goal = Progress::ring(&t, 48.0).range(0.0, 60.0);
+        assert!((goal.ratio() - 0.8).abs() < 1e-6);
+        assert_eq!(goal.label_text(), "80 %");
+        let goal = goal.format_value(|v, _| format!("{v:.0} h"));
+        assert_eq!(goal.label_text(), "48 h");
+        // Out of the domain it clamps; an invalid range is ignored.
+        assert_eq!(
+            Progress::ring(&t, 90.0).range(0.0, 60.0).label_text(),
+            "100 %"
+        );
+        assert_eq!(Progress::bar_ratio(&t, 0.5).range(3.0, 3.0).ratio(), 0.5);
+        assert_eq!(
+            Progress::bar_ratio(&t, 0.5).range(f32::NAN, 1.0).ratio(),
+            0.5
+        );
     }
 
     #[test]
@@ -741,7 +859,9 @@ mod tests {
             let el = if self.indeterminate {
                 Progress::indeterminate(&t).kind(self.kind)
             } else {
-                Progress::bar(&t, 0.6).kind(self.kind).show_value(true)
+                Progress::bar_ratio(&t, 0.6)
+                    .kind(self.kind)
+                    .show_value(true)
             };
             let root = div()
                 .w(px(360.0))
@@ -750,7 +870,11 @@ mod tests {
                 .flex_col()
                 .gap(px(12.0))
                 .child(el)
-                .child(Progress::ring(&t, 0.75).size(px(40.0)).show_value(true));
+                .child(
+                    Progress::ring_ratio(&t, 0.75)
+                        .size(px(40.0))
+                        .show_value(true),
+                );
             mark(root, BoxKind::Region, "progress-root", false)
         }
     }
@@ -787,7 +911,7 @@ mod tests {
         impl Render for DynamicHost {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let t = Theme::dark();
-                Progress::bar(&t, self.value)
+                Progress::bar_ratio(&t, self.value)
                     .id("dyn-prog")
                     .kind(self.kind)
                     .show_value(true)

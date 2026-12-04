@@ -85,8 +85,10 @@ const ROWS: [(&str, &str, &str, &str, RowStatus); 6] = [
 pub mod action_button;
 pub mod activity_feed;
 pub mod async_state;
+pub mod attachments;
 pub mod breadcrumb;
 pub mod button;
+pub mod calendar;
 pub mod card;
 pub mod chart;
 pub mod chart_tooltip;
@@ -109,6 +111,7 @@ pub mod fade_in;
 pub mod file_explorer;
 pub mod focus_card;
 pub mod heatmap;
+pub mod hover_card;
 pub mod icon_button;
 pub mod json_viewer;
 pub mod list;

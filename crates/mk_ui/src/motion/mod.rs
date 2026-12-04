@@ -10,6 +10,9 @@
 //! | [`SpringValue`] | A physical spring with velocity: retargeting keeps the inertia; it settles and stops. |
 //! | [`Lerp`] | Interpolation for `f32`, [`Pixels`](gpui::Pixels), `Point`, `Size`, `Bounds`, `Rgba`, `Hsla`. |
 //! | [`stagger`] / [`Stagger`] | Per-item progress inside **one** container animation (the web `TIMING` presets). |
+//! | [`FlowIn`] / [`flow_in`] | The web `flowInMenu` / `flowInForm` / `flowInPalette` entrances as reusable pose presets. |
+//! | [`HoverIntent`] | Open / close delay hysteresis for tooltips, hover cards and previews. |
+//! | [`elastic_out`] / [`back_out`] | GSAP 3's exact `elastic.out` and `back.out` curves (`core/gsap.ts`). |
 //! | [`state_layer`] / [`Interaction`] / [`DISABLED_OPACITY`] | Material state layer (hover 8 %, focus / press 10 %), disabled at 0.38. |
 //! | [`elevation`] | `shadow(theme)` / `shadow_soft(theme)`: the web `--mk-shadow*` layers as `BoxShadow`s. |
 //! | [`duration`] | The web scale for control state transitions: 250 / 450 / 700 ms. |
@@ -120,9 +123,21 @@ pub use state::{
 };
 pub use tween::Tween;
 
+// Lote 9 primitives: the web `flowIn` entrances, the exact GSAP curves and the hover-intent timing.
+mod flow_in;
+mod gsap_curves;
+mod hover_intent;
+
+pub use flow_in::{FlowIn, flow_in};
+pub use gsap_curves::{
+    BACK_DEFAULT_OVERSHOOT, BackOut, ELASTIC_WEB, ElasticOut, back_out, elastic_out,
+};
+pub use hover_intent::HoverIntent;
+
 // Lotes 1b-1e: one file each, re-exported item by item so the public API is exactly this list
 // (the helpers they share live in the private `internal` module).
 mod burst;
+mod chips;
 mod collapse;
 mod confetti;
 mod draw_path;
@@ -138,6 +153,10 @@ mod row_enter;
 mod shake;
 
 pub use burst::{Burst, BurstDot, BurstRing};
+pub use chips::{
+    CHIP_ENTER_DURATION, CHIP_ENTER_SCALE, CHIP_EXIT_DURATION, CHIP_EXIT_SCALE, CHIP_STAGGER,
+    ChipExitPose, ChipMotion, chip_exit_pose_at,
+};
 pub use collapse::{
     COLLAPSE_DURATION, collapse, collapse_amount_at, collapse_done, collapse_done_at,
     collapse_height_at,

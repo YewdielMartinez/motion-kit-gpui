@@ -2,12 +2,12 @@
 
 use std::time::Instant;
 
-use gpui::{AnyElement, Window, div, prelude::*, px};
+use gpui::{AnyElement, Window, div, prelude::*, px, relative};
 use mk_theme::motion::spring;
 use mk_ui::SegmentedControl;
 use mk_ui::motion::{
-    DISABLED_OPACITY, Interaction, SpringValue, Stagger, Tween, duration, ease, elevation, now,
-    request_frame, state_layer,
+    DISABLED_OPACITY, FlowIn, Interaction, Pose, SpringValue, Stagger, Tween, duration, ease,
+    elevation, now, request_frame, state_layer,
 };
 
 use super::{State, controls, on_change, play, well};
@@ -28,11 +28,21 @@ const PRESETS: [(&str, Stagger); 4] = [
 ];
 const BARS: usize = 10;
 
+/// The web `flowIn` presets of the entrance demo.
+const FLOW_PRESETS: [(&str, FlowIn); 3] = [
+    ("Menu", FlowIn::menu()),
+    ("Form", FlowIn::form()),
+    ("Palette", FlowIn::palette()),
+];
+const FLOW_CARDS: usize = 3;
+
 pub struct Demo {
     tween: Tween<f32>,
     spring: SpringValue,
     preset: usize,
     stagger_at: Option<Instant>,
+    flow_preset: usize,
+    flow_at: Option<Instant>,
 }
 
 impl Default for Demo {
@@ -42,6 +52,8 @@ impl Default for Demo {
             spring: SpringValue::new(0.0, spring::PRESS),
             preset: 0,
             stagger_at: None,
+            flow_preset: 0,
+            flow_at: None,
         }
     }
 }
@@ -216,6 +228,74 @@ fn stage_running(stage: gpui::Div) -> gpui::Div {
     )
 }
 
+fn flow_block(g: &mut Gallery, p: &P) -> AnyElement {
+    let c = p.t.colors;
+    let (preset, at) = {
+        let st = g.state::<State>();
+        (st.basics.flow_preset, st.basics.flow_at)
+    };
+    let entrance = FLOW_PRESETS[preset].1;
+    let elapsed = at.map(|s| now().saturating_duration_since(s));
+    let running = elapsed.is_some_and(|e| entrance.running(FLOW_CARDS, e));
+    let cards = (0..FLOW_CARDS).map(|ix| {
+        let pose = elapsed.map_or(Pose::REST, |e| entrance.pose(ix, FLOW_CARDS, e));
+        let card = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(12.0))
+            .bg(c.surface_3)
+            .text_size(px(12.0))
+            .text_color(c.text)
+            .opacity(pose.opacity)
+            .child(format!("#{ix}"));
+        let card = if pose.is_rest() {
+            card.w(px(96.0)).h(px(52.0))
+        } else {
+            card.w(relative(pose.scale)).h(px(52.0 * pose.scale))
+        };
+        div()
+            .w(px(104.0))
+            .h(px(64.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .child(card)
+    });
+    let preset_row = SegmentedControl::new("flow-preset", &p.t, FLOW_PRESETS.map(|(name, _)| name))
+        .compact(true)
+        .track(c.surface_2)
+        .selected(preset)
+        .on_change(on_change(&p.this, |s, ix| {
+            s.basics.flow_preset = ix;
+            s.play();
+            s.basics.flow_at = Some(now());
+        }));
+    let stage = well(p)
+        .child(controls(12.0).children(cards))
+        .child(
+            controls(12.0)
+                .child(play(p, "flow-play", p.tr("Reproducir", "Play"), |s| {
+                    s.basics.flow_at = Some(now());
+                }))
+                .child(preset_row),
+        )
+        .child(p.caption(p.tr(
+            "flowInMenu (90 %, último primero, 100 ms de espera), flowInForm (90 %) y flowInPalette (50 %, 100 ms, 10 ms de separación). Sin blur: la opacidad entra en e².",
+            "flowInMenu (90 %, last first, 100 ms delay), flowInForm (90 %) and flowInPalette (50 %, 100 ms, 10 ms apart). No blur: opacity enters on e².",
+        )));
+    p.example(
+        "FlowIn",
+        Some(p.tr(
+            "Las entradas flowIn de la web como presets reutilizables: escalado inicial, orden inverso, escalonado, desplazamiento y curva. Una animación por contenedor; cero frames en reposo.",
+            "The web flowIn entrances as reusable presets: start scale, reverse order, stagger, offset and curve. One animation per container; zero frames at rest.",
+        )),
+        if running { stage_running(stage) } else { stage },
+        Some("motion-flow-in"),
+    )
+}
+
 fn layer_block(p: &P) -> AnyElement {
     let t = p.t;
     let c = t.colors;
@@ -311,6 +391,7 @@ pub fn blocks(g: &mut Gallery, p: &P, window: &mut Window) -> Vec<AnyElement> {
         tween_block(g, p, window),
         spring_block(g, p, window),
         stagger_block(g, p),
+        flow_block(g, p),
         layer_block(p),
     ]
 }

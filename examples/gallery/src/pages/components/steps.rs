@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px};
+use mk_theme::Theme;
 use mk_ui::steps::{StepDirection, StepIndicator, StepItem, StepLayout, StepState, Steps};
 use mk_ui::{SegmentedControl, Toggle, motion};
 
@@ -39,34 +40,16 @@ fn wizard_items(p: &P) -> Vec<StepItem> {
     ]
 }
 
-fn step_body(p: &P, current: usize, finished_count: u32) -> AnyElement {
-    let c = p.t.colors;
-    let (heading, detail, meta) = match current {
-        0 => (
-            p.tr("Configura tu cuenta", "Configure your account"),
-            p.tr(
-                "Define el correo principal y el método de autenticación antes de crear el espacio.",
-                "Choose the primary email and authentication method before creating the workspace.",
-            ),
-            p.tr("Paso 1 · Perfil base", "Step 1 · Base profile"),
-        ),
-        1 => (
-            p.tr("Ajustes del espacio de trabajo", "Workspace settings"),
-            p.tr(
-                "Selecciona la región cercana y la cuota de almacenamiento inicial.",
-                "Pick the nearest region and initial storage quota.",
-            ),
-            p.tr("Paso 2 · us-east · 20 GB", "Step 2 · us-east · 20 GB"),
-        ),
-        _ => (
-            p.tr("Todo listo para finalizar", "Ready to finish"),
-            p.tr(
-                "Revisa el resumen y pulsa Finalizar para confirmar el asistente.",
-                "Review the summary and press Finish to complete the wizard.",
-            ),
-            p.tr("Paso 3 · Verificado", "Step 3 · Verified"),
-        ),
-    };
+fn step_body(
+    t: &Theme,
+    heading: &'static str,
+    detail: &'static str,
+    meta: &'static str,
+    completed_label: &'static str,
+    current: usize,
+    finished_count: u32,
+) -> AnyElement {
+    let c = t.colors;
 
     div()
         .w_full()
@@ -102,7 +85,7 @@ fn step_body(p: &P, current: usize, finished_count: u32) -> AnyElement {
                         .text_color(c.muted)
                         .whitespace_nowrap()
                         .child(if finished_count > 0 && current == 2 {
-                            format!("{} · #{finished_count}", p.tr("Completado", "Completed"))
+                            format!("{completed_label} · #{finished_count}")
                         } else {
                             meta.to_string()
                         }),
@@ -167,6 +150,47 @@ pub fn render(
             });
         });
 
+    let bodies: Vec<(&'static str, &'static str, &'static str)> = vec![
+        (
+            p.tr("Configura tu cuenta", "Configure your account"),
+            p.tr(
+                "Define el correo principal y el método de autenticación antes de crear el espacio.",
+                "Choose the primary email and authentication method before creating the workspace.",
+            ),
+            p.tr("Paso 1 · Perfil base", "Step 1 · Base profile"),
+        ),
+        (
+            p.tr("Ajustes del espacio de trabajo", "Workspace settings"),
+            p.tr(
+                "Selecciona la región cercana y la cuota de almacenamiento inicial.",
+                "Pick the nearest region and initial storage quota.",
+            ),
+            p.tr("Paso 2 · us-east · 20 GB", "Step 2 · us-east · 20 GB"),
+        ),
+        (
+            p.tr("Todo listo para finalizar", "Ready to finish"),
+            p.tr(
+                "Revisa el resumen y pulsa Finalizar para confirmar el asistente.",
+                "Review the summary and press Finish to complete the wizard.",
+            ),
+            p.tr("Paso 3 · Verificado", "Step 3 · Verified"),
+        ),
+    ];
+    let body_theme = *t;
+    let completed_label = p.tr("Completado", "Completed");
+    let body_for = move |ix: usize| {
+        let (heading, detail, meta) = bodies[ix.min(bodies.len() - 1)];
+        vec![step_body(
+            &body_theme,
+            heading,
+            detail,
+            meta,
+            completed_label,
+            ix,
+            finished_count,
+        )]
+    };
+
     let this_sel = p.this.clone();
     let this_prev = p.this.clone();
     let this_next = p.this.clone();
@@ -186,7 +210,7 @@ pub fn render(
                 .prev_label(p.tr("Anterior", "Previous"))
                 .next_label(p.tr("Siguiente", "Next"))
                 .finish_label(p.tr("Finalizar", "Finish"))
-                .content(step_body(p, current, finished_count))
+                .content_for(body_for)
                 .on_select(move |ix, _, cx| {
                     this_sel.update(cx, |g, cx| {
                         let st = g.state::<StepsPageState>();
@@ -383,14 +407,14 @@ pub fn render(
         .rounded(px(12.0))
         .bg(c.bg)
         .child(p.caption(p.tr(
-            "Paridad web (stepper / steps): cuatro layouts (Horizontal, Vertical, Compact y Dots con cápsula activa de 20 px frente a 8 px), AnimatedCheck de 300 ms al completar un paso, conectores animados de 300 ms y el contenido del paso nuevo cae desde −20 px (flowIn: 500 ms, curva FLOW, 50 ms entre elementos). En modo busy bloquea avance/retroceso y muestra Spinner en el botón primario. Cero frames en reposo y salto instantáneo bajo movimiento reducido.",
-            "Web parity (stepper / steps): four layouts (Horizontal, Vertical, Compact, and Dots with 20 px active capsule vs 8 px idle dots), 300 ms AnimatedCheck on step completion, 300 ms animated connectors, and the new step's content drops in from −20 px (flowIn: 500 ms FLOW, 50 ms between items). Busy mode locks navigation and renders Spinner inside the primary action button. Zero frames at rest and instant state under reduced motion.",
+            "Paridad web (stepper / steps): cuatro layouts (Horizontal, Vertical, Compact y Dots con cápsula activa de 28 px frente a 8 px), marcadores de 36 px con número de 13 px, check textual y superficies del stepper web, y el contenido del paso actual sale hacia abajo (flowOut: 500 ms, curva FLOW, 50 ms entre elementos) antes de que el nuevo caiga desde −20 px (flowIn: 500 ms). El stepper web no dibuja conectores. En modo busy bloquea avance/retroceso y muestra Spinner en el botón primario. Cero frames en reposo y salto instantáneo bajo movimiento reducido.",
+            "Web parity (stepper / steps): four layouts (Horizontal, Vertical, Compact, and Dots with 28 px active capsule vs 8 px idle dots), 36 px markers with 13 px numbers, the web stepper's textual check and surfaces, and the current step's content sinking down (flowOut: 500 ms FLOW, 50 ms between items) before the next one drops in from −20 px (flowIn: 500 ms). The web stepper does not render connectors. Busy mode locks navigation and renders Spinner inside the primary action button. Zero frames at rest and instant state under reduced motion.",
         )));
 
     p.section_page(
         p.tr(
-            "Indicadores de progreso por pasos (StepIndicator) y asistentes completos (Steps) con cuatro diseños, conectores animados y transición lateral de contenido.",
-            "Multi-step progress indicators (StepIndicator) and full wizards (Steps) with four layouts, animated connectors, and lateral content transitions.",
+            "Indicadores de progreso por pasos (StepIndicator) y asistentes completos (Steps) con cuatro diseños y transición de contenido.",
+            "Multi-step progress indicators (StepIndicator) and full wizards (Steps) with four layouts and animated content transitions.",
         ),
         vec![
             p.example(
@@ -409,7 +433,7 @@ pub fn render(
                     "Horizontal, Vertical (with Error), Compact, and interactive Dots.",
                 )),
                 layouts_grid,
-                None,
+                Some("step-indicator"),
             ),
             p.example(
                 p.tr("Estados", "States"),

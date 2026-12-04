@@ -99,10 +99,6 @@ impl TextSwap {
     }
 }
 
-thread_local! {
-    static LAST_HIDDEN_AT: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
 fn bubble_colors(theme: &Theme) -> (Rgba, Rgba, Rgba) {
     let roles = theme.mk_roles();
     let mut bg = rgb(roles.glass_inverse);
@@ -408,33 +404,7 @@ impl Render for Tooltip {
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TooltipTimer {
-    delay: Duration,
-    grace: Duration,
-    close_delay: Duration,
-    hovered: bool,
-    focused: bool,
-    phase: TipPhase,
-    epoch: u64,
-}
-
-/// Where a tooltip is in its life.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TipPhase {
-    Hidden,
-    /// Waiting for the open delay.
-    Waiting,
-    /// On screen since `at`; `warm` when it skipped the delay.
-    Shown {
-        at: Instant,
-        warm: bool,
-    },
-    /// Still on screen, hiding when the close delay ends.
-    Hiding {
-        at: Instant,
-        warm: bool,
-    },
-    /// Hidden by `Esc` until pointer and focus leave.
-    Dismissed,
+    intent: motion::HoverIntent,
 }
 
 impl TooltipTimer {
@@ -447,241 +417,123 @@ impl TooltipTimer {
 
     pub fn new() -> Self {
         Self {
-            delay: Self::DEFAULT_DELAY,
-            grace: Self::DEFAULT_GRACE,
-            close_delay: Self::DEFAULT_CLOSE_DELAY,
-            hovered: false,
-            focused: false,
-            phase: TipPhase::Hidden,
-            epoch: 0,
+            intent: motion::HoverIntent::default(),
         }
     }
 
     pub fn with_delay(mut self, delay: Duration) -> Self {
-        self.delay = delay;
+        self.intent.set_open_delay(delay);
         self
     }
 
     pub fn with_grace(mut self, grace: Duration) -> Self {
-        self.grace = grace;
+        self.intent.set_grace(grace);
         self
     }
 
     /// Delay before hiding (`Duration::ZERO` hides at once).
     pub fn with_close_delay(mut self, close_delay: Duration) -> Self {
-        self.close_delay = close_delay;
+        self.intent.set_close_delay(close_delay);
         self
     }
 
     pub fn set_delay(&mut self, delay: Duration) {
-        self.delay = delay;
+        self.intent.set_open_delay(delay);
     }
 
     pub fn set_grace(&mut self, grace: Duration) {
-        self.grace = grace;
+        self.intent.set_grace(grace);
     }
 
     pub fn delay(&self) -> Duration {
-        self.delay
+        self.intent.open_delay()
     }
 
     pub fn grace(&self) -> Duration {
-        self.grace
+        self.intent.grace()
     }
 
     pub fn close_delay(&self) -> Duration {
-        self.close_delay
+        self.intent.close_delay()
     }
 
     pub fn is_visible(&self) -> bool {
-        matches!(self.phase, TipPhase::Shown { .. } | TipPhase::Hiding { .. })
+        self.intent.is_visible()
     }
 
     pub fn is_active(&self) -> bool {
-        self.hovered || self.focused
+        self.intent.is_active()
     }
 
     pub fn is_hovered(&self) -> bool {
-        self.hovered
+        self.intent.is_hovered()
     }
 
     pub fn is_focused(&self) -> bool {
-        self.focused
+        self.intent.is_focused()
     }
 
     pub fn epoch(&self) -> u64 {
-        self.epoch
+        self.intent.epoch()
     }
 
     pub fn shown_at(&self) -> Option<Instant> {
-        match self.phase {
-            TipPhase::Shown { at, .. } | TipPhase::Hiding { at, .. } => Some(at),
-            _ => None,
-        }
+        self.intent.shown_at()
     }
 
     /// Whether the tooltip opened within the warm window (`< grace` after another tooltip hid).
     pub fn is_warm(&self) -> bool {
-        matches!(
-            self.phase,
-            TipPhase::Shown { warm: true, .. } | TipPhase::Hiding { warm: true, .. }
-        )
+        self.intent.is_warm()
     }
 
     /// Timestamp when the most recent tooltip closed on this thread.
     pub fn last_hidden_at() -> Option<Instant> {
-        LAST_HIDDEN_AT.with(Cell::get)
+        motion::HoverIntent::last_hidden_at()
     }
 
     /// Clears the thread-local grace timestamp (primarily for deterministic tests).
     pub fn clear_last_hidden() {
-        LAST_HIDDEN_AT.with(|c| c.set(None));
+        motion::HoverIntent::clear_last_hidden();
     }
 
     /// Whether `now` falls inside the warm window (`< grace` after the previous tooltip closed).
     pub fn in_warm_window(&self, now: Instant) -> bool {
-        Self::last_hidden_at()
-            .and_then(|closed| now.checked_duration_since(closed))
-            .is_some_and(|elapsed| elapsed < self.grace)
+        self.intent.in_warm_window(now)
     }
 
     /// Delay required to open at `now`: `Duration::ZERO` with keyboard focus (web: focus shows it
     /// at once) or when another tooltip closed within `< grace`.
     pub fn effective_delay(&self, now: Instant) -> Duration {
-        if self.focused || self.delay.is_zero() || self.in_warm_window(now) {
-            Duration::ZERO
-        } else {
-            self.delay
-        }
+        self.intent.effective_delay(now)
     }
 
     /// Updates pointer hover state. Returns `Some((epoch, wait))` when [`fire`](Self::fire) must
     /// be scheduled (an open delay or a close delay); `None` when nothing is pending.
     pub fn set_hovered(&mut self, hovered: bool, now: Instant) -> Option<(u64, Duration)> {
-        if self.hovered == hovered {
-            return None;
-        }
-        let was_active = self.is_active();
-        self.hovered = hovered;
-        self.sync_active(was_active, now)
+        self.intent.set_hovered(hovered, now)
     }
 
     /// Updates keyboard focus state. Same contract as [`TooltipTimer::set_hovered`].
     pub fn set_focused(&mut self, focused: bool, now: Instant) -> Option<(u64, Duration)> {
-        if self.focused == focused {
-            return None;
-        }
-        let was_active = self.is_active();
-        self.focused = focused;
-        if was_active && focused && self.phase == TipPhase::Waiting {
-            // Focus arriving while the hover delay runs shows it at once.
-            self.epoch = self.epoch.wrapping_add(1);
-            self.phase = TipPhase::Shown {
-                at: now,
-                warm: false,
-            };
-            return None;
-        }
-        self.sync_active(was_active, now)
-    }
-
-    fn hide_now(&mut self, now: Instant) {
-        self.phase = TipPhase::Hidden;
-        LAST_HIDDEN_AT.with(|c| c.set(Some(now)));
-    }
-
-    fn sync_active(&mut self, was_active: bool, now: Instant) -> Option<(u64, Duration)> {
-        let now_active = self.is_active();
-        if !was_active && now_active {
-            match self.phase {
-                TipPhase::Hiding { at, warm } => {
-                    // Back within the close delay: stays open.
-                    self.epoch = self.epoch.wrapping_add(1);
-                    self.phase = TipPhase::Shown { at, warm };
-                    None
-                }
-                TipPhase::Shown { .. } | TipPhase::Dismissed | TipPhase::Waiting => None,
-                TipPhase::Hidden => {
-                    let wait = self.effective_delay(now);
-                    self.epoch = self.epoch.wrapping_add(1);
-                    if wait.is_zero() {
-                        self.phase = TipPhase::Shown {
-                            at: now,
-                            warm: !self.focused && self.in_warm_window(now),
-                        };
-                        None
-                    } else {
-                        self.phase = TipPhase::Waiting;
-                        Some((self.epoch, wait))
-                    }
-                }
-            }
-        } else if was_active && !now_active {
-            self.epoch = self.epoch.wrapping_add(1);
-            match self.phase {
-                TipPhase::Shown { at, warm } if !self.close_delay.is_zero() => {
-                    self.phase = TipPhase::Hiding { at, warm };
-                    Some((self.epoch, self.close_delay))
-                }
-                TipPhase::Shown { .. } | TipPhase::Hiding { .. } => {
-                    self.hide_now(now);
-                    None
-                }
-                TipPhase::Waiting | TipPhase::Dismissed | TipPhase::Hidden => {
-                    self.phase = TipPhase::Hidden;
-                    None
-                }
-            }
-        } else {
-            None
-        }
+        self.intent.set_focused(focused, now)
     }
 
     /// Completes a scheduled step if `epoch` is still current: the open delay (shows it while the
     /// trigger is still active) or the close delay (hides it). Returns `true` when visibility
     /// changed.
     pub fn fire(&mut self, epoch: u64, now: Instant) -> bool {
-        if epoch != self.epoch {
-            return false;
-        }
-        match self.phase {
-            TipPhase::Waiting if self.is_active() => {
-                self.phase = TipPhase::Shown {
-                    at: now,
-                    warm: false,
-                };
-                true
-            }
-            TipPhase::Hiding { .. } if !self.is_active() => {
-                self.hide_now(now);
-                true
-            }
-            _ => false,
-        }
+        self.intent.fire(epoch, now)
     }
 
     /// Dismisses an open tooltip (e.g. via `Esc`), keeping it hidden until pointer and focus leave.
     /// Returns `true` if a visible tooltip was hidden.
     pub fn dismiss(&mut self, now: Instant) -> bool {
-        self.epoch = self.epoch.wrapping_add(1);
-        let was_visible = self.is_visible();
-        if was_visible {
-            LAST_HIDDEN_AT.with(|c| c.set(Some(now)));
-        }
-        self.phase = if self.is_active() {
-            TipPhase::Dismissed
-        } else {
-            TipPhase::Hidden
-        };
-        was_visible
+        self.intent.dismiss(now)
     }
 
     /// Resets state (e.g. when disabled) without updating the global grace timestamp.
     pub fn reset(&mut self) {
-        self.hovered = false;
-        self.focused = false;
-        self.phase = TipPhase::Hidden;
-        self.epoch = self.epoch.wrapping_add(1);
+        self.intent.reset();
     }
 }
 

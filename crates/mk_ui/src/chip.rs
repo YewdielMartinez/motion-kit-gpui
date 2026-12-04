@@ -1,19 +1,28 @@
 //! `Chip`: assist, filter, and input chips.
 //!
-//! The web `.mk-chip` (`css/controls/chip.css`): 32 px capsules with 16 px sides, an 8 px gap and
-//! `label-large` text on `surface-4` (`24` px when compact), Material state layers (8 % hover,
-//! 10 % press), `selected_fill()` / `on_selected()` selection colours fading in 0.25 s
-//! (`transition: background-color 0.25s ease, color 0.25s ease`), a keyboard focus ring, an
-//! optional circular 22 × 22 remove button (input chips keep 6 px on the right), and the kit's
-//! pointer press squash ([`Press`]).
+//! Assist and filter chips are the web `.mk-chip` (`css/controls/chip.css`): 32 px capsules with
+//! 16 px sides, an 8 px gap and `label-large` text on `surface-4` (mk_theme's `surface_3`), Material
+//! state layers (8 % hover, 10 % press), `selected_fill()` / `on_selected()` selection colours
+//! fading in 0.25 s (`transition: background-color 0.25s ease, color 0.25s ease`) and a 22 × 22
+//! remove button.
+//!
+//! Input chips are the ones of [`core/chips.ts`](crate::motion::chips) as rendered by
+//! `tag-input.css` / `multi-select.css`: 28 px, 8 px radius, `accent-soft` fill, 13 px / 500 label
+//! and a 20 px remove button at 70 % opacity (14 % hover fill). Their label truncates with an
+//! ellipsis and the whole chip is capped at the container width.
+//!
+//! All kinds are keyboard focusable, remove with `Backspace` / `Delete` and press-squash on click
+//! ([`Press`]). [`Chip::compact`] gives the web 24 px small size; [`Chip::scale`] is the hook for
+//! the departure animation.
 //!
 //! Stateless: the caller owns `selected` / the list of tags and re-renders from callbacks.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, ClickEvent, ElementId, IntoElement, MouseButton, RenderOnce, Rgba, SharedString, Window,
-    div, prelude::*, px,
+    App, ClickEvent, ElementId, IntoElement, KeyDownEvent, MouseButton, RenderOnce, Rgba,
+    SharedString, Window, div, prelude::*, px,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::{Theme, tokens};
@@ -25,9 +34,17 @@ use crate::press_wiring::Press;
 use crate::tooltip::Tooltip;
 
 type ToggleFn = Box<dyn Fn(bool, &mut Window, &mut App) + 'static>;
+type RemoveFn = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
+/// `.mk-chip__remove:hover` (`color-mix(in srgb, currentColor 12%, transparent)`).
 const REMOVE_HOVER_LAYER: f32 = 0.12;
+/// List-chip remove button hover (`multi-select.css` / `tag-input.css`: 14 %).
+const LIST_REMOVE_HOVER_LAYER: f32 = 0.14;
+/// Press feedback on the remove button (the kit's 16 % press layer).
 const REMOVE_PRESS_LAYER: f32 = 0.16;
+/// `.mk-chip__remove` (`22 × 22`) and the list-chip `1.25rem` (`20 × 20`).
+const REMOVE_SIZE: f32 = 22.0;
+const LIST_REMOVE_SIZE: f32 = 20.0;
 
 /// Semantic variant of a [`Chip`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,12 +79,13 @@ pub struct Chip {
     icon: Option<Icon>,
     check_when_selected: bool,
     compact: bool,
+    scale: f32,
     disabled: bool,
     focusable: bool,
     tooltip: Option<SharedString>,
     on_click: Option<ClickFn>,
     on_toggle: Option<ToggleFn>,
-    on_remove: Option<ClickFn>,
+    on_remove: Option<RemoveFn>,
 }
 
 impl Chip {
@@ -82,6 +100,7 @@ impl Chip {
             icon: None,
             check_when_selected: false,
             compact: false,
+            scale: 1.0,
             disabled: false,
             focusable: true,
             tooltip: None,
@@ -136,9 +155,19 @@ impl Chip {
         self
     }
 
-    /// Compact height (`24` px instead of `28` px).
+    /// Compact height (`24` px instead of `32` px), matching the web small size.
     pub fn compact(mut self, compact: bool) -> Self {
         self.compact = compact;
+        self
+    }
+
+    /// Multiplies every metric (height, padding, gap, font, icon, remove button) by `scale`.
+    ///
+    /// The owner uses it to animate a departure with [`chip_exit_pose_at`](crate::chip_exit_pose_at):
+    /// the module returns the pose and this shrinks the chip (`0.8` is the web leave scale). Keep it
+    /// at `1.0` at rest.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale.clamp(0.1, 2.0);
         self
     }
 
@@ -172,9 +201,13 @@ impl Chip {
         self
     }
 
-    /// Renders a 20 × 20 circular remove button (`Icon::Close`) at the trailing edge.
+    /// Renders a circular remove button (`Icon::Close`) at the trailing edge.
+    ///
+    /// `Backspace` / `Delete` on the focused chip remove it too, and on an `Input` chip with no
+    /// other click / toggle action `Enter` / `Space` remove it (the web chip focuses the chip, not
+    /// the remove button).
     pub fn on_remove(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
-        self.on_remove = Some(Box::new(f));
+        self.on_remove = Some(Rc::new(f));
         self
     }
 
@@ -203,22 +236,38 @@ impl RenderOnce for Chip {
         let c = self.theme.colors;
         let ty = self.theme.typography;
         let enabled = !self.disabled;
-        let h = if self.compact { 24.0 } else { CHIP_HEIGHT };
-        let ring_radius = h / 2.0;
+        let scale = self.scale;
+        let input = self.kind == ChipKind::Input;
 
-        let (bg_target, fg_target) = if self.selected {
+        // `.mk-chip` is a 32 px capsule on surface-4 (mk_theme counts surfaces from 0, so the web's
+        // `--mk-surface-4` is `surface_3`); the chips of tag-input / multi-select are 28 px, 8 px
+        // radius capsules on `accent-soft`.
+        let base_h = if self.compact {
+            24.0
+        } else if input {
+            28.0
+        } else {
+            CHIP_HEIGHT
+        };
+        let h = base_h * scale;
+        let radius = if input { 8.0 * scale } else { h / 2.0 };
+        let ring_radius = radius;
+
+        let (bg_target, fg_target) = if input || self.selected {
             (self.theme.selected_fill(), self.theme.on_selected())
         } else {
             (c.surface_3, c.text)
         };
 
         let body_interactive = enabled && (self.on_click.is_some() || self.on_toggle.is_some());
-        let has_remove = self.on_remove.is_some();
+        let remove_handler = self.on_remove.clone();
+        let has_remove = remove_handler.is_some();
         let remove_interactive = enabled && has_remove;
+        let keyboard_interactive = enabled && (body_interactive || remove_interactive);
 
         let id = ElementId::from(self.id.clone());
         let body_focus =
-            (body_interactive && self.focusable).then(|| focus::handle(window, cx, &id));
+            (keyboard_interactive && self.focusable).then(|| focus::handle(window, cx, &id));
 
         let (bg, fg) = window
             .use_keyed_state(
@@ -242,35 +291,70 @@ impl RenderOnce for Chip {
         let hover_bg = state_layer(fg, bg, Interaction::Hover);
         let press_bg = state_layer(fg, bg, Interaction::Press);
         let label_large = tokens::type_scale::LABEL_LARGE;
-        let icon_size = if self.compact {
+        let base_icon = if self.compact {
             14.0
         } else {
             button_icon_size()
         };
-        let text_size = if self.compact {
+        let base_text = if self.compact {
             ty.ui_size_sm
+        } else if input {
+            ty.ui_size_md
         } else {
             label_large.size
         };
-        let gap = if self.compact { 4.0 } else { 8.0 };
-        let pad_l = if self.compact { 10.0 } else { 16.0 };
-        let pad_r = if has_remove {
+        let base_gap = if input {
+            2.4
+        } else if self.compact {
+            4.0
+        } else {
+            8.0
+        };
+        let base_pad_l = if input {
+            9.6
+        } else if self.compact {
+            10.0
+        } else {
+            16.0
+        };
+        let base_pad_r = if input {
+            if has_remove { 3.2 } else { 9.6 }
+        } else if has_remove {
             if self.compact { 2.0 } else { 6.0 }
         } else if self.compact {
             10.0
         } else {
             16.0
         };
-        let remove_d = if self.compact { 20.0 } else { 22.0 };
+        let icon_size = base_icon * scale;
+        let text_size = base_text * scale;
+        let gap = base_gap * scale;
+        let pad_l = base_pad_l * scale;
+        let pad_r = base_pad_r * scale;
+        let base_remove_d = if input {
+            LIST_REMOVE_SIZE
+        } else if self.compact {
+            20.0
+        } else {
+            REMOVE_SIZE
+        };
+        let remove_d = base_remove_d * scale;
+        let remove_opacity = if input { 0.7 } else { 1.0 };
+        let remove_hover_layer = if input {
+            LIST_REMOVE_HOVER_LAYER
+        } else {
+            REMOVE_HOVER_LAYER
+        };
 
-        let remove_btn = self.on_remove.map(|on_remove| {
+        let remove_btn = remove_handler.as_ref().map(|on_remove| {
             let remove_id = ElementId::from(SharedString::from(format!("{}-remove", self.id)));
-            let remove_focus = (remove_interactive && self.focusable)
-                .then(|| focus::handle(window, cx, &remove_id));
-            let remove_hover = layer_with_alpha(fg, bg, REMOVE_HOVER_LAYER);
+            let remove_debug = format!("{}-remove", self.id);
+            let remove_hover = layer_with_alpha(fg, bg, remove_hover_layer);
             let remove_press = layer_with_alpha(fg, bg, REMOVE_PRESS_LAYER);
+            let on_remove = on_remove.clone();
             let mut btn = div()
-                .id(remove_id.clone())
+                .id(remove_id)
+                .debug_selector(move || remove_debug)
                 .occlude()
                 .size(px(remove_d))
                 .flex_none()
@@ -278,12 +362,13 @@ impl RenderOnce for Chip {
                 .items_center()
                 .justify_center()
                 .rounded_full()
+                .opacity(remove_opacity)
                 .when(remove_interactive, |d| {
                     d.cursor_pointer()
-                        .hover(move |s| s.bg(remove_hover))
+                        .hover(move |s| s.bg(remove_hover).opacity(1.0))
                         .active(move |s| s.bg(remove_press))
                 })
-                .child(icon(Icon::Close, 12.0, fg));
+                .child(icon(Icon::Close, 14.0 * scale, fg));
 
             if remove_interactive {
                 btn = btn
@@ -296,16 +381,20 @@ impl RenderOnce for Chip {
                         on_remove(ev, window, cx);
                     });
             }
-            focus::wire(
-                btn,
-                remove_focus,
-                &remove_id,
-                remove_d / 2.0,
-                self.theme.focus_ring(),
-            )
+            btn
         });
 
         let pill_id = ElementId::NamedChild(Box::new(id.clone()), "chip-pill".into());
+        let label = if input {
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(self.label.clone())
+                .into_any_element()
+        } else {
+            self.label.clone().into_any_element()
+        };
         let pill = div()
             .id(pill_id)
             .flex()
@@ -315,19 +404,20 @@ impl RenderOnce for Chip {
             .gap(px(gap))
             .pl(px(pad_l))
             .pr(px(pad_r))
-            .rounded_full()
+            .rounded(px(radius))
             .bg(bg)
             .font_family(ty.ui_family)
             .text_size(px(text_size))
             .font_weight(label_large.font_weight())
             .text_color(fg)
             .whitespace_nowrap()
+            .when(input, |d| d.min_w_0().overflow_hidden())
             .when(body_interactive, |d| {
                 d.hover(move |s| s.bg(hover_bg))
                     .active(move |s| s.bg(press_bg))
             })
             .when_some(leading, |d, ic| d.child(icon(ic, icon_size, fg)))
-            .child(self.label.clone())
+            .child(label)
             .when_some(remove_btn, |d, btn| d.child(btn));
 
         let body = if squashing.is_some() {
@@ -343,11 +433,35 @@ impl RenderOnce for Chip {
             .occlude()
             .h(px(h))
             .flex_none()
-            .rounded_full()
+            .rounded(px(radius))
+            .when(input, |d| d.max_w_full())
             .when(self.disabled, |d| d.opacity(DISABLED_OPACITY))
             .when(body_interactive, |d| d.cursor_pointer())
             .child(body);
         el = press.attach(el, window);
+
+        if remove_interactive && let Some(on_remove) = &remove_handler {
+            let on_remove = on_remove.clone();
+            // Enter / Space remove an input chip whose only action is removing it; other chips
+            // keep gpui's default "Enter / Space runs the click handler".
+            let remove_on_enter = input && !body_interactive;
+            el = el.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.modifiers.control
+                    || ev.keystroke.modifiers.alt
+                    || ev.keystroke.modifiers.platform
+                    || ev.keystroke.modifiers.function
+                {
+                    return;
+                }
+                let key = ev.keystroke.key.as_str();
+                let is_remove_key = key == "backspace" || key == "delete";
+                let is_enter = remove_on_enter && (key == "enter" || key == "space");
+                if is_remove_key || is_enter {
+                    on_remove(&ClickEvent::default(), window, cx);
+                    cx.stop_propagation();
+                }
+            });
+        }
 
         if body_interactive {
             let selected = self.selected;
@@ -586,6 +700,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn input_chip_removes_with_backspace_and_delete(cx: &mut TestAppContext) {
+        let hits = Rc::new(Cell::new(0));
+        let h = hits.clone();
+
+        struct RemoveHost(Rc<Cell<u32>>);
+        impl Render for RemoveHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let t = Theme::dark();
+                let h = self.0.clone();
+                div().p(px(12.0)).child(
+                    Chip::input("kb-del", &t, "Tag").on_remove(move |_, _, _| h.set(h.get() + 1)),
+                )
+            }
+        }
+
+        let (_v, vcx) = open_window(cx, |_, _| RemoveHost(h));
+        press(vcx, "tab backspace delete");
+        assert_eq!(hits.get(), 2, "Backspace and Delete both remove the chip");
+    }
+
+    #[gpui::test]
+    fn remove_button_is_not_a_tab_stop(cx: &mut TestAppContext) {
+        let removed = Rc::new(Cell::new(false));
+        let next_hits = Rc::new(Cell::new(0));
+        let rm = removed.clone();
+        let nh = next_hits.clone();
+
+        struct Host(Rc<Cell<bool>>, Rc<Cell<u32>>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let t = Theme::dark();
+                let rm = self.0.clone();
+                let nh = self.1.clone();
+                div()
+                    .p(px(12.0))
+                    .flex()
+                    .gap(px(8.0))
+                    .child(Chip::input("inp", &t, "Tag").on_remove(move |_, _, _| rm.set(true)))
+                    .child(
+                        Chip::new("next", &t, "Next").on_click(move |_, _, _| nh.set(nh.get() + 1)),
+                    )
+            }
+        }
+
+        let (_v, vcx) = open_window(cx, |_, _| Host(rm, nh));
+        press(vcx, "tab tab enter");
+        assert!(!removed.get(), "Tab must skip the remove button");
+        assert_eq!(
+            next_hits.get(),
+            1,
+            "the next chip takes the second tab stop"
+        );
+    }
+
+    #[gpui::test]
     fn press_squash_animates_on_click_and_is_idle_at_rest(cx: &mut TestAppContext) {
         let _r = reduced_motion_override(false);
         let _clock = freeze_clock();
@@ -635,6 +804,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn long_input_label_stays_inside_a_narrow_row(cx: &mut TestAppContext) {
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let t = Theme::dark();
+                div().w(px(180.0)).p(px(8.0)).child(
+                    Chip::input("long-tag", &t, "a-very-long-tag-that-must-truncate")
+                        .on_remove(|_, _, _| {}),
+                )
+            }
+        }
+
+        let (_v, vcx) = open_window(cx, |_, _| Host);
+        let width = f32::from(
+            bounds_of(vcx, "long-tag")
+                .expect("long tag bounds")
+                .size
+                .width,
+        );
+        assert!(width <= 164.0, "input chip clipped to its row: {width}");
+    }
+
+    #[gpui::test]
     fn chip_heights_kinds_and_builders(cx: &mut TestAppContext) {
         let t = Theme::dark();
         let assist = Chip::new("a", &t, "Assist")
@@ -667,27 +859,38 @@ mod tests {
                             .compact(true)
                             .on_click(|_, _, _| {}),
                     )
+                    .child(Chip::input("sz-input", &t, "Tag").on_remove(|_, _, _| {}))
+                    .child(
+                        Chip::input("sz-input-sm", &t, "Tag")
+                            .compact(true)
+                            .on_remove(|_, _, _| {}),
+                    )
             }
         }
 
         let (_v, vcx) = open_window(cx, |_, _| SizeHost);
-        let default_h = f32::from(
-            bounds_of(vcx, "sz-default")
-                .expect("default chip bounds")
-                .size
-                .height,
-        );
-        let compact_h = f32::from(
-            bounds_of(vcx, "sz-compact")
-                .expect("compact chip bounds")
-                .size
-                .height,
-        );
-        // `chip.css:7`: `height: 32px`.
+        let mut height = |id| {
+            f32::from(
+                bounds_of(vcx, id)
+                    .unwrap_or_else(|| panic!("{id} bounds"))
+                    .size
+                    .height,
+            )
+        };
+        // `chip.css:7`: `height: 32px`; tag-input/multi-select chips are `1.75rem` (`28`).
+        let default_h = height("sz-default");
+        let compact_h = height("sz-compact");
+        let input_h = height("sz-input");
+        let input_sm_h = height("sz-input-sm");
         assert!(
             (default_h - CHIP_HEIGHT).abs() < 0.5,
             "default height {default_h}"
         );
         assert!((compact_h - 24.0).abs() < 0.5, "compact height {compact_h}");
+        assert!((input_h - 28.0).abs() < 0.5, "input chip height {input_h}");
+        assert!(
+            (input_sm_h - 24.0).abs() < 0.5,
+            "compact input chip height {input_sm_h}"
+        );
     }
 }

@@ -5,7 +5,7 @@ use std::time::Instant;
 use gpui::{Context, Entity, IntoElement, ParentElement, Render, Window, div};
 use mk_theme::Theme;
 use mk_ui::motion;
-use mk_ui::steps::{StepDirection, StepItem, StepLayout, Steps};
+use mk_ui::steps::{StepDirection, StepIndicator, StepItem, StepLayout, Steps};
 
 struct StepsSnippetState {
     current: usize,
@@ -46,7 +46,7 @@ fn steps_wizard(
     .changed_at(changed_at)
     .busy(busy)
     .clickable_steps(true)
-    .content(div().child("Contenido del paso activo"))
+    .content_for(|ix| vec![div().child(format!("Contenido del paso {}", ix + 1)).into_any_element()])
     .on_select(move |ix, _, cx| {
         this.update(cx, |s, cx| {
             s.direction = if ix >= s.current {
@@ -77,5 +77,22 @@ fn steps_wizard(
             }
         });
     })
+    // [/]
+}
+
+fn step_indicator(theme: &Theme, current: usize) -> impl IntoElement {
+    // [step-indicator]
+    StepIndicator::new(
+        "checkout-steps",
+        theme,
+        vec![
+            StepItem::new("Cuenta").description("Credenciales"),
+            StepItem::new("Espacio").description("Región y nombre"),
+            StepItem::new("Confirmar").description("Resumen final"),
+        ],
+        current,
+    )
+    .layout(StepLayout::Horizontal)
+    .clickable(true)
     // [/]
 }

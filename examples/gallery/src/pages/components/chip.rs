@@ -1,17 +1,19 @@
 //! chip page.
 
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
-use mk_ui::{Chip, GhostButton, Icon};
+use mk_ui::{Chip, ChipMotion, GhostButton, Icon};
 
 use super::noop;
 use crate::app::Gallery;
 use crate::pages::P;
 
 const DEFAULT_TAGS: [&str; 4] = ["rust", "gpui", "motion-kit", "windows"];
+const EXTRA_TAGS: [&str; 2] = ["desktop", "accessible"];
 
 pub struct ChipDemoState {
     pub filters: [bool; 3],
     pub tags: Vec<&'static str>,
+    pub motion: ChipMotion,
 }
 
 impl Default for ChipDemoState {
@@ -19,6 +21,7 @@ impl Default for ChipDemoState {
         Self {
             filters: [true, false, false],
             tags: DEFAULT_TAGS.to_vec(),
+            motion: ChipMotion::new(),
         }
     }
 }
@@ -31,8 +34,22 @@ pub fn render(
 ) -> AnyElement {
     let t = &p.t;
     let state = g.state::<ChipDemoState>();
+    state.motion.begin_frame();
+    // Drop the chips whose departure finished on the previous frame; the rest keep reflowing.
+    let finished: Vec<&'static str> = state
+        .tags
+        .iter()
+        .copied()
+        .filter(|tag| state.motion.leave_done(tag))
+        .collect();
+    for tag in finished {
+        state.tags.retain(|&x| x != tag);
+        state.motion.clear_leave(tag);
+    }
     let filters = state.filters;
     let tags = state.tags.clone();
+    let motion = state.motion.clone();
+    let needs_reset = tags.as_slice() != DEFAULT_TAGS.as_slice();
 
     let assist = p
         .row(8.0)
@@ -71,24 +88,49 @@ pub fn render(
             })
         }));
 
+    let input_chips = tags.iter().enumerate().map(|(ix, &tag)| {
+        let scale = motion.exit_scale(tag).unwrap_or(1.0);
+        let chip = Chip::input(format!("chip-in-{tag}"), t, tag)
+            .scale(scale)
+            .on_remove({
+                let this = p.this.clone();
+                move |_, _, cx| {
+                    this.update(cx, |g, cx| {
+                        g.state::<ChipDemoState>().motion.begin_leave(tag);
+                        cx.notify();
+                    });
+                }
+            });
+        motion.item(tag, ix, chip)
+    });
     let input_row = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap(px(8.0))
-        .children(tags.iter().map(|&tag| {
-            Chip::input(format!("chip-in-{tag}"), t, tag).on_remove({
-                let this = p.this.clone();
-                move |_, _, cx| {
-                    this.update(cx, |g, cx| {
-                        g.state::<ChipDemoState>().tags.retain(|&x| x != tag);
-                        cx.notify();
-                    });
-                }
-            })
-        }))
-        .when(tags.len() < DEFAULT_TAGS.len(), |d| {
+        .children(input_chips)
+        .when(tags.len() < DEFAULT_TAGS.len() + EXTRA_TAGS.len(), |d| {
+            let this = p.this.clone();
+            d.child(
+                GhostButton::new("chip-add", t, p.tr("Añadir etiqueta", "Add tag"))
+                    .icon(Icon::Plus)
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |g, cx| {
+                            let state = g.state::<ChipDemoState>();
+                            if let Some(next) = EXTRA_TAGS
+                                .iter()
+                                .copied()
+                                .find(|tag| !state.tags.contains(tag))
+                            {
+                                state.tags.push(next);
+                            }
+                            cx.notify();
+                        });
+                    }),
+            )
+        })
+        .when(needs_reset, |d| {
             let this = p.this.clone();
             d.child(
                 GhostButton::new("chip-reset", t, p.tr("Restaurar", "Reset"))
@@ -101,6 +143,7 @@ pub fn render(
                     }),
             )
         });
+    let input_row = motion.container(input_row).into_any_element();
 
     let variants = div()
         .flex()
@@ -161,15 +204,15 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Cápsula compacta en tres roles: Assist (acción rápida), Filter (selección con accent_soft y check) e Input (etiqueta con botón circular para quitar). Pulsa cualquiera para ver el squash físico.",
-            "Compact capsule in three roles: Assist (quick action), Filter (accent_soft selection with check mark), and Input (tag with circular remove button). Click any chip to see its press_squash response.",
+            "Assist y Filter son las cápsulas de 32 px del web; Input es la etiqueta de 28 px de TagInput y MultiSelect (accent_soft, radio 8). Añade y quita etiquetas para ver la entrada pop, el FLIP de las que quedan y la salida a escala 0.8.",
+            "Assist and Filter are the web's 32 px capsules; Input is the 28 px tag of TagInput and MultiSelect (accent_soft, 8 px radius). Add and remove tags to see the pop entrance, the FLIP of the survivors and the 0.8-scale departure.",
         ),
         vec![
             p.example(
                 p.tr("Tipos: Assist, Filter e Input", "Kinds: Assist, Filter, and Input"),
                 Some(p.tr(
-                    "Los filtros cambian de estado y las etiquetas Input se pueden quitar y restaurar.",
-                    "Filter chips toggle selection and Input chips can be removed and restored.",
+                    "Los filtros cambian de estado; las etiquetas Input entran con pop, se recolocan con FLIP y salen fundiéndose.",
+                    "Filter chips toggle selection; Input chips pop in, reflow with FLIP and fold away when removed.",
                 )),
                 variants,
                 Some("chip"),

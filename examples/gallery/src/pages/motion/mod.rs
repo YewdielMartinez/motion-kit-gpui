@@ -44,6 +44,7 @@ pub const SNIPPETS: &[&str] = &[
     "motion-tween",
     "motion-spring-value",
     "motion-stagger",
+    "motion-flow-in",
     "motion-state-layer",
     "motion-press",
     "motion-shake",

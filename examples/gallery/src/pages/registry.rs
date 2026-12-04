@@ -164,6 +164,14 @@ pub static REGISTRY: &[PageDef] = &[
         components::icon_button::render,
     )
     .snippets(&["icon-button"]),
+    PageDef::new(
+        "calendar",
+        Components,
+        same("Calendar"),
+        components::calendar::render,
+    )
+    .aliases(&["range-calendar", "date-range"])
+    .snippets(&["calendar", "range-calendar"]),
     PageDef::new("chip", Components, same("Chip"), components::chip::render)
         .aliases(&["chips"])
         .snippets(&["chip"]),
@@ -448,7 +456,7 @@ pub static REGISTRY: &[PageDef] = &[
         components::steps::render,
     )
     .aliases(&["stepper", "step-indicator"])
-    .snippets(&["steps"]),
+    .snippets(&["steps", "step-indicator"]),
     PageDef::new(
         "tree-view",
         Components,
@@ -594,6 +602,22 @@ pub static REGISTRY: &[PageDef] = &[
         components::drop_zone::render,
     )
     .snippets(&["drop-zone"]),
+    PageDef::new(
+        "hover-card",
+        Components,
+        same("HoverCard"),
+        components::hover_card::render,
+    )
+    .aliases(&["hovercard"])
+    .snippets(&["hover-card"]),
+    PageDef::new(
+        "attachments",
+        Components,
+        same("Attachments"),
+        components::attachments::render,
+    )
+    .aliases(&["attachment"])
+    .snippets(&["attachments"]),
     PageDef::new(
         "focus-card",
         Components,

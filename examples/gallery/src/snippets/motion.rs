@@ -100,6 +100,22 @@ fn motion_stagger() {
     let _ = (heights, landing);
 }
 
+fn motion_flow_in() {
+    // [motion-flow-in]
+    use mk_ui::motion::{FlowIn, now};
+
+    // One start instant for the whole surface; every item derives its own pose.
+    let started: Instant = now();
+    let entrance = FlowIn::palette(); // or FlowIn::menu() / FlowIn::form()
+    let elapsed = now().saturating_duration_since(started);
+    let items = 4;
+    let pose = entrance.pose(0, items, elapsed);
+    // Paint `pose.opacity` and the scale; ask for frames only while it is still running.
+    let landing = entrance.running(items, elapsed);
+    // [/]
+    let _ = (pose.scale, landing);
+}
+
 fn motion_state_layer(theme: &Theme) -> impl IntoElement {
     // [motion-state-layer]
     use mk_ui::motion::{DISABLED_OPACITY, Interaction, elevation, state_layer};

@@ -9,11 +9,15 @@ use crate::pages::P;
 
 pub struct ProgressPageState {
     value: f32,
+    goal: f32,
 }
 
 impl Default for ProgressPageState {
     fn default() -> Self {
-        Self { value: 0.45 }
+        Self {
+            value: 0.45,
+            goal: 48.0,
+        }
     }
 }
 
@@ -77,15 +81,15 @@ pub fn render(
             p.row(20.0)
                 .items_center()
                 .child(
-                    div()
-                        .w(px(320.0))
-                        .max_w_full()
-                        .child(Progress::bar(t, value).show_value(true)),
+                    div().w(px(320.0)).max_w_full().child(
+                        Progress::bar_ratio(t, value)
+                            .id("prog-main-bar")
+                            .show_value(true),
+                    ),
                 )
                 .child(
-                    Progress::ring(t, value)
-                        .size(px(44.0))
-                        .stroke_width(px(4.0))
+                    Progress::ring_ratio(t, value)
+                        .id("prog-main-ring")
                         .show_value(true),
                 ),
         );
@@ -104,7 +108,8 @@ pub fn render(
                 ("Error", ProgressTone::Error, 0.28),
             ]
             .into_iter()
-            .map(|(label, tone, ratio)| {
+            .enumerate()
+            .map(|(ix, (label, tone, ratio))| {
                 div()
                     .flex()
                     .flex_row()
@@ -118,49 +123,35 @@ pub fn render(
                             .child(p.caption(label)),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Progress::bar(t, ratio).tone(tone).show_value(true)),
+                        div().flex_1().min_w_0().child(
+                            Progress::bar_ratio(t, ratio)
+                                .id(("prog-tone", ix))
+                                .tone(tone)
+                                .show_value(true),
+                        ),
                     )
             }),
         );
 
     let rings = p
         .row(24.0)
-        .child(
-            p.cell(
-                "0%",
-                Progress::ring(t, 0.0)
-                    .size(px(44.0))
-                    .stroke_width(px(4.0))
-                    .show_value(true),
-            ),
-        )
-        .child(
-            p.cell(
-                "35%",
-                Progress::ring(t, 0.35)
-                    .size(px(44.0))
-                    .stroke_width(px(4.0))
-                    .show_value(true),
-            ),
-        )
-        .child(
-            p.cell(
-                "75%",
-                Progress::ring(t, 0.75)
-                    .size(px(44.0))
-                    .stroke_width(px(4.0))
-                    .show_value(true),
-            ),
-        )
+        .child(p.cell(
+            "0%",
+            Progress::ring(t, 0.0).id("prog-ring-0").show_value(true),
+        ))
+        .child(p.cell(
+            "35%",
+            Progress::ring(t, 35.0).id("prog-ring-35").show_value(true),
+        ))
+        .child(p.cell(
+            "75%",
+            Progress::ring(t, 75.0).id("prog-ring-75").show_value(true),
+        ))
         .child(
             p.cell(
                 "100%",
-                Progress::ring(t, 1.0)
-                    .size(px(44.0))
-                    .stroke_width(px(4.0))
+                Progress::ring(t, 100.0)
+                    .id("prog-ring-100")
                     .tone(ProgressTone::Success)
                     .show_value(true),
             ),
@@ -178,22 +169,103 @@ pub fn render(
                 div()
                     .w(px(220.0))
                     .max_w_full()
-                    .child(Progress::indeterminate(t)),
+                    .child(Progress::indeterminate(t).id("prog-ind-bar")),
             ),
         )
-        .child(p.cell(
-            p.tr("Anillo (72 px)", "Ring (72 px)"),
-            Progress::indeterminate(t).kind(ProgressKind::Ring),
-        ))
+        .child(
+            p.cell(
+                p.tr("Anillo (72 px)", "Ring (72 px)"),
+                Progress::indeterminate(t)
+                    .id("prog-ind-ring")
+                    .kind(ProgressKind::Ring),
+            ),
+        )
         .child(
             p.cell(
                 p.tr("Anillo (44 px · Warning)", "Ring (44 px · Warning)"),
                 Progress::indeterminate(t)
+                    .id("prog-ind-ring-sm")
                     .kind(ProgressKind::Ring)
                     .size(px(44.0))
-                    .stroke_width(px(4.0))
                     .tone(ProgressTone::Warning),
             ),
+        );
+
+    let goal = g.state::<ProgressPageState>().goal;
+    let this_goal_dec = p.this.clone();
+    let this_goal_inc = p.this.clone();
+
+    // The web playground's two cards: a determinate upload bar (domain 0..100, `{n} %`) and a
+    // goal ring in the domain 0..60 formatted as `{n} h` at `5.5rem` (`range` + `format_value`,
+    // the web `min`/`max` and `formatValue`).
+    let web_demo = div()
+        .flex()
+        .flex_col()
+        .gap(px(20.0))
+        .child(
+            div().w_full().max_w(px(420.0)).child(
+                Progress::bar(t, 64.0)
+                    .id("prog-web-bar")
+                    .format_value(|value, _| format!("{value:.0} %"))
+                    .show_value(true),
+            ),
+        )
+        .child(
+            p.row(24.0)
+                .items_center()
+                .child(
+                    Progress::ring(t, goal)
+                        .id("prog-goal-ring")
+                        .range(0.0, 60.0)
+                        .format_value(|value, _| format!("{value:.0} h"))
+                        .size(px(88.0))
+                        .show_value(true),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(c.muted)
+                                .child(format!("{goal:.0} / 60 h · {:.0} %", goal / 60.0 * 100.0)),
+                        )
+                        .child(
+                            p.row(8.0)
+                                .child(
+                                    Button::tonal("goal-dec", t, "−6 h")
+                                        .size(ButtonSize::Sm)
+                                        .disabled(goal <= 0.001)
+                                        .on_click(move |_, _, cx| {
+                                            this_goal_dec.update(cx, |g, cx| {
+                                                let st = g.state::<ProgressPageState>();
+                                                st.goal = (st.goal - 6.0).clamp(0.0, 60.0);
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::tonal("goal-inc", t, "+6 h")
+                                        .size(ButtonSize::Sm)
+                                        .disabled(goal >= 59.999)
+                                        .on_click(move |_, _, cx| {
+                                            this_goal_inc.update(cx, |g, cx| {
+                                                let st = g.state::<ProgressPageState>();
+                                                st.goal = (st.goal + 6.0).clamp(0.0, 60.0);
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .max_w(px(420.0))
+                .child(Progress::indeterminate(t).id("prog-web-busy")),
         );
 
     let parity = div()
@@ -207,7 +279,11 @@ pub fn render(
                     "Progress (vectorial)",
                     div()
                         .w(px(180.0))
-                        .child(Progress::bar(t, 0.55).show_value(true)),
+                        .child(
+                            Progress::bar(t, 55.0)
+                                .id("prog-parity")
+                                .show_value(true),
+                        ),
                 ))
                 .child(p.cell(
                     "DitherMeter (pixel art)",
@@ -230,8 +306,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Indicadores vectoriales continuos de progreso determinado (0..=1) e indeterminado en barra o anillo. Cero frames en reposo cuando el valor es determinado o con movimiento reducido.",
-            "Continuous vector progress indicators for determinate (0..=1) and indeterminate bar or ring states. Zero frames at rest when determinate or under reduced motion.",
+            "Indicadores vectoriales continuos de progreso determinado (0..=100 por defecto como el web, 0..=1 con bar_ratio / ring_ratio, o el dominio de range) e indeterminado en barra o anillo. Cero frames en reposo cuando el valor es determinado o con movimiento reducido.",
+            "Continuous vector progress indicators for determinate (0..=100 by default like the web, 0..=1 with bar_ratio / ring_ratio, or the range domain) and indeterminate bar or ring states. Zero frames at rest when determinate or under reduced motion.",
         ),
         vec![
             p.example(
@@ -242,6 +318,18 @@ pub fn render(
                 )),
                 interactive,
                 Some("progress"),
+            ),
+            p.example(
+                p.tr(
+                    "Como la demo web: subida y meta",
+                    "Like the web demo: upload & goal",
+                ),
+                Some(p.tr(
+                    "Barra con dominio 0..100 y formato «64 %»; anillo de 5,5 rem en el dominio 0..60 formateado «48 h» (range + format_value, el min/max y formatValue del web); barra indeterminada mientras procesa.",
+                    "Bar in the 0..100 domain formatted \"64 %\"; a 5.5 rem ring in the 0..60 domain formatted \"48 h\" (range + format_value, the web min/max and formatValue); an indeterminate bar while processing.",
+                )),
+                web_demo,
+                None,
             ),
             p.example(
                 p.tr("Tonos semánticos", "Semantic tones"),

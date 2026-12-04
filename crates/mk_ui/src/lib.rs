@@ -59,8 +59,10 @@ mod action_button;
 pub mod activity_feed;
 pub mod animated_check;
 pub mod async_state;
+pub mod attachments;
 pub mod breadcrumb;
 mod button;
+mod calendar;
 pub mod chart;
 pub mod chart_tooltip;
 mod checkbox;
@@ -74,6 +76,7 @@ pub mod color_slider;
 pub mod command_palette;
 pub mod context_menu;
 pub mod copy_button;
+pub mod dates;
 pub mod dialog;
 pub mod disclosure;
 pub mod drawer;
@@ -84,6 +87,7 @@ mod field;
 pub mod file_explorer;
 pub mod focus;
 pub mod heatmap;
+pub mod hover_card;
 pub mod json_viewer;
 #[cfg(any(test, feature = "test-support"))]
 pub mod layout_audit;
@@ -105,10 +109,12 @@ pub mod positioner;
 mod press_wiring;
 pub mod progress;
 pub mod radial_meter;
+mod range_calendar;
 pub mod resizable;
 mod rows;
 pub mod save_status;
 pub mod scroll_area;
+pub mod segment_field;
 mod segmented;
 mod select;
 pub mod selectable;
@@ -173,8 +179,19 @@ pub use animated_check::{
     ANIMATED_CHECK_DELAY, ANIMATED_CHECK_DURATION, AnimatedCheck, animated_check_done_at,
 };
 pub use async_state::{ASYNC_TRANSITION_DURATION, AsyncPhase, AsyncState, async_transition_at};
+pub use attachments::{
+    ATTACHMENT_COLLAPSE_DELAY, ATTACHMENT_EXIT_DURATION, Attachment, AttachmentReject,
+    AttachmentRejection, AttachmentStatus, Attachments, PickedFile, accepts_file,
+    attachment_error_banner, describe_accept, extension_label, format_bytes, infer_type,
+    validate_paths,
+};
 pub use breadcrumb::{Breadcrumb, BreadcrumbItem, BreadcrumbSlot, collapse_breadcrumb_indices};
 pub use button::{Button, ButtonKind, ButtonSize, ButtonVariant, GhostButton, IconButton};
+pub use calendar::{
+    CELL_GAP, CELL_STAGGER, Calendar, CalendarEntry, CalendarEntryStatus, CalendarEvent,
+    CalendarView, DAY_HEIGHT, DAY_RADIUS, DEFAULT_MAX_EVENTS, EVENT_FLOW_DELAY, EVENT_STAGGER,
+    FLOW_DURATION, SLIDE_DISTANCE, SLIDE_GAP, SLIDE_IN, SLIDE_OUT, SLIDE_TOTAL,
+};
 pub use chart::{
     CHART_ENTER_DURATION, Chart, ChartDomain, ChartKind, ChartSeries, chart_series_color,
     compute_chart_domain, contiguous_runs, nearest_point_index, value_to_y, x_of_index,
@@ -201,6 +218,7 @@ pub use command_palette::{
 };
 pub use context_menu::ContextMenu;
 pub use copy_button::{COPY_REVERT_DURATION, CopyButton, CopyFeedback};
+pub use dates::{Date, DateRange};
 pub use dialog::{Cancel as DialogCancel, Dialog, DialogSize, DialogVariant};
 pub use disclosure::{
     Accordion, AccordionItem, AccordionMode, DISCLOSURE_BODY_DURATION, DISCLOSURE_CHEVRON_DURATION,
@@ -219,6 +237,13 @@ pub use file_explorer::{
 };
 pub use focus::{FocusNext, FocusPrev, InputModality, debug_force_focus_ring, input_modality};
 pub use heatmap::{Heatmap, HeatmapDay, HeatmapPalette, heatmap_level, heatmap_level_color};
+pub use hover_card::{
+    HOVER_CARD_CLOSE_DELAY, HOVER_CARD_EDGE, HOVER_CARD_ENTER_DURATION, HOVER_CARD_ENTER_EASE,
+    HOVER_CARD_ENTER_SCALE, HOVER_CARD_ENTER_TRAVEL, HOVER_CARD_EXIT_DURATION,
+    HOVER_CARD_EXIT_EASE, HOVER_CARD_EXIT_SCALE, HOVER_CARD_EXIT_TRAVEL, HOVER_CARD_GAP,
+    HOVER_CARD_OPEN_DELAY, HOVER_CARD_PADDING, HOVER_CARD_RADIUS, HOVER_CARD_WIDTH, HoverCard,
+    HoverCardPose, HoverCardPreview, hover_card_enter_pose, hover_card_exit_pose,
+};
 pub use json_viewer::{JsonParseError, JsonValue, JsonViewer, json_to_tree, parse_json};
 pub use list::{ListRow, RowStatus, Spinner, StatusGlyph, UniformListScrollHandle, VirtualList};
 pub use loading_button::{
@@ -232,11 +257,13 @@ pub use mk_icons::{
     icon_rotated_in, icon_set, set_icon_set,
 };
 pub use motion::{
-    Burst, Confetti, DISABLED_OPACITY, DrawPath, Enter, Exit, IndicatorMotion, Interaction, Morph,
-    MotionPreference, NumberFormat, ReflowContainer, ReflowEnter, ReflowItem, ReflowState,
-    RollingText, SlideIndicator, SpringValue, Stagger, Tween, TweenNumber, collapse, elevation,
-    enter, exit, press_squash, reduced_motion, reflow_container, reflow_item, ring_pulse,
-    set_motion_preference, set_reduced_motion, shake, state_layer,
+    Burst, CHIP_ENTER_DURATION, CHIP_ENTER_SCALE, CHIP_EXIT_DURATION, CHIP_EXIT_SCALE,
+    CHIP_STAGGER, ChipExitPose, ChipMotion, Confetti, DISABLED_OPACITY, DrawPath, Enter, Exit,
+    FlowIn, HoverIntent, IndicatorMotion, Interaction, Morph, MotionPreference, NumberFormat,
+    ReflowContainer, ReflowEnter, ReflowItem, ReflowState, RollingText, SlideIndicator,
+    SpringValue, Stagger, Tween, TweenNumber, chip_exit_pose_at, collapse, elevation, enter, exit,
+    press_squash, reduced_motion, reflow_container, reflow_item, ring_pulse, set_motion_preference,
+    set_reduced_motion, shake, state_layer,
 };
 pub use notification_bell::{
     BELL_RING_DURATION, NotificationBell, bell_angle_radians_at, bell_ripple_at,
@@ -257,6 +284,11 @@ pub use radial_meter::{
     RADIAL_SWEEP_DURATION, RadialLegendPlacement, RadialMeter, RadialRing, radial_ring_radii,
     radial_start_angle,
 };
+pub use range_calendar::{
+    BAND_DAY, BAND_GAP, BAND_SPREAD, MONTH_GAP as RANGE_MONTH_GAP,
+    POP_DURATION as RANGE_POP_DURATION, POP_SCALE, RANGE_DAY, RANGE_ROW_GAP, RangeCalendar,
+    RangeCalendarEvent, RangeSelection, band_duration, band_gap,
+};
 pub use resizable::{
     Resizable, ResizablePane, SplitDirection, clamp_pane_ratios, normalize_ratios,
     rubber_band_pane_ratios,
@@ -265,6 +297,10 @@ pub use rows::{FocusCard, RADIO_CONTEXT, RADIO_ROLE, RadioNext, RadioPrev, Radio
 pub use save_status::{SavePhase, SaveStatus};
 pub use scroll_area::{
     ScrollArea, ScrollAxis, ScrollHandle, scroll_offset_from_track, scrollbar_thumb_metrics,
+};
+pub use segment_field::{
+    SegmentAction, SegmentField, SegmentFieldModel, SegmentFieldState, SegmentKind, SegmentLimits,
+    SegmentPart, SegmentType, SegmentValues, TimeValue,
 };
 pub use segmented::{Segment, SegmentedControl};
 pub use select::{Select, SelectEvent, SelectOption};

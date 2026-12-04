@@ -1,13 +1,15 @@
 //! `Disclosure` and `Accordion`: expandable sections with animated height, content fade, and
 //! rotating chevron.
 //!
-//! Parity with web `create-details.ts` (`@yewdiel21/motion-kit`):
-//! - Content height and opacity transition in `320 ms` ([`DISCLOSURE_BODY_DURATION`]) with
-//!   `ease::SIGNATURE`.
-//! - Chevron rotation transitions in `250 ms` ([`DISCLOSURE_CHEVRON_DURATION`]) with
-//!   `ease::SIGNATURE`. Web rotates a down-facing chevron `180°`; on desktop GPUI
-//!   `Icon::ChevronRight` rotates from `0°` (closed) to `90°` (`FRAC_PI_2` rad, open), matching
-//!   desktop disclosure and tree-view conventions.
+//! Parity with web `motion/details.ts` and `recipes/details` (`@yewdiel21/motion-kit`):
+//! - Surface padding `16 px / 20 px`; the summary row itself has no padding, `space-between`,
+//!   chevron at the right end, `24 px` text, and no hover or press layer (the web `<details>` has
+//!   none).
+//! - Body (height and opacity) transitions in `320 ms` ([`DISCLOSURE_BODY_DURATION`]) on
+//!   `ease::SIGNATURE`; `padding-top: 12 px`, muted `16 px` text. Surface is `surface_3` with the
+//!   `24 px` (`radius-lg`) corner.
+//! - Chevron: web `expand_more` glyph (`IconSet::Stroke`, `24 px`), turned `180°` over `250 ms`
+//!   ([`DISCLOSURE_CHEVRON_DURATION`]) on `ease::SIGNATURE`. Closed points down, open points up.
 //! - Zero frames at rest: `request_frame` is called only while a transition is running (`< 320 ms`
 //!   and `!reduced_motion()`). Under [`reduced_motion`](crate::reduced_motion), the target state is
 //!   reached immediately.
@@ -24,22 +26,20 @@
 //!     .child("Invoices are generated on the first day of each cycle.")
 //! ```
 
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::PI;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, ElementId, FontWeight, IntoElement, ParentElement, Pixels, RenderOnce, Rgba,
-    SharedString, Transformation, Window, canvas, div, prelude::*, px, radians,
+    AnyElement, App, ElementId, IntoElement, ParentElement, Pixels, RenderOnce, SharedString,
+    Transformation, Window, canvas, div, prelude::*, px, radians,
 };
-use mk_icons::{Icon, icon};
-use mk_theme::Theme;
+use mk_icons::{Icon, IconSet, icon_in};
+use mk_theme::{Radius, Theme};
 
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
-use crate::motion::{
-    self, DISABLED_OPACITY, HOVER_LAYER, Interaction, PRESS_LAYER, Tween, state_layer,
-};
+use crate::motion::{self, DISABLED_OPACITY, Tween};
 
 /// Duration of the body height and opacity transition (`320 ms`, matching web `create-details.ts`).
 pub const DISCLOSURE_BODY_DURATION: Duration = Duration::from_millis(320);
@@ -47,7 +47,11 @@ pub const DISCLOSURE_BODY_DURATION: Duration = Duration::from_millis(320);
 /// Duration of the chevron rotation (`250 ms`, matching web `TIMING.chevron` / `duration::FAST`).
 pub const DISCLOSURE_CHEVRON_DURATION: Duration = Duration::from_millis(250);
 
-const DISCLOSURE_RADIUS: f32 = 10.0;
+/// `--mk-radius-lg` (24 px), the web `details` corner.
+const DISCLOSURE_RADIUS: f32 = Radius::LG;
+
+/// Focus ring corner around the summary line (web uses the browser's default summary outline).
+const DISCLOSURE_FOCUS_RADIUS: f32 = 8.0;
 
 type ToggleFn = Rc<dyn Fn(bool, &mut Window, &mut App) + 'static>;
 type AccordionToggleFn = Rc<dyn Fn(usize, bool, &mut Window, &mut App) + 'static>;
@@ -85,20 +89,20 @@ pub fn disclosure_progress_at(open: bool, toggled_at: Option<Instant>, at: Insta
     eased_progress(open, toggled_at, DISCLOSURE_BODY_DURATION, at)
 }
 
-/// Chevron clockwise rotation in radians (`0.0` closed ..= `FRAC_PI_2` open) at `at` over
+/// Chevron clockwise rotation in radians (`0.0` closed ..= `PI` open) at `at` over
 /// [`DISCLOSURE_CHEVRON_DURATION`] (`250 ms`) on `ease::SIGNATURE`.
 ///
 /// ```
-/// use std::f32::consts::FRAC_PI_2;
+/// use std::f32::consts::PI;
 /// use std::time::Instant;
 /// use mk_ui::disclosure::{DISCLOSURE_CHEVRON_DURATION, disclosure_chevron_radians_at};
 ///
 /// let t0 = Instant::now();
 /// assert_eq!(disclosure_chevron_radians_at(false, None, t0), 0.0);
-/// assert!((disclosure_chevron_radians_at(true, None, t0) - FRAC_PI_2).abs() < 1e-6);
+/// assert!((disclosure_chevron_radians_at(true, None, t0) - PI).abs() < 1e-6);
 /// ```
 pub fn disclosure_chevron_radians_at(open: bool, toggled_at: Option<Instant>, at: Instant) -> f32 {
-    FRAC_PI_2 * eased_progress(open, toggled_at, DISCLOSURE_CHEVRON_DURATION, at)
+    PI * eased_progress(open, toggled_at, DISCLOSURE_CHEVRON_DURATION, at)
 }
 
 #[derive(Clone, Copy)]
@@ -119,7 +123,7 @@ impl DisclosureState {
             last_open: open,
             last_toggled_at: None,
             body_tween: Tween::new(if open { 1.0 } else { 0.0 }),
-            chevron_tween: Tween::new(if open { FRAC_PI_2 } else { 0.0 }),
+            chevron_tween: Tween::new(if open { PI } else { 0.0 }),
         }
     }
 }
@@ -202,8 +206,8 @@ impl Disclosure {
         self
     }
 
-    /// Tonal card styling (`surface_1` with `10 px` radius) when `true` (default), or flat when
-    /// `false`.
+    /// Tonal card styling (`surface_3` with `24 px` radius, as web `details`) when `true`
+    /// (default), or flat when `false`.
     pub fn surface(mut self, surface: bool) -> Self {
         self.surface = surface;
         self
@@ -257,7 +261,7 @@ impl RenderOnce for Disclosure {
         let (measured_h, p, angle, body_running, chevron_running) =
             state_entity.update(cx, |st, _| {
                 let target_p = if open { 1.0 } else { 0.0 };
-                let target_angle = if open { FRAC_PI_2 } else { 0.0 };
+                let target_angle = if open { PI } else { 0.0 };
                 let explicit = self.toggled_at_set;
                 let toggled_changed = explicit && st.last_toggled_at != self.toggled_at;
                 let open_changed = st.last_open != open;
@@ -277,7 +281,7 @@ impl RenderOnce for Disclosure {
                             motion::ease::SIGNATURE,
                             start,
                         );
-                        st.chevron_tween.set(FRAC_PI_2 - target_angle);
+                        st.chevron_tween.set(PI - target_angle);
                         st.chevron_tween.to_at(
                             target_angle,
                             DISCLOSURE_CHEVRON_DURATION,
@@ -317,7 +321,7 @@ impl RenderOnce for Disclosure {
                 }
 
                 let p = st.body_tween.value_at(at).clamp(0.0, 1.0);
-                let angle = st.chevron_tween.value_at(at).clamp(0.0, FRAC_PI_2);
+                let angle = st.chevron_tween.value_at(at).clamp(0.0, PI);
                 let body_running =
                     has_body && !motion::reduced_motion() && st.body_tween.is_running_at(at);
                 let chevron_running =
@@ -329,8 +333,8 @@ impl RenderOnce for Disclosure {
             motion::request_frame(window);
         }
 
-        let chevron_color = if open { c.text } else { c.muted };
-        let mut chevron = icon(Icon::ChevronRight, 16.0, chevron_color);
+        // Web: the `expand_more` glyph inherits the summary colour and turns 180° in 250 ms.
+        let mut chevron = icon_in(IconSet::Stroke, Icon::ChevronDown, 24.0, c.text);
         if angle.abs() > f32::EPSILON {
             chevron = chevron.with_transformation(Transformation::rotate(radians(angle)));
         }
@@ -338,41 +342,19 @@ impl RenderOnce for Disclosure {
         let interactive = !self.disabled && self.on_toggle.is_some();
         let focus = (interactive && self.focusable).then(|| focus::handle(window, cx, &id));
 
-        let base_bg = if self.surface { c.surface_1 } else { c.bg };
-        let hover_bg = if self.surface {
-            state_layer(c.text, base_bg, Interaction::Hover)
-        } else {
-            Rgba {
-                a: HOVER_LAYER * c.text.a,
-                ..c.text
-            }
-        };
-        let press_bg = if self.surface {
-            state_layer(c.text, base_bg, Interaction::Press)
-        } else {
-            Rgba {
-                a: PRESS_LAYER * c.text.a,
-                ..c.text
-            }
-        };
-
+        // Web: `.details-demo details` owns `padding: 16px 20px`; the `<summary>` itself has no
+        // padding, so the gap between summary and body is only the body's `padding-top: 12px`.
         let mut header = div()
             .id(id.clone())
             .occlude()
             .w_full()
             .flex()
             .flex_row()
-            .items_start()
-            .gap(px(10.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(DISCLOSURE_RADIUS))
-            .when(interactive, |d| {
-                d.cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(press_bg))
-            })
-            .child(div().flex_none().pt(px(2.0)).child(chevron))
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .rounded(px(DISCLOSURE_FOCUS_RADIUS))
+            .when(interactive, |d| d.cursor_pointer())
             .child(
                 div()
                     .flex_1()
@@ -382,22 +364,22 @@ impl RenderOnce for Disclosure {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(14.0))
-                            .line_height(px(20.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(16.0))
+                            .line_height(px(24.0))
                             .text_color(c.text)
                             .child(self.summary),
                     )
                     .when_some(self.description, |d, desc| {
                         d.child(
                             div()
-                                .text_size(px(12.0))
-                                .line_height(px(17.0))
+                                .text_size(px(14.0))
+                                .line_height(px(20.0))
                                 .text_color(c.muted)
                                 .child(desc),
                         )
                     }),
-            );
+            )
+            .child(div().flex_none().child(chevron));
 
         if let (true, Some(on_toggle)) = (interactive, self.on_toggle) {
             let next = !open;
@@ -410,7 +392,7 @@ impl RenderOnce for Disclosure {
             header,
             focus,
             &id,
-            DISCLOSURE_RADIUS,
+            DISCLOSURE_FOCUS_RADIUS,
             self.theme.focus_ring(),
         );
         let header = layout_probe::mark(header, BoxKind::Widget, id.to_string(), false);
@@ -436,14 +418,13 @@ impl RenderOnce for Disclosure {
                 .flex_none()
                 .relative()
                 .w_full()
-                .px(px(14.0))
-                .pb(px(12.0))
-                .text_size(px(13.0))
-                .line_height(px(20.0))
-                .text_color(c.text)
+                .pt(px(12.0))
+                .text_size(px(16.0))
+                .line_height(px(24.0))
+                .text_color(c.muted)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .children(self.children)
                 .child(measure);
 
@@ -471,7 +452,9 @@ impl RenderOnce for Disclosure {
             .flex_col()
             .font_family(ty.ui_family)
             .rounded(px(DISCLOSURE_RADIUS))
-            .when(self.surface, |d| d.bg(c.surface_1))
+            .px(px(20.0))
+            .py(px(16.0))
+            .when(self.surface, |d| d.bg(c.surface_3))
             .when(self.bordered, |d| d.border_1().border_color(c.outline_soft))
             .when(self.disabled, |d| d.opacity(DISABLED_OPACITY))
             .child(header)
@@ -618,8 +601,10 @@ struct AccordionAnimState {
     items: Vec<AccordionItemAnim>,
 }
 
-/// Vertical stack of [`Disclosure`] items separated by tonal spacing (`6 px` gap, no divider
-/// lines unless `.bordered(true)` is set).
+/// Vertical stack of [`Disclosure`] items separated by `8 px` (the web `.details-demo` gap); no
+/// divider lines unless `.bordered(true)` is set. Accordion mode is state-driven: this widget
+/// never stores open flags, so [`AccordionMode::Single`] is enforced by the caller through
+/// [`toggle_single`].
 ///
 /// Tracks per-item open state changes so a container-level [`toggled_at`](Self::toggled_at) only
 /// animates the item(s) whose `open` state actually changed.
@@ -681,7 +666,7 @@ impl Accordion {
         self
     }
 
-    /// Tonal card styling (`surface_1`, `10 px` radius) on items when `true` (default), or flat
+    /// Tonal card styling (`surface_3`, `24 px` radius) on items when `true` (default), or flat
     /// when `false`.
     pub fn surface(mut self, surface: bool) -> Self {
         self.surface = surface;
@@ -821,7 +806,7 @@ impl RenderOnce for Accordion {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .children(children)
     }
 }
@@ -878,24 +863,23 @@ mod tests {
     }
 
     #[test]
-    fn disclosure_chevron_radians_at_turns_0_to_90_in_250_ms() {
+    fn disclosure_chevron_radians_at_turns_0_to_180_in_250_ms() {
         let _r = reduced_motion_override(false);
         let t0 = motion::now();
 
         assert_eq!(disclosure_chevron_radians_at(false, None, t0), 0.0);
-        assert!((disclosure_chevron_radians_at(true, None, t0) - FRAC_PI_2).abs() < 1e-6);
+        assert!((disclosure_chevron_radians_at(true, None, t0) - PI).abs() < 1e-6);
 
         assert_eq!(disclosure_chevron_radians_at(true, Some(t0), t0), 0.0);
         let mid = disclosure_chevron_radians_at(true, Some(t0), t0 + ms(125));
-        assert!(mid > 0.0 && mid < FRAC_PI_2, "mid={mid}");
+        assert!(mid > 0.0 && mid < PI, "mid={mid}");
         assert!(
-            (disclosure_chevron_radians_at(true, Some(t0), t0 + DISCLOSURE_CHEVRON_DURATION)
-                - FRAC_PI_2)
+            (disclosure_chevron_radians_at(true, Some(t0), t0 + DISCLOSURE_CHEVRON_DURATION) - PI)
                 .abs()
                 < 1e-6
         );
 
-        assert!((disclosure_chevron_radians_at(false, Some(t0), t0) - FRAC_PI_2).abs() < 1e-6);
+        assert!((disclosure_chevron_radians_at(false, Some(t0), t0) - PI).abs() < 1e-6);
         assert_eq!(
             disclosure_chevron_radians_at(false, Some(t0), t0 + DISCLOSURE_CHEVRON_DURATION),
             0.0
@@ -909,7 +893,7 @@ mod tests {
 
         assert_eq!(disclosure_progress_at(true, Some(t0), t0), 1.0);
         assert_eq!(disclosure_progress_at(false, Some(t0), t0), 0.0);
-        assert!((disclosure_chevron_radians_at(true, Some(t0), t0) - FRAC_PI_2).abs() < 1e-6);
+        assert!((disclosure_chevron_radians_at(true, Some(t0), t0) - PI).abs() < 1e-6);
         assert_eq!(disclosure_chevron_radians_at(false, Some(t0), t0), 0.0);
     }
 

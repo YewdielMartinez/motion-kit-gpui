@@ -56,10 +56,7 @@ pub fn render(
     let this_single = p.this.clone();
     let individual = div()
         .w_full()
-        .max_w(px(560.0))
-        .p(px(14.0))
-        .rounded(px(12.0))
-        .bg(c.bg)
+        .max_w(px(448.0))
         .child(
             Disclosure::new(
                 "disc-single",
@@ -89,10 +86,7 @@ pub fn render(
     let this_acc_s = p.this.clone();
     let accordion_single = div()
         .w_full()
-        .max_w(px(560.0))
-        .p(px(14.0))
-        .rounded(px(12.0))
-        .bg(c.bg)
+        .max_w(px(448.0))
         .child(
             Accordion::new("acc-single", t)
                 .mode(AccordionMode::Single)
@@ -141,10 +135,7 @@ pub fn render(
     let this_acc_m = p.this.clone();
     let accordion_multi = div()
         .w_full()
-        .max_w(px(560.0))
-        .p(px(14.0))
-        .rounded(px(12.0))
-        .bg(c.bg)
+        .max_w(px(448.0))
         .child(
             Accordion::new("acc-multi", t)
                 .mode(AccordionMode::Multiple)
@@ -174,8 +165,8 @@ pub fn render(
                         acc_multi[1],
                     )
                     .child(p.tr(
-                        "Variante bordeada con outline_soft y separación tonal de 6 px.",
-                        "Bordered variant using outline_soft and 6 px tonal spacing.",
+                        "Variante bordeada con outline_soft y separación tonal de 8 px.",
+                        "Bordered variant using outline_soft and 8 px tonal spacing.",
                     )),
                 )
                 .item(
@@ -229,8 +220,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Secciones desplegables y acordeones con medición automática de altura. Paridad web (create-details.ts): cuerpo (altura y opacidad) en 320 ms y chevron en 250 ms con curva SIGNATURE (0° → 90° con Icon::ChevronRight estándar de escritorio). Cero frames en reposo.",
-            "Expandable sections and accordions with automatic height measurement. Web parity (create-details.ts): body height and opacity in 320 ms and chevron in 250 ms on SIGNATURE (0° → 90° using desktop Icon::ChevronRight). Zero frames at rest.",
+            "Secciones desplegables y acordeones con medición automática de altura. Paridad web (motion/details.ts): cuerpo (altura y opacidad) en 320 ms y chevron `expand_more` en 250 ms con curva SIGNATURE (0° → 180°). Cabecera con chevron a la derecha, sin capa de hover. Cero frames en reposo.",
+            "Expandable sections and accordions with automatic height measurement. Web parity (motion/details.ts): body height and opacity in 320 ms and the `expand_more` chevron in 250 ms on SIGNATURE (0° → 180°). Chevron on the right, no hover layer. Zero frames at rest.",
         ),
         vec![
             p.example(

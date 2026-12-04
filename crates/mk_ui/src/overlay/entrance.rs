@@ -3,46 +3,23 @@
 //! select options grow from 90 % on `EASE.flow`, 350 ms each, 40 ms apart, after 100 ms, **always
 //! from the last option to the first** (`reverse: true`).
 //!
-//! The web fades them out of a 4 px blur; GPUI has no per-element blur, so the opacity follows
-//! `e²` instead of `e` (the kit's usual blur stand-in, see [`enter_pose`](crate::motion::enter_pose)).
+//! The preset itself lives in [`FlowIn::menu`]; this module keeps the helpers the overlays call
+//! (`item_pose`, `items_running`, `scaled_row`).
 
 use std::time::Duration;
 
 use gpui::{AnyElement, IntoElement, ParentElement, Pixels, Styled, div, relative};
 
-use crate::motion::{Pose, Stagger, ease, reduced_motion};
+use crate::motion::{FlowIn, Pose};
 
-/// `TIMING.menu`: 350 ms per option, 40 ms apart, 100 ms delay.
-pub(crate) const ITEM_TIMING: Stagger = Stagger::MENU;
-/// `flowInMenu`'s `startScale`.
-pub(crate) const ITEM_START_SCALE: f32 = 0.9;
-
-/// Order in which option `ix` of `count` enters: the last option first.
-fn order(ix: usize, count: usize) -> usize {
-    count.saturating_sub(1).saturating_sub(ix)
-}
-
-/// The pose of option `ix` of `count`, `elapsed` after the surface opened. [`Pose::REST`] once it
-/// landed and under reduced motion.
+/// Pose of option `ix` of `count`, `elapsed` after the surface opened (see [`FlowIn::pose`]).
 pub(crate) fn item_pose(ix: usize, count: usize, elapsed: Duration) -> Pose {
-    if reduced_motion() {
-        return Pose::REST;
-    }
-    let p = ITEM_TIMING.progress(elapsed, order(ix, count));
-    if p >= 1.0 {
-        return Pose::REST;
-    }
-    let e = ease::FLOW.solve(p).clamp(0.0, 1.0);
-    Pose {
-        opacity: e * e,
-        scale: ITEM_START_SCALE + (1.0 - ITEM_START_SCALE) * e,
-        ..Pose::REST
-    }
+    FlowIn::menu().pose(ix, count, elapsed)
 }
 
 /// Whether any of `count` options is still entering `elapsed` after the open (frames needed).
 pub(crate) fn items_running(count: usize, elapsed: Duration) -> bool {
-    !ITEM_TIMING.is_done(elapsed, count)
+    FlowIn::menu().running(count, elapsed)
 }
 
 /// Wraps a full-width row of fixed `height` so it shows at `pose`: a slot of the row's height
@@ -86,7 +63,7 @@ mod tests {
         // Before the 100 ms delay every option waits hidden at 90 %.
         let p = item_pose(0, 3, ms(50));
         assert_eq!(p.opacity, 0.0);
-        assert!((p.scale - ITEM_START_SCALE).abs() < 1e-6);
+        assert!((p.scale - FlowIn::menu().start_scale).abs() < 1e-6);
         // At 200 ms the last option (order 0) has run 100 ms, the first (order 2) only 20 ms.
         let last = item_pose(2, 3, ms(200));
         let first = item_pose(0, 3, ms(200));
