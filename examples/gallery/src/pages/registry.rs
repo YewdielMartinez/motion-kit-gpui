@@ -239,6 +239,22 @@ pub static REGISTRY: &[PageDef] = &[
     .snippets(&["text-field", "text-field-variants", "text-field-field"])
     .on_open(components::text_field::open),
     PageDef::new(
+        "time-field",
+        Components,
+        same("TimeField"),
+        components::time_field::render,
+    )
+    .aliases(&["timefield", "time-input", "segment-field"])
+    .snippets(&["time-field", "time-field-range"]),
+    PageDef::new(
+        "password-field",
+        Components,
+        same("PasswordField"),
+        components::password_field::render,
+    )
+    .aliases(&["passwordfield", "password-strength", "password"])
+    .snippets(&["password-field", "password-field-variants"]),
+    PageDef::new(
         "tooltip",
         Components,
         same("Tooltip"),

@@ -103,6 +103,7 @@ pub mod number_stepper;
 mod overlay;
 pub mod pagination;
 mod paint;
+pub mod password_field;
 mod pill;
 mod popover;
 pub mod positioner;
@@ -132,6 +133,7 @@ mod swatch;
 mod tabs;
 pub mod text_field;
 pub mod theme_picker;
+pub mod time_field;
 pub mod timeline;
 pub mod toast;
 pub mod toast_manager;
@@ -270,6 +272,10 @@ pub use notification_bell::{
 };
 pub use number_stepper::{NumberStepper, clamp_step_value};
 pub use pagination::{PageSlot, Pagination, pagination_items};
+pub use password_field::{
+    PasswordChecks, PasswordField, PasswordFieldEvent, PasswordLabels, PasswordScore,
+    STRENGTH_LABELS, score_password,
+};
 pub use pill::{Pill, PillSize};
 pub use popover::{Cancel as PopoverCancel, Placement, Popover, SHEET_BELOW_WIDTH};
 pub use positioner::{
@@ -336,6 +342,7 @@ pub use text_field::{
     TextFieldEvent,
 };
 pub use theme_picker::{RADIUS_HOVER, ThemePicker};
+pub use time_field::{TimeField, TimeFieldState, out_of_range};
 pub use timeline::{
     TIMELINE_DRAW_DURATION, TIMELINE_HIGHLIGHT_DURATION, TIMELINE_POP_DURATION, Timeline,
     TimelineItem, TimelineTone, timeline_highlight_alpha_at, timeline_line_progress_at,

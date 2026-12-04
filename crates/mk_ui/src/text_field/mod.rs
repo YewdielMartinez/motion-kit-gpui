@@ -370,6 +370,20 @@ impl TextField {
         self
     }
 
+    /// Masks or reveals the text at runtime (the password field's show/hide eye).
+    pub fn set_password(&mut self, on: bool, cx: &mut Context<Self>) {
+        let on = on && !self.multiline;
+        if self.password != on {
+            self.password = on;
+            cx.notify();
+        }
+    }
+
+    /// Whether the text is currently masked.
+    pub fn is_password(&self) -> bool {
+        self.password
+    }
+
     /// Monospace font (paths, hashes, commands).
     pub fn monospace(mut self, on: bool) -> Self {
         self.mono = on;

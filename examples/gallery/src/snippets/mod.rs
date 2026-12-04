@@ -67,6 +67,8 @@ snippet_modules! {
     disclosure,
     select,
     text_field,
+    time_field,
+    password_field,
     tooltip,
     popover,
     menu,
