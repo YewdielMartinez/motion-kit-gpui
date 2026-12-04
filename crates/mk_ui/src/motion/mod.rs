@@ -58,11 +58,12 @@
 //! | [`collapse`] | Height fold in 250 ms (`power2.in`); [`collapse_done`] says when to remove the item. |
 //! | [`RollingText`] / [`RollAlign`] / [`RollDirection`] | Digits that roll only where they changed (`rollDigits`) and the slot-text variant. |
 //! | [`TweenNumber`] / [`NumberFormat`] | A counter that counts to its target (`countTo`) with locale-aware formatting. |
-//! | [`SlideIndicator`] / [`IndicatorMotion`] | The sliding selection pill of segmented controls and tabs (`IndicatorMotion::SWATCH` tween or `DOCK_PILL` spring). |
+//! | [`SlideIndicator`] / [`IndicatorMotion`] | The sliding selection pill of segmented controls and tabs (`IndicatorMotion::SIGNATURE` tween, the web default, or `DOCK_PILL` spring). |
 //! | [`Morph`] / [`morph_rect`] | A surface that grows from its trigger's rectangle (popover, dialog). |
 //! | [`Burst`] | Radial dots + ring (like, check, copy). |
 //! | [`DrawPath`] / [`DrawMode`] | A path that draws itself (check marks, lines, branches). |
 //! | [`Confetti`] | Falling pieces for celebrations. |
+//! | [`loop_phase`] / [`loop_frame`] | The shared epoch of activity loops (spinner, skeleton, indeterminate progress): the one exception to "0 frames at rest", running only while painted. |
 //!
 //! The pure parts (`*_at`, `*_pose`, `roll_diff`, ...) take the instant explicitly so they can be
 //! tested without a window.
@@ -100,7 +101,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::Window;
-pub use mk_theme::motion::{CubicBezier, Ease, LinearEase, Spring, ease, spring};
+pub use mk_theme::motion::{
+    CubicBezier, Ease, LinearEase, Power, PowerDir, Spring, ease, gsap, spring,
+};
 
 mod internal;
 mod lerp;
@@ -125,11 +128,13 @@ mod confetti;
 mod draw_path;
 mod enter_exit;
 mod indicator;
+mod loop_phase;
 mod morph;
 mod press;
 mod reflow;
 mod ring;
 mod rolling_text;
+mod row_enter;
 mod shake;
 
 pub use burst::{Burst, BurstDot, BurstRing};
@@ -144,6 +149,7 @@ pub use enter_exit::{
     exit_done_at, exit_pose,
 };
 pub use indicator::{IndicatorMotion, SlideIndicator};
+pub use loop_phase::{loop_frame, loop_phase, loop_phase_at};
 pub use morph::{
     DIALOG_CLOSE_DURATION, DIALOG_OPEN_DURATION, FALLBACK_SCALE, MENU_CLOSE_DURATION,
     MENU_OPEN_DURATION, Morph, MorphFrame, MorphSurfaceFrame, SURFACE_COLOR_DURATION, morph_rect,
@@ -161,6 +167,7 @@ pub use rolling_text::{
     NumberFormat, RollAlign, RollCell, RollDirection, RollFrame, RollingText, TweenNumber,
     roll_diff,
 };
+pub(crate) use row_enter::RowEnter;
 pub use shake::{
     SHAKE_AMPLITUDE, SHAKE_DURATION, SHAKE_FIELD_AMPLITUDE, SHAKE_FIELD_DURATION, shake,
     shake_offset_at, shake_with,

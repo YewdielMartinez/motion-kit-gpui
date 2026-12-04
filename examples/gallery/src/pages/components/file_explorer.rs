@@ -239,8 +239,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Explorador de dos paneles con deslizamiento direccional entre carpetas, Reflow FLIP en ordenación y cambios, vuelo de iconos Lista ↔ Grid, reducción de 220 ms al eliminar, renombrado inline con sacudida, destello accent_soft + Enter::Pop, arrastre con fantasma inclinado por velocidad y pulso en carpetas destino.",
-            "Dual-pane file explorer with directional folder push-slide, FLIP Reflow on sorting and CRUD, List ↔ Grid icon flight, 220 ms shrink-out delete, inline rename with shake validation, Enter::Pop + accent_soft flash, velocity-tilted drag ghost card, and drop-target ring pulse.",
+            "Explorador de dos paneles como el web: empuje direccional entre carpetas (340 ms), Reflow FLIP al ordenar y en cada cambio con entrada Pop, vuelo de iconos Lista ↔ Cuadrícula con fundido de textos, escala 0,97 → 1 en el clic nuevo, encogido de 220 ms al eliminar, renombrado en su sitio con sacudida, arrastre con tarjeta inclinada por la velocidad y pulso + salto del icono en la carpeta destino. Teclado: flechas, Espacio, Ctrl+A, escribir para saltar.",
+            "Dual-pane file explorer matching the web: directional folder push-slide (340 ms), FLIP Reflow on sorting and every change with a Pop entrance, List ↔ Grid icon flight with text fade, 0.97 → 1 scale on a fresh click, 220 ms shrink-out delete, in-place rename with shake validation, velocity-tilted drag card, and ring pulse + icon pop on the drop folder. Keyboard: arrows, Space, Ctrl+A, type to jump.",
         ),
         vec![p.example(
             p.tr("Explorador interactivo", "Interactive explorer"),

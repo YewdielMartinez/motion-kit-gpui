@@ -1,8 +1,9 @@
-//! `Menu`: anchored floating option list with keyboard navigation and staggered `POP` entrance.
+//! `Menu`: anchored floating option list with keyboard navigation, type-ahead and the web
+//! `flowInMenu` entrance.
 //!
-//! Opens relative to its `trigger` via [`Positioned`](crate::positioner::Positioned) (automatic
-//! viewport flipping and clamping with an 8 px margin), supports [`MenuDensity::Default`] (32 px)
-//! and [`MenuDensity::Compact`] (28 px), section labels, separators, icons, shortcuts, checkmarks,
+//! Opens relative to its `trigger` via [`resolve_position`] (automatic viewport flipping and
+//! clamping with an 8 px margin), supports [`MenuDensity::Default`] (32 px) and
+//! [`MenuDensity::Compact`] (28 px), section labels, separators, icons, shortcuts, checkmarks,
 //! danger styling, and disabled rows.
 //!
 //! # Keyboard & Dismissal
@@ -13,17 +14,24 @@
 //! |---|---|
 //! | `Down` / `Up` | Move highlight to next / previous enabled action (wraps; skips labels, separators, disabled) |
 //! | `Home` / `End` | Jump to first / last enabled action |
+//! | letters | Type-ahead: jump to the next action whose label starts with what was typed |
 //! | `Enter` / `Space` | Execute highlighted action and dismiss |
 //! | `Esc` | Dismiss even if focus is elsewhere; restores focus to trigger when focus was inside the menu |
 //!
-//! # Parity vs web
+//! # Parity vs web (`components/menu`)
 //!
-//! * Web `.mk-menu` rows are 48 px (`36 px` compact) with 20 px radius for touch targets; desktop
-//!   uses 32 px rows (`Radius::SM` 12 px) and 28 px compact (`Radius::PILL` 10 px), matching
-//!   `docs/teoria-de-diseno.md` §4 and §12.
-//! * Web `blurIn('pop')` blurs items as they stagger; GPUI lacks per-element blur, so
-//!   [`enter_pose`](crate::motion::enter_pose) fades opacity on `e^2` with `Enter::Pop` and
-//!   [`Stagger::MENU`] (350 ms item, 40 ms gap, 100 ms delay).
+//! * Surface (`menu.css`): `surface_3` at 78 %, 28 px corners, no border, shadow
+//!   `0 16 48 -12 / .35`, 8 px padding, 2 px between rows, 220–320 px wide, 8 px from the trigger
+//!   (`motion/anchor.ts` `GAP`). It grows out of the trigger like the web's anchored dialog
+//!   (`morphOpen` / `morphClose`, 700 / 500 ms). The web's `backdrop-filter: blur(24px)` has no
+//!   GPUI equivalent (the 78 % fill stays translucent).
+//! * Rows: the highlight (hover or keyboard) fades in 150 ms linear (`transition:
+//!   background-color 0.15s linear`) as `text` at 8 %; the keyboard row adds a 2 px inner ring.
+//!   Desktop rows stay 32 px (28 px compact) instead of the web's 48 / 36 px touch targets
+//!   (`docs/teoria-de-diseno.md` §4 and §12).
+//! * Entrance: `flowInMenu` (`motion/entrances.ts`): every row grows from 90 % on `EASE.flow`,
+//!   350 ms, 40 ms apart, after 100 ms, last row first. GPUI has no per-element blur, so the
+//!   opacity follows `e²`.
 //!
 //! ```ignore
 //! Menu::new("file-menu", &theme)
@@ -50,23 +58,25 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ContentMask, Context, Corners, DispatchPhase, Display,
-    Div, Edges, Element, ElementId, FocusHandle, FontWeight, Global, GlobalElementId,
-    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Modifiers, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Position, RenderOnce, Rgba, ScrollHandle,
-    SharedString, Size, Style, Subscription, Window, actions, canvas, deferred, div, point,
-    prelude::*, px, quad, size, transparent_black,
+    AnyElement, App, BorderStyle, Bounds, Context, Corners, DispatchPhase, Edges, ElementId,
+    FocusHandle, FontWeight, Global, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, RenderOnce, Rgba, ScrollHandle, SharedString, Size, Window, actions, canvas, deferred,
+    div, prelude::*, px, quad, transparent_black,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::{Radius, Theme};
 
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
-use crate::motion::{
-    self, DISABLED_OPACITY, Enter, Interaction, Morph, Pose, Stagger, elevation, enter_pose,
-    reduced_motion, state_layer,
-};
-use crate::positioner::{Align, PositionRequest, Side, resolve_position};
+use crate::motion::{self, DISABLED_OPACITY, Interaction, Morph, Pose, elevation, state_layer};
+use crate::overlay::entrance;
+use crate::overlay::esc_watch::{EscFn, watch_escape};
+use crate::overlay::focus_restore::restore_focus;
+use crate::overlay::morph_surface::{AnchoredMorph, SurfaceLook};
+use crate::overlay::shadow;
+#[cfg(doc)]
+use crate::positioner::resolve_position;
+use crate::positioner::{Align, Side};
 
 actions!(
     mk_menu,
@@ -91,8 +101,25 @@ pub const CONTEXT: &str = "MkMenu";
 
 /// Type-ahead resets after this much silence.
 const TYPEAHEAD_RESET: Duration = Duration::from_millis(800);
-/// Gap (px) between the trigger and the menu panel.
-const MENU_OFFSET: f32 = 6.0;
+/// Gap (px) between the trigger and the menu panel (`motion/anchor.ts` `GAP = 8`).
+const MENU_OFFSET: f32 = 8.0;
+/// Panel padding (`menu.css` `--mk-menu-padding: 8px`).
+const MENU_PADDING: f32 = 8.0;
+/// Space between rows of an open menu (`menu.css` `gap: 2px`).
+const ROW_GAP: f32 = 2.0;
+/// Default panel width bounds (`menu.css` `min-width: 220px`, `max-width: 320px`).
+const MENU_MIN_WIDTH: f32 = 220.0;
+const MENU_MAX_WIDTH: f32 = 320.0;
+/// Panel corner radius (`menu.css` `--mk-menu-radius: 28px`).
+const MENU_RADIUS: f32 = 28.0;
+/// Share of `surface_3` in the panel fill (`color-mix(surface-3 78%, transparent)`).
+const MENU_FILL_ALPHA: f32 = 0.78;
+/// Row highlight fade (`menu.css` `transition: background-color 0.15s linear`).
+const HIGHLIGHT_FADE: Duration = Duration::from_millis(150);
+/// Row highlight: `text` at 8 % (`--mk-menu-hover`).
+const HIGHLIGHT_ALPHA: f32 = 0.08;
+/// Row press: `text` at 10 % (the Material press layer).
+const PRESS_ALPHA: f32 = 0.10;
 /// Viewport clearance (px) passed to [`resolve_position`].
 const VIEWPORT_MARGIN: f32 = 8.0;
 /// Maximum panel height (px) before vertical scrolling engages.
@@ -402,27 +429,51 @@ pub(crate) fn step_menu_index(
     }
 }
 
-/// Shared floating menu surface style (`c.surface_2`, 1 px `c.outline_soft`, `Radius::MD` 16 px,
-/// `elevation::shadow`). Reusable by `Select` and `ContextMenu`.
-#[allow(dead_code)]
-pub(crate) fn menu_panel_style(theme: &Theme, min_width: f32, max_width: f32) -> Div {
-    let c = theme.colors;
-    let ty = theme.typography;
-    div()
-        .min_w(px(min_width))
-        .max_w(px(max_width))
-        .p(px(4.0))
-        .rounded(px(Radius::MD))
-        .bg(c.surface_2)
-        .border_1()
-        .border_color(c.outline_soft)
-        .shadow(elevation::shadow(theme))
-        .font_family(ty.ui_family)
-        .text_color(c.text)
-        .text_size(px(ty.ui_size_md))
-        .flex()
-        .flex_col()
-        .occlude()
+/// The menu surface at rest (`menu.css`): `surface_3` at 78 %, 28 px corners, no border, shadow
+/// `0 16 48 -12 / .35`.
+pub(crate) fn menu_surface_look(theme: &Theme) -> SurfaceLook {
+    let fill = theme.colors.surface_3;
+    SurfaceLook {
+        fill: Rgba {
+            a: fill.a * MENU_FILL_ALPHA,
+            ..fill
+        },
+        border: None,
+        shadows: shadow::MENU.layers(1.0),
+        radius: MENU_RADIUS,
+    }
+}
+
+/// The highlight fade between two rows: the row highlighted before (`prev`) fades out while the
+/// new one fades in, `HIGHLIGHT_FADE` from `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HighlightFade {
+    pub(crate) prev: Option<usize>,
+    pub(crate) at: Instant,
+}
+
+impl HighlightFade {
+    /// Linear progress of the fade at `now` (`1.0` under reduced motion).
+    fn progress(self, now: Instant) -> f32 {
+        motion::progress(self.at, HIGHLIGHT_FADE, now)
+    }
+
+    /// Whether the fade still needs frames at `now`.
+    pub(crate) fn running(self, now: Instant) -> bool {
+        self.progress(now) < 1.0
+    }
+
+    /// Highlight strength (`0..=1`) of row `ix` at `now`, given the highlighted row.
+    pub(crate) fn strength(self, ix: usize, highlighted: Option<usize>, now: Instant) -> f32 {
+        let t = self.progress(now);
+        if highlighted == Some(ix) {
+            t
+        } else if self.prev == Some(ix) {
+            1.0 - t
+        } else {
+            0.0
+        }
+    }
 }
 
 pub(crate) type HighlightFn = Rc<dyn Fn(Option<usize>, bool, &mut Window, &mut App) + 'static>;
@@ -430,7 +481,7 @@ pub(crate) type SelectIndexFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'stati
 pub(crate) type TabFn = Rc<dyn Fn(bool, &mut Window, &mut App) + 'static>;
 
 /// Reusable menu item list with keyboard context [`CONTEXT`], staggered `POP` entrance
-/// (`Stagger::MENU`), Material state layers, and 2 px inner keyboard focus ring.
+/// (`flowInMenu`, see [`entrance`]), the fading highlight and the 2 px inner keyboard focus ring.
 #[derive(IntoElement)]
 pub(crate) struct MenuList {
     id: ElementId,
@@ -444,7 +495,7 @@ pub(crate) struct MenuList {
     highlighted: Option<usize>,
     keyboard_nav: bool,
     opened_at: Option<Instant>,
-    entrance_side: Side,
+    highlight_fade: Option<HighlightFade>,
     content_opacity: f32,
     animate_items: bool,
     occlude: bool,
@@ -466,13 +517,13 @@ impl MenuList {
             theme: *theme,
             items,
             density: MenuDensity::Default,
-            min_width: 200.0,
-            max_width: 320.0,
+            min_width: MENU_MIN_WIDTH,
+            max_width: MENU_MAX_WIDTH,
             max_height: MENU_MAX_HEIGHT,
             highlighted: None,
             keyboard_nav: false,
             opened_at: None,
-            entrance_side: Side::Bottom,
+            highlight_fade: None,
             content_opacity: 1.0,
             animate_items: true,
             occlude: true,
@@ -522,8 +573,15 @@ impl MenuList {
         self
     }
 
-    pub(crate) fn entrance_side(mut self, side: Side) -> Self {
-        self.entrance_side = side;
+    /// Kept for callers that pass the resolved side: the web entrance always runs from the last
+    /// row to the first, whichever side the list opened on.
+    pub(crate) fn entrance_side(self, _side: Side) -> Self {
+        self
+    }
+
+    /// Fades the row highlight in (and the previous one out) instead of switching it at once.
+    pub(crate) fn highlight_fade(mut self, fade: Option<HighlightFade>) -> Self {
+        self.highlight_fade = fade;
         self
     }
 
@@ -624,6 +682,9 @@ pub(crate) struct RowEnv<'a> {
     pub(crate) keyboard_nav: bool,
     pub(crate) on_highlight: Option<&'a HighlightFn>,
     pub(crate) on_select: Option<&'a SelectIndexFn>,
+    /// Highlight fade of the menu (`None`: the highlight switches at once, the hover is the
+    /// row's own hover style).
+    pub(crate) highlight_fade: Option<HighlightFade>,
 }
 
 impl<'a> RowEnv<'a> {
@@ -647,6 +708,7 @@ impl<'a> RowEnv<'a> {
             keyboard_nav: false,
             on_highlight: None,
             on_select: None,
+            highlight_fade: None,
         }
     }
 }
@@ -660,17 +722,12 @@ pub(crate) fn menu_item_row(env: &RowEnv, ix: usize, item: &MenuItem, pose: Pose
     let row_r = env.density.row_radius();
     let row_px = env.density.row_px();
     let ring_color = theme.focus_ring();
-    let item_dy = if pose.is_rest() {
-        0.0
-    } else {
-        -4.0 * (1.0 - pose.opacity)
-    };
 
     match item {
         MenuItem::Separator => div()
-            .w_full()
             .h(px(1.0))
-            .my(px(4.0))
+            .my(px(6.0))
+            .mx(px(12.0))
             .flex_none()
             .bg(c.outline_soft)
             .opacity(pose.opacity)
@@ -679,7 +736,8 @@ pub(crate) fn menu_item_row(env: &RowEnv, ix: usize, item: &MenuItem, pose: Pose
         MenuItem::Label(text) => div()
             .w_full()
             .px(px(row_px))
-            .py(px(4.0))
+            .pt(px(8.0))
+            .pb(px(4.0))
             .flex_none()
             .overflow_hidden()
             .text_ellipsis()
@@ -689,8 +747,6 @@ pub(crate) fn menu_item_row(env: &RowEnv, ix: usize, item: &MenuItem, pose: Pose
             .font_weight(FontWeight::MEDIUM)
             .text_color(c.muted)
             .opacity(pose.opacity)
-            .relative()
-            .top(px(item_dy))
             .child(text.clone())
             .into_any_element(),
 
@@ -699,12 +755,8 @@ pub(crate) fn menu_item_row(env: &RowEnv, ix: usize, item: &MenuItem, pose: Pose
             let is_highlighted = enabled && env.highlighted == Some(ix);
             let show_ring = is_highlighted && env.keyboard_nav;
             // A checked row is the active selection: `accent_soft` fill (user decision) with
-            // `on_selected` text; hover / press layers go on top of whichever base it has.
-            let base_bg = if action.checked && !action.danger {
-                theme.selected_fill()
-            } else {
-                c.surface_2
-            };
+            // `on_selected` text; the highlight and press layers go on top of it.
+            let checked_fill = action.checked && !action.danger;
             let fg = if action.danger {
                 c.error
             } else if action.checked {
@@ -719,8 +771,14 @@ pub(crate) fn menu_item_row(env: &RowEnv, ix: usize, item: &MenuItem, pose: Pose
             } else {
                 c.muted
             };
-            let hover_bg = state_layer(fg, base_bg, Interaction::Hover);
-            let press_bg = state_layer(fg, base_bg, Interaction::Press);
+            let layer = move |alpha: f32| Rgba { a: alpha, ..fg };
+            // How strongly the highlight shows: faded over 150 ms in a menu, at once otherwise.
+            let strength = match env.highlight_fade {
+                Some(fade) if enabled => fade.strength(ix, env.highlighted, motion::now()),
+                _ if is_highlighted => 1.0,
+                _ => 0.0,
+            };
+            let fades = env.highlight_fade.is_some();
 
             let row_id =
                 ElementId::NamedChild(Box::new(env.item_id_prefix.clone()), action.id.clone());
@@ -730,9 +788,15 @@ pub(crate) fn menu_item_row(env: &RowEnv, ix: usize, item: &MenuItem, pose: Pose
                 .id(row_id)
                 .debug_selector(move || selector_id)
                 .relative()
-                .top(px(item_dy))
                 .w_full()
-                .h(px(row_h))
+                .map(|d| {
+                    // Entering, the row fills the scaled slot of `scaled_row`.
+                    if pose.is_rest() {
+                        d.h(px(row_h))
+                    } else {
+                        d.h_full()
+                    }
+                })
                 .flex_none()
                 .px(px(row_px))
                 .flex()
@@ -743,21 +807,37 @@ pub(crate) fn menu_item_row(env: &RowEnv, ix: usize, item: &MenuItem, pose: Pose
                 .font_family(ty.ui_family)
                 .text_size(px(ty.ui_size_md))
                 .text_color(fg)
-                .opacity(if enabled {
-                    pose.opacity
-                } else {
-                    pose.opacity * DISABLED_OPACITY
+                .when(!enabled, |d| d.opacity(DISABLED_OPACITY))
+                .when(checked_fill, |d| d.bg(theme.selected_fill()))
+                .when(strength > 0.001, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(row_r))
+                            .bg(layer(HIGHLIGHT_ALPHA * strength)),
+                    )
                 })
-                .when(action.checked && !action.danger, |d| d.bg(base_bg))
-                .when(is_highlighted, |d| d.bg(hover_bg))
                 .when(enabled, |d| {
                     let on_hover_hl = env.on_highlight.cloned();
                     let on_click_sel = env.on_select.cloned();
                     let was_kb = env.keyboard_nav;
                     let has_click = on_click_sel.is_some();
+                    let hover_bg = if checked_fill {
+                        state_layer(fg, theme.selected_fill(), Interaction::Hover)
+                    } else {
+                        layer(HIGHLIGHT_ALPHA)
+                    };
+                    let press_bg = if checked_fill {
+                        state_layer(fg, theme.selected_fill(), Interaction::Press)
+                    } else {
+                        layer(PRESS_ALPHA)
+                    };
                     d.when(has_click, |d| {
                         d.cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
+                            // In a menu the highlight follows the pointer and fades; elsewhere
+                            // the hover style shows it.
+                            .when(!fades, |d| d.hover(move |s| s.bg(hover_bg)))
                             .active(move |s| s.bg(press_bg))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
@@ -844,7 +924,7 @@ pub(crate) fn menu_item_row(env: &RowEnv, ix: usize, item: &MenuItem, pose: Pose
                 );
             }
 
-            row.into_any_element()
+            entrance::scaled_row(row, px(row_h), pose)
         }
     }
 }
@@ -877,26 +957,24 @@ impl RenderOnce for MenuList {
             .map(|s| motion::now().saturating_duration_since(s));
 
         let n = self.items.len();
-        let total_anim = Stagger::MENU.total(n);
-        let anim_running =
-            self.animate_items && !reduced_motion() && elapsed.is_some_and(|el| el < total_anim);
+        let fade_running = self
+            .highlight_fade
+            .is_some_and(|f| f.running(motion::now()));
+        let anim_running = fade_running
+            || (self.animate_items && elapsed.is_some_and(|el| entrance::items_running(n, el)));
 
         let row_env = RowEnv {
             highlighted: self.highlighted,
             keyboard_nav: self.keyboard_nav,
             on_highlight: self.on_highlight.as_ref(),
             on_select: self.on_select.as_ref(),
+            highlight_fade: self.highlight_fade,
             ..RowEnv::for_items(&theme, density, &self.items, &self.item_id_prefix)
         };
         let mut rows: Vec<AnyElement> = Vec::with_capacity(n);
         for (ix, item) in self.items.iter().enumerate() {
-            let stagger_ix = if self.entrance_side == Side::Top {
-                n - 1 - ix
-            } else {
-                ix
-            };
             let pose = match elapsed {
-                Some(el) => enter_pose(Enter::Pop, stagger_ix, Stagger::MENU, el),
+                Some(el) => entrance::item_pose(ix, n, el),
                 None => Pose::REST,
             };
             rows.push(menu_item_row(&row_env, ix, item, pose));
@@ -910,6 +988,7 @@ impl RenderOnce for MenuList {
             .overflow_y_scroll()
             .flex()
             .flex_col()
+            .gap(px(ROW_GAP))
             .when(self.content_opacity < 1.0, |d| {
                 d.opacity(self.content_opacity)
             })
@@ -943,7 +1022,7 @@ impl RenderOnce for MenuList {
                 .debug_selector(|| "menu-panel".to_string())
                 .min_w(px(self.min_width))
                 .max_w(px(self.max_width))
-                .p(px(4.0))
+                .p(px(MENU_PADDING))
                 .font_family(ty.ui_family)
                 .text_color(c.text)
                 .text_size(px(ty.ui_size_md))
@@ -1094,56 +1173,13 @@ impl RenderOnce for MenuList {
     }
 }
 
-/// Window-level `Esc` interceptor alive only while the menu is open.
-pub(crate) struct MenuEscWatch {
-    pub(crate) dismiss: Rc<RefCell<Option<MenuDismissFn>>>,
-    pub(crate) panel_focus: Rc<RefCell<Option<FocusHandle>>>,
-    pub(crate) prev_focus: Rc<RefCell<Option<FocusHandle>>>,
-    _sub: Subscription,
-}
-
-impl MenuEscWatch {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let dismiss: Rc<RefCell<Option<MenuDismissFn>>> = Rc::new(RefCell::new(None));
-        let panel_focus: Rc<RefCell<Option<FocusHandle>>> = Rc::new(RefCell::new(None));
-        let prev_focus: Rc<RefCell<Option<FocusHandle>>> = Rc::new(RefCell::new(None));
-        let d = dismiss.clone();
-        let pf = panel_focus.clone();
-        let prev = prev_focus.clone();
-        let sub = cx.intercept_keystrokes(move |ev, window, cx| {
-            if ev.keystroke.key == "escape" && ev.keystroke.modifiers == Modifiers::default() {
-                let inside = pf
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|h| h.contains_focused(window, cx));
-                if inside {
-                    if let Some(p) = prev.borrow_mut().take() {
-                        window.focus(&p);
-                    } else {
-                        window.blur();
-                    }
-                }
-                if let Some(f) = d.borrow().clone() {
-                    f(window, cx);
-                    cx.stop_propagation();
-                }
-            }
-        });
-        Self {
-            dismiss,
-            panel_focus,
-            prev_focus,
-            _sub: sub,
-        }
-    }
-}
-
 struct MenuState {
     morph: Morph,
     was_open: bool,
     opened_at: Option<Instant>,
     highlighted: Option<usize>,
     keyboard_nav: bool,
+    highlight_fade: Option<HighlightFade>,
     resolved_side: Rc<Cell<Side>>,
     trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     panel_size: Rc<Cell<Option<Size<Pixels>>>>,
@@ -1156,12 +1192,15 @@ struct MenuState {
 impl MenuState {
     fn new(cx: &mut Context<Self>, preferred_side: Side) -> Self {
         Self {
+            // The web menu is an anchored dialog: `morphOpen` / `morphClose` at their defaults
+            // (`TIMING.dialog.open` 0.7 s, `.close` 0.5 s).
             morph: Morph::new()
-                .with_durations(motion::MENU_OPEN_DURATION, motion::MENU_CLOSE_DURATION),
+                .with_durations(motion::DIALOG_OPEN_DURATION, motion::DIALOG_CLOSE_DURATION),
             was_open: false,
             opened_at: None,
             highlighted: None,
             keyboard_nav: false,
+            highlight_fade: None,
             resolved_side: Rc::new(Cell::new(preferred_side)),
             trigger_bounds: Rc::new(Cell::new(None)),
             panel_size: Rc::new(Cell::new(None)),
@@ -1173,15 +1212,9 @@ impl MenuState {
     }
 }
 
-pub(crate) struct MorphMenuPrepaint {
-    panel_rect: Bounds<Pixels>,
-    hit_bounds: Bounds<Pixels>,
-    radii: Corners<Pixels>,
-    surface_alpha: f32,
-    shadow_alpha: f32,
-    face_alpha: f32,
-}
-
+/// The select list's morphing surface (kept for `Select`, which builds it by fields): an
+/// [`AnchoredMorph`] with the list's own look (`surface_2`, 1 px `outline_soft`, the kit
+/// elevation, `final_radius`).
 pub(crate) struct MorphMenuElement {
     pub(crate) inner: AnyElement,
     pub(crate) morph: Morph,
@@ -1203,253 +1236,34 @@ pub(crate) struct MorphMenuElement {
 }
 
 impl IntoElement for MorphMenuElement {
-    type Element = Self;
+    type Element = AnchoredMorph;
 
     fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for MorphMenuElement {
-    type RequestLayoutState = LayoutId;
-    type PrepaintState = MorphMenuPrepaint;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let inner_layout_id = self.inner.request_layout(window, cx);
-        let style = Style {
-            position: Position::Absolute,
-            display: Display::Flex,
-            ..Style::default()
-        };
-        let layout_id = window.request_layout(style, [inner_layout_id], cx);
-        (layout_id, inner_layout_id)
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        inner_layout_id: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let inner_bounds = window.layout_bounds(*inner_layout_id);
-        let measured_size = inner_bounds.size;
-        let popup_size = if self.open {
-            self.panel_size.set(Some(measured_size));
-            measured_size
-        } else {
-            self.panel_size.get().unwrap_or(measured_size)
-        };
-
-        let trigger = self.trigger_bounds.get();
-        let anchor_opt = self.anchor.or(trigger);
-        let anchor =
-            anchor_opt.unwrap_or_else(|| Bounds::new(bounds.origin, size(px(0.0), px(0.0))));
-        let morph_origin = anchor_opt
-            .filter(|b| f32::from(b.size.width) >= 4.0 && f32::from(b.size.height) >= 4.0);
-
-        let viewport = Bounds {
-            origin: Point::default(),
-            size: window.viewport_size(),
-        };
-        let client_inset = window.client_inset().unwrap_or(px(0.0));
-        let req = PositionRequest::new(anchor, popup_size, viewport)
-            .preferred_side(self.preferred_side)
-            .align(self.align)
-            .offset(self.offset)
-            .margin(self.margin)
-            .flip(true)
-            .clamp(true)
-            .frame_insets(Edges::all(client_inset));
-        let resolved = resolve_position(&req);
-        self.resolved_side.set(resolved.side);
-        let final_bounds = resolved.bounds(popup_size);
-        self.panel_bounds.set(final_bounds);
-
-        let frame = self.morph.surface_tick(window, morph_origin, final_bounds);
-        let (raw_rect, progress, face_opacity, surface_opacity) = match frame {
-            Some(f) => (f.rect, f.progress, f.face_opacity, f.surface_opacity),
-            None => (morph_origin.unwrap_or(final_bounds), 0.0, 0.0, 0.0),
-        };
-        let panel_rect = Bounds::new(
-            point(raw_rect.origin.x.round(), raw_rect.origin.y.round()),
-            size(raw_rect.size.width.round(), raw_rect.size.height.round()),
-        );
-
-        let start_r = match morph_origin {
-            Some(orig) => self
-                .origin_radius
-                .unwrap_or_else(|| (f32::from(orig.size.height) * 0.5).min(self.final_radius)),
-            None => self.origin_radius.unwrap_or(self.final_radius),
-        };
-        let r = motion::lerp(start_r, self.final_radius, progress).max(0.0);
-        let radii = Corners::all(px(r)).clamp_radii_for_quad_size(panel_rect.size);
-
-        let hit_bounds = panel_rect.union(&final_bounds);
-        if self.open {
-            window.insert_hitbox(final_bounds, HitboxBehavior::BlockMouse);
-        }
-
-        let content_origin = match morph_origin {
-            Some(orig) => {
-                let cw = orig.size.width.min(final_bounds.size.width);
-                let ch = orig.size.height.min(final_bounds.size.height);
-                let clamped_left = (orig.origin.x - final_bounds.origin.x)
-                    .clamp(px(0.0), (final_bounds.size.width - cw).max(px(0.0)));
-                let clamped_top = (orig.origin.y - final_bounds.origin.y)
-                    .clamp(px(0.0), (final_bounds.size.height - ch).max(px(0.0)));
-                let t_inv = (1.0 - progress).max(0.0);
-                point(
-                    panel_rect.origin.x + ((orig.size.width - cw) * 0.5 - clamped_left) * t_inv,
-                    panel_rect.origin.y + ((orig.size.height - ch) * 0.5 - clamped_top) * t_inv,
-                )
-            }
-            None => {
-                let c = panel_rect.center();
-                point(
-                    c.x - final_bounds.size.width * 0.5,
-                    c.y - final_bounds.size.height * 0.5,
-                )
-            }
-        };
-        let delta = content_origin - inner_bounds.origin;
-        let delta = point(delta.x.round(), delta.y.round());
-
-        if self.open {
-            window.with_content_mask(
-                Some(ContentMask {
-                    bounds: final_bounds,
-                }),
-                |window| {
-                    window.with_element_offset(delta, |window| {
-                        self.inner.prepaint(window, cx);
-                    });
-                },
-            );
-        } else {
-            // Prevent hitboxes inside the shrinking menu from catching clicks while closing.
-            window.with_content_mask(
-                Some(ContentMask {
-                    bounds: Bounds::default(),
-                }),
-                |window| {
-                    window.with_element_offset(delta, |window| {
-                        self.inner.prepaint(window, cx);
-                    });
-                },
-            );
-        }
-
-        let shadow_alpha = (progress * surface_opacity).clamp(0.0, 1.0);
-        let face_alpha = if self.origin_color.is_some() {
-            (face_opacity * surface_opacity).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
-        MorphMenuPrepaint {
-            panel_rect,
-            hit_bounds,
-            radii,
-            surface_alpha: surface_opacity,
-            shadow_alpha,
-            face_alpha,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _inner_layout_id: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let rect = prepaint.panel_rect;
         let c = self.theme.colors;
-        if rect.size.width > px(0.0) && rect.size.height > px(0.0) {
-            if prepaint.shadow_alpha > 0.001 {
-                let mut shadows = elevation::shadow(&self.theme);
-                if prepaint.shadow_alpha < 1.0 {
-                    for s in &mut shadows {
-                        s.color.a *= prepaint.shadow_alpha;
-                    }
-                }
-                window.paint_shadows(rect, prepaint.radii, &shadows);
-            }
-            if prepaint.surface_alpha > 0.001 {
-                let bg = Rgba {
-                    a: c.surface_2.a * prepaint.surface_alpha,
-                    ..c.surface_2
-                };
-                window.paint_quad(gpui::fill(rect, bg).corner_radii(prepaint.radii));
-            }
-            window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
-                self.inner.paint(window, cx);
-            });
-            if prepaint.face_alpha > 0.001
-                && let Some(fc) = self.origin_color
-            {
-                let face_bg = Rgba {
-                    a: fc.a * prepaint.face_alpha,
-                    ..fc
-                };
-                window.paint_quad(gpui::fill(rect, face_bg).corner_radii(prepaint.radii));
-            }
-            if prepaint.surface_alpha > 0.001 {
-                let border = Rgba {
-                    a: c.outline_soft.a * prepaint.surface_alpha,
-                    ..c.outline_soft
-                };
-                window.paint_quad(quad(
-                    rect,
-                    prepaint.radii,
-                    transparent_black(),
-                    Edges::all(px(1.0)),
-                    border,
-                    BorderStyle::Solid,
-                ));
-            }
-        }
-
-        if self.open
-            && let Some(dismiss) = self.on_dismiss.clone()
-        {
-            let hit_bounds = prepaint.hit_bounds;
-            let ignore_trigger = if self.anchor.is_some() {
-                None
-            } else {
-                Some(self.trigger_bounds.clone())
-            };
-            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture
-                    && !hit_bounds.contains(&ev.position)
-                    && !ignore_trigger
-                        .as_ref()
-                        .and_then(|tb| tb.get())
-                        .is_some_and(|tb| tb.contains(&ev.position))
-                {
-                    dismiss(window, cx);
-                }
-            });
+        AnchoredMorph {
+            inner: self.inner,
+            morph: self.morph,
+            open: self.open,
+            preferred_side: self.preferred_side,
+            align: self.align,
+            offset: self.offset,
+            margin: self.margin,
+            anchor: self.anchor,
+            trigger_bounds: self.trigger_bounds,
+            panel_size: self.panel_size,
+            panel_bounds: self.panel_bounds,
+            resolved_side: self.resolved_side,
+            look: SurfaceLook {
+                fill: c.surface_2,
+                border: Some(c.outline_soft),
+                shadows: elevation::shadow(&self.theme),
+                radius: self.final_radius,
+            },
+            origin_radius: self.origin_radius,
+            origin_color: self.origin_color,
+            on_dismiss: self.on_dismiss,
+            #[cfg(test)]
+            probe: None,
         }
     }
 }
@@ -1481,7 +1295,7 @@ pub struct Menu {
 
 impl Menu {
     /// Creates a closed menu with default placement (`Side::Bottom`, `Align::Start`),
-    /// [`MenuDensity::Default`], and width bounds `200..=320` px.
+    /// [`MenuDensity::Default`], and width bounds `220..=320` px (`menu.css`).
     pub fn new(id: impl Into<SharedString>, theme: &Theme) -> Self {
         Self {
             id: id.into(),
@@ -1491,8 +1305,8 @@ impl Menu {
             side: Side::Bottom,
             align: Align::Start,
             density: MenuDensity::Default,
-            min_width: 200.0,
-            max_width: 320.0,
+            min_width: MENU_MIN_WIDTH,
+            max_width: MENU_MAX_WIDTH,
             esc_interceptor: true,
             anchor: None,
             origin_color: None,
@@ -1534,7 +1348,7 @@ impl Menu {
         self
     }
 
-    /// Minimum panel width in logical px (default `200.0`).
+    /// Minimum panel width in logical px (default `220.0`).
     pub fn min_width(mut self, min_width: f32) -> Self {
         self.min_width = min_width.max(0.0);
         self
@@ -1609,6 +1423,7 @@ impl RenderOnce for Menu {
             opened_at,
             highlighted,
             keyboard_nav,
+            highlight_fade,
             resolved_side_cell,
             trigger_bounds_cell,
             panel_size_cell,
@@ -1623,6 +1438,7 @@ impl RenderOnce for Menu {
                 s.morph.open_at(at);
                 s.highlighted = None;
                 s.keyboard_nav = false;
+                s.highlight_fade = None;
                 s.resolved_side.set(preferred_side);
                 let prev = currently_focused.filter(|h| h != &s.panel_focus);
                 *s.prev_focus.borrow_mut() = prev;
@@ -1633,11 +1449,7 @@ impl RenderOnce for Menu {
                 s.highlighted = None;
                 s.keyboard_nav = false;
                 if focus_in_panel {
-                    if let Some(prev) = s.prev_focus.borrow_mut().take() {
-                        window.focus(&prev);
-                    } else {
-                        window.blur();
-                    }
+                    restore_focus(s.prev_focus.borrow_mut().take(), window);
                 } else {
                     *s.prev_focus.borrow_mut() = None;
                 }
@@ -1655,6 +1467,7 @@ impl RenderOnce for Menu {
                 s.opened_at,
                 s.highlighted,
                 s.keyboard_nav,
+                s.highlight_fade,
                 s.resolved_side.clone(),
                 s.trigger_bounds.clone(),
                 s.panel_size.clone(),
@@ -1671,15 +1484,17 @@ impl RenderOnce for Menu {
 
         if self.open && self.esc_interceptor {
             let esc_id = ElementId::NamedChild(Box::new(base_id.clone()), "esc".into());
-            let watch = window.use_keyed_state(esc_id, cx, |_, cx| MenuEscWatch::new(cx));
-            let dismiss_clone = self.on_dismiss.clone();
-            let pf = panel_focus.clone();
-            let prev = prev_focus_cell.borrow().clone();
-            watch.update(cx, |w, _| {
-                *w.dismiss.borrow_mut() = dismiss_clone;
-                *w.panel_focus.borrow_mut() = Some(pf);
-                *w.prev_focus.borrow_mut() = prev;
+            let on_escape: Option<EscFn> = self.on_dismiss.clone().map(|dismiss| {
+                let pf = panel_focus.clone();
+                let prev = prev_focus_cell.clone();
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    if pf.contains_focused(window, cx) {
+                        restore_focus(prev.borrow_mut().take(), window);
+                    }
+                    dismiss(window, cx);
+                }) as EscFn
             });
+            watch_escape(esc_id, on_escape, window, cx);
         }
 
         let track_trigger = trigger_bounds_cell.clone();
@@ -1708,11 +1523,7 @@ impl RenderOnce for Menu {
             let prev_cancel = prev_focus_cell.clone();
             let on_dismiss: MenuDismissFn = Rc::new(move |window, cx| {
                 if pf_cancel.contains_focused(window, cx) {
-                    if let Some(prev) = prev_cancel.borrow_mut().take() {
-                        window.focus(&prev);
-                    } else {
-                        window.blur();
-                    }
+                    restore_focus(prev_cancel.borrow_mut().take(), window);
                 }
                 if let Some(d) = &dismiss_cancel {
                     d(window, cx);
@@ -1723,6 +1534,12 @@ impl RenderOnce for Menu {
             let on_highlight: HighlightFn = Rc::new(move |ix, by_kb, _, cx| {
                 state_hl.update(cx, |s, cx| {
                     if s.highlighted != ix || s.keyboard_nav != by_kb {
+                        if s.highlighted != ix {
+                            s.highlight_fade = Some(HighlightFade {
+                                prev: s.highlighted,
+                                at: motion::now(),
+                            });
+                        }
                         s.highlighted = ix;
                         s.keyboard_nav = by_kb;
                         if by_kb && let Some(i) = ix {
@@ -1785,8 +1602,8 @@ impl RenderOnce for Menu {
                 .min_width(self.min_width)
                 .max_width(self.max_width.max(self.min_width))
                 .highlighted(highlighted, keyboard_nav)
+                .highlight_fade(highlight_fade)
                 .opened_at(opened_at)
-                .entrance_side(resolved_side_cell.get())
                 .content_opacity(content_opacity)
                 .animate_items(self.open)
                 .occlude(false)
@@ -1800,7 +1617,7 @@ impl RenderOnce for Menu {
                     .on_tab(on_tab);
             }
 
-            deferred(MorphMenuElement {
+            deferred(AnchoredMorph {
                 inner: list.into_any_element(),
                 morph: morph_state,
                 open: self.open,
@@ -1813,11 +1630,12 @@ impl RenderOnce for Menu {
                 panel_size: panel_size_cell,
                 panel_bounds: panel_bounds_cell,
                 resolved_side: resolved_side_cell,
-                final_radius: Radius::MD,
+                look: menu_surface_look(&self.theme),
                 origin_radius: self.origin_radius,
                 origin_color: self.origin_color,
-                theme: self.theme,
                 on_dismiss: self.open.then_some(on_dismiss),
+                #[cfg(test)]
+                probe: None,
             })
             .with_priority(1)
         });

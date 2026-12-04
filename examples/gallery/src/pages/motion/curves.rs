@@ -297,6 +297,14 @@ fn describe(e: &Ease) -> String {
         Ease::Cubic(c) => format!("({}, {}, {}, {})", c.x1, c.y1, c.x2, c.y2),
         Ease::Linear(l) => format!("linear() · {} pts", l.points.len()),
         Ease::Ratio(r) => format!("springPath({r})"),
+        Ease::Power(p) => {
+            let dir = match p.dir {
+                mk_ui::motion::PowerDir::In => "in",
+                mk_ui::motion::PowerDir::Out => "out",
+                mk_ui::motion::PowerDir::InOut => "inOut",
+            };
+            format!("power{}.{dir}", p.n)
+        }
     }
 }
 

@@ -1,26 +1,22 @@
 //! `SwatchRow` and WCAG contrast helpers.
 
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
-    App, ClickEvent, ElementId, IntoElement, MouseButton, RenderOnce, Rgba, SharedString, Window,
-    div, prelude::*, px, size,
+    App, ClickEvent, ElementId, IntoElement, RenderOnce, Rgba, SharedString, Window, div,
+    prelude::*, px,
 };
 use mk_theme::Theme;
 
 use crate::focus;
 use crate::motion::{self, Tween, ease};
+use crate::press_wiring::Press;
 
 type IndexFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
 
 const SWATCH_SIZE: f32 = 24.0;
 const SWATCH_POP_DURATION: Duration = Duration::from_millis(300);
-
-struct SwatchAnimState {
-    pressed_at: Option<Instant>,
-    sel: Tween<f32>,
-}
 
 /// A row of round color swatches (accent choices). The selected one gets a `text` colored ring.
 ///
@@ -123,7 +119,6 @@ impl RenderOnce for SwatchRow {
             Some(s) => vec![s],
             None => vec![c.bg, c.surface_1, c.surface_2],
         };
-        let swatch_box = size(px(SWATCH_SIZE), px(SWATCH_SIZE));
         let items: Vec<_> = self
             .colors
             .into_iter()
@@ -138,21 +133,19 @@ impl RenderOnce for SwatchRow {
                     Box::new(sw_id.clone()),
                     SharedString::new_static("swatch-anim"),
                 );
-                let anim = window.use_keyed_state(anim_id, cx, |_, _| SwatchAnimState {
-                    pressed_at: None,
-                    sel: Tween::new(if is_sel { 1.0 } else { 0.0 }),
-                });
-                let (pressed_at, sel_p) = anim.update(cx, |s, _| {
-                    s.sel.to(
-                        if is_sel { 1.0 } else { 0.0 },
-                        SWATCH_POP_DURATION,
-                        ease::POP,
-                    );
-                    (s.pressed_at, s.sel.tick(window))
-                });
-                let squashing = interactive
-                    && !motion::reduced_motion()
-                    && motion::squash_running(pressed_at, motion::now());
+                let sel_p = window
+                    .use_keyed_state(anim_id, cx, |_, _| {
+                        Tween::new(if is_sel { 1.0 } else { 0.0 })
+                    })
+                    .update(cx, |sel, _| {
+                        sel.to(
+                            if is_sel { 1.0 } else { 0.0 },
+                            SWATCH_POP_DURATION,
+                            ease::POP,
+                        );
+                        sel.tick(window)
+                    });
+                let press = Press::new(window, cx, &sw_id, interactive);
                 let dot_size = motion::lerp(18.0, 12.0, sel_p).max(4.0);
                 let ring_alpha = sel_p.clamp(0.0, 1.0);
 
@@ -176,38 +169,20 @@ impl RenderOnce for SwatchRow {
                             .when(ring, |d| d.border_1().border_color(c.outline_soft)),
                     );
 
-                let inner = if squashing {
-                    motion::press_squash(visual, swatch_box, pressed_at).into_any_element()
-                } else {
-                    visual.into_any_element()
-                };
+                let inner = press.wrap(visual, window);
 
-                let anim_down = anim.clone();
-                let anim_click = anim;
-                let mut el = div()
+                let el = div()
                     .id(sw_id.clone())
                     .occlude()
                     .size(px(SWATCH_SIZE))
                     .flex_none()
                     .rounded_full()
-                    .when(interactive, |d| {
-                        d.cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                if !motion::reduced_motion() {
-                                    anim_down.update(cx, |s, _| {
-                                        s.pressed_at = Some(motion::now());
-                                    });
-                                    window.refresh();
-                                }
-                            })
-                    })
+                    .when(interactive, |d| d.cursor_pointer())
                     .child(inner);
+                let mut el = press.attach(el, window);
                 if interactive {
-                    el = el.on_click(move |ev: &ClickEvent, window, cx| {
-                        if !motion::reduced_motion() && matches!(ev, ClickEvent::Keyboard(_)) {
-                            anim_click.update(cx, |s, _| s.pressed_at = Some(motion::now()));
-                            window.refresh();
-                        }
+                    // Pointer presses squash (`Press`); keys only select.
+                    el = el.on_click(move |_: &ClickEvent, window, cx| {
                         if let Some(f) = &on_select {
                             f(ix, window, cx);
                         }
@@ -308,13 +283,13 @@ mod tests {
         assert_idle(vcx);
 
         let pos = bounds_of(vcx, "sw-test-2").unwrap().center();
-        vcx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_down(pos, gpui::MouseButton::Left, gpui::Modifiers::none());
         render_frame(vcx);
         advance(PRESS_DOWN);
         let probe = FrameProbe::start();
         render_frame(vcx);
         assert!(probe.requested() > 0, "swatch press_squash requests frames");
-        vcx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(pos, gpui::MouseButton::Left, gpui::Modifiers::none());
         render_frame(vcx);
         assert_eq!(view.read_with(vcx, |v, _| v.selected), Some(2));
         settle(vcx);

@@ -215,6 +215,71 @@ pub fn ratio_spring(ratio: f32, t: f32) -> f32 {
     (1.0 + (-stiffness * t).exp() * (-(frequency * t).cos() + phase * (frequency * t).sin())) as f32
 }
 
+/// Direction of a GSAP power easing ([`Power`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerDir {
+    /// Accelerates from rest (`.in`).
+    In,
+    /// Decelerates into the target (`.out`, GSAP's default).
+    Out,
+    /// Accelerates, then decelerates (`.inOut`).
+    InOut,
+}
+
+/// GSAP's `powerN` easings, which the web kit uses by name (`ease: 'power2.out'`).
+///
+/// GSAP numbers them one below the polynomial degree: `power1` is quadratic, `power2` cubic,
+/// `power3` quartic and `power4` quintic (`power0` is linear). [`Power::solve`] follows GSAP, so
+/// `power2.out` is `1 - (1 - t)^3`. Ready-made values live in [`gsap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Power {
+    /// The GSAP number (`2` for `power2`); the curve's degree is `n + 1`.
+    pub n: u8,
+    pub dir: PowerDir,
+}
+
+impl Power {
+    pub const fn new(n: u8, dir: PowerDir) -> Self {
+        Self { n, dir }
+    }
+
+    /// Eased value at progress `t` (clamped to 0..=1; power curves never overshoot).
+    pub fn solve(&self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        let degree = i32::from(self.n) + 1;
+        match self.dir {
+            PowerDir::In => t.powi(degree),
+            PowerDir::Out => 1.0 - (1.0 - t).powi(degree),
+            PowerDir::InOut => {
+                if t < 0.5 {
+                    (2.0 * t).powi(degree) / 2.0
+                } else {
+                    1.0 - (2.0 * (1.0 - t)).powi(degree) / 2.0
+                }
+            }
+        }
+    }
+}
+
+/// The GSAP power easings the web kit names in its engines (`'power2.out'`, `'power3.in'`...), as
+/// [`Ease`] values. See [`Power`] for the GSAP numbering.
+pub mod gsap {
+    use super::{Ease, Power, PowerDir};
+
+    pub const POWER1_IN: Ease = Ease::Power(Power::new(1, PowerDir::In));
+    pub const POWER1_OUT: Ease = Ease::Power(Power::new(1, PowerDir::Out));
+    pub const POWER1_IN_OUT: Ease = Ease::Power(Power::new(1, PowerDir::InOut));
+    pub const POWER2_IN: Ease = Ease::Power(Power::new(2, PowerDir::In));
+    pub const POWER2_OUT: Ease = Ease::Power(Power::new(2, PowerDir::Out));
+    pub const POWER2_IN_OUT: Ease = Ease::Power(Power::new(2, PowerDir::InOut));
+    pub const POWER3_IN: Ease = Ease::Power(Power::new(3, PowerDir::In));
+    pub const POWER3_OUT: Ease = Ease::Power(Power::new(3, PowerDir::Out));
+    pub const POWER3_IN_OUT: Ease = Ease::Power(Power::new(3, PowerDir::InOut));
+    pub const POWER4_IN: Ease = Ease::Power(Power::new(4, PowerDir::In));
+    pub const POWER4_OUT: Ease = Ease::Power(Power::new(4, PowerDir::Out));
+    pub const POWER4_IN_OUT: Ease = Ease::Power(Power::new(4, PowerDir::InOut));
+}
+
 /// Any of the kit's easings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ease {
@@ -222,6 +287,8 @@ pub enum Ease {
     Linear(LinearEase),
     /// `springPath(ratio)`, see [`ratio_spring`].
     Ratio(f32),
+    /// A GSAP `powerN` curve (see [`gsap`]).
+    Power(Power),
 }
 
 impl Ease {
@@ -231,6 +298,7 @@ impl Ease {
             Ease::Cubic(c) => c.solve(t),
             Ease::Linear(l) => l.solve(t),
             Ease::Ratio(r) => ratio_spring(*r, t),
+            Ease::Power(p) => p.solve(t),
         }
     }
 
@@ -427,5 +495,31 @@ mod tests {
         assert_eq!(duration::FAST.as_millis(), 120);
         assert_eq!(duration::BASE.as_millis(), 200);
         assert_eq!(duration::SLOW.as_millis(), 320);
+    }
+
+    #[test]
+    fn gsap_power_numbering_is_one_below_the_degree() {
+        // GSAP: power2.out = 1 - (1 - t)^3, power3.in = t^4.
+        let t = 0.3_f32;
+        assert!((gsap::POWER2_OUT.solve(t) - (1.0 - 0.7_f32.powi(3))).abs() < 1e-6);
+        assert!((gsap::POWER3_IN.solve(t) - t.powi(4)).abs() < 1e-6);
+        assert!((gsap::POWER1_OUT.solve(t) - (1.0 - 0.7_f32.powi(2))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gsap_power_curves_hit_their_endpoints_and_are_symmetric_in_out() {
+        for e in [
+            gsap::POWER1_IN_OUT,
+            gsap::POWER2_IN_OUT,
+            gsap::POWER3_IN_OUT,
+            gsap::POWER4_OUT,
+        ] {
+            assert_eq!(e.solve(0.0), 0.0);
+            assert!((e.solve(1.0) - 1.0).abs() < 1e-6);
+        }
+        assert!((gsap::POWER2_IN_OUT.solve(0.5) - 0.5).abs() < 1e-6);
+        assert!(
+            (gsap::POWER2_IN_OUT.solve(0.25) + gsap::POWER2_IN_OUT.solve(0.75) - 1.0).abs() < 1e-6
+        );
     }
 }

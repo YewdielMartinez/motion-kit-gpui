@@ -1,8 +1,7 @@
 //! Live status indicators: [`StatusDot`] (pulsing availability dot) and [`StatusPill`]
 //! (capsule status badge / link, desktop parity for web `.mk-status`).
 
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, BorderStyle, Bounds, ClickEvent, ElementId, FontWeight, IntoElement, MouseButton,
@@ -27,13 +26,7 @@ const HOVER_LIFT_PX: f32 = -1.0;
 const ARROW_SLIDE_PX: f32 = 2.0;
 const ARROW_SIZE: f32 = 12.0;
 
-static PULSE_EPOCH: OnceLock<Instant> = OnceLock::new();
-
-fn pulse_elapsed_ms() -> f32 {
-    let now = motion::now();
-    let epoch = *PULSE_EPOCH.get_or_init(|| now);
-    now.saturating_duration_since(epoch).as_secs_f32() * 1000.0
-}
+const PULSE_PERIOD: Duration = Duration::from_millis(STATUS_PULSE_PERIOD_MS as u64);
 
 /// Semantic status tone for [`StatusDot`] and [`StatusPill`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -84,7 +77,7 @@ impl StatusTone {
 /// ```
 pub fn status_pulse_at(elapsed_ms: f32) -> (f32, f32) {
     let t = elapsed_ms.rem_euclid(STATUS_PULSE_PERIOD_MS) / STATUS_PULSE_PERIOD_MS;
-    let ease_out = 1.0 - (1.0 - t).powi(3);
+    let ease_out = crate::motion::gsap::POWER2_OUT.solve(t);
     let scale = 1.0 + 1.6 * ease_out;
     let opacity = 0.6 * (1.0 - ease_out);
     (scale, opacity)
@@ -149,7 +142,9 @@ impl RenderOnce for StatusDot {
                     let centre = bounds.center();
                     let d = f32::from(dot_size);
                     if animate {
-                        let (scale, alpha) = status_pulse_at(pulse_elapsed_ms());
+                        // An activity loop: frames only while the dot is painted.
+                        let phase = motion::loop_frame(window, PULSE_PERIOD);
+                        let (scale, alpha) = status_pulse_at(phase * STATUS_PULSE_PERIOD_MS);
                         let halo_d = d * scale;
                         let halo_color = Rgba {
                             a: color.a * alpha,
@@ -163,7 +158,6 @@ impl RenderOnce for StatusDot {
                             transparent_black(),
                             BorderStyle::default(),
                         ));
-                        motion::request_frame(window);
                     }
                     window.paint_quad(quad(
                         Bounds::centered_at(centre, size(dot_size, dot_size)),

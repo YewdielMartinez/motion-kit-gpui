@@ -1,29 +1,32 @@
-//! Animated check mark: draws a stroke with [`DrawPath`] over [`ANIMATED_CHECK_DURATION`]
-//! (`SIGNATURE`) and then settles to the crisp pixel-art [`Icon::Check`] with zero idle frames.
+//! Animated check mark: a stroke that draws itself with [`DrawPath`] (the web loading button's
+//! check: 350 ms `WIPE` after a 50 ms delay, `loading-button/engine.ts:124`) and then stays drawn,
+//! with zero idle frames. Under reduced motion it is drawn at once.
 
 use std::time::{Duration, Instant};
 
 use gpui::{App, Hsla, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window, div, px};
-use mk_icons::{Icon, icon};
 
 use crate::motion::{self, DrawPath, ease};
 
-/// Duration of the stroke draw-in before swapping to the crisp [`Icon::Check`] glyph.
-pub const ANIMATED_CHECK_DURATION: Duration = Duration::from_millis(300);
+/// Duration of the stroke draw-in (`duration: 0.35`, `loading-button/engine.ts:124`).
+pub const ANIMATED_CHECK_DURATION: Duration = Duration::from_millis(350);
+/// Delay before the stroke starts (`delay: 0.05`, `loading-button/engine.ts:124`).
+pub const ANIMATED_CHECK_DELAY: Duration = Duration::from_millis(50);
 
 /// Returns `true` when the animated check has finished (or has nothing to animate) at `at`:
-/// `started.is_none()`, [`motion::reduced_motion()`], or elapsed time `>= ANIMATED_CHECK_DURATION`.
+/// `started.is_none()`, [`motion::reduced_motion()`], or elapsed time `>=` delay + duration.
 pub fn animated_check_done_at(started: Option<Instant>, at: Instant) -> bool {
     match started {
         None => true,
         Some(s) => {
-            motion::reduced_motion() || at.saturating_duration_since(s) >= ANIMATED_CHECK_DURATION
+            motion::reduced_motion()
+                || at.saturating_duration_since(s) >= ANIMATED_CHECK_DELAY + ANIMATED_CHECK_DURATION
         }
     }
 }
 
-/// Check mark that draws itself in with [`DrawPath`] over 300 ms (`ease::SIGNATURE`) and then
-/// swaps to the crisp pixel-art [`Icon::Check`], requesting zero frames at rest.
+/// Check mark that draws itself in with [`DrawPath`] over 350 ms (`ease::WIPE`, 50 ms delay) and
+/// then stays drawn as the same stroke, requesting zero frames at rest.
 ///
 /// ```
 /// use std::time::Instant;
@@ -48,7 +51,7 @@ pub struct AnimatedCheck {
 }
 
 impl AnimatedCheck {
-    /// Creates an [`AnimatedCheck`] in `color` (defaults: `16 px` box, `2 px` stroke, at rest).
+    /// Creates an [`AnimatedCheck`] in `color` (defaults: `16 px` box, `2 px` stroke, drawn).
     pub fn new(color: Hsla) -> Self {
         Self {
             color,
@@ -65,14 +68,14 @@ impl AnimatedCheck {
         self
     }
 
-    /// Stroke width used during the [`DrawPath`] draw-in phase (default `2 px`).
+    /// Stroke width (default `2 px`).
     #[must_use]
     pub fn stroke_width(mut self, width: Pixels) -> Self {
         self.stroke_width = width;
         self
     }
 
-    /// Starts the draw-in animation from `started` (`None` paints the resting [`Icon::Check`]).
+    /// Starts the draw-in animation from `started` (`None` paints the finished stroke).
     #[must_use]
     pub fn animate_from(mut self, started: impl Into<Option<Instant>>) -> Self {
         self.started = started.into();
@@ -88,30 +91,16 @@ impl AnimatedCheck {
 
 impl RenderOnce for AnimatedCheck {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let now = motion::now();
-        if let Some(started) = self.started
-            && !animated_check_done_at(Some(started), now)
-        {
-            return div()
-                .relative()
-                .flex_none()
-                .size(self.size)
-                .child(
-                    DrawPath::check(self.color)
-                        .width(self.stroke_width)
-                        .animate(Some(started), ANIMATED_CHECK_DURATION, ease::SIGNATURE),
-                )
-                .into_any_element();
-        }
-
-        div()
-            .flex_none()
-            .size(self.size)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(Icon::Check, f32::from(self.size), self.color))
-            .into_any_element()
+        let path = DrawPath::check(self.color).width(self.stroke_width);
+        let path = match self.started {
+            Some(started) if !animated_check_done_at(Some(started), motion::now()) => path.animate(
+                Some(started + ANIMATED_CHECK_DELAY),
+                ANIMATED_CHECK_DURATION,
+                ease::WIPE,
+            ),
+            _ => path.progress(1.0),
+        };
+        div().relative().flex_none().size(self.size).child(path)
     }
 }
 
@@ -142,11 +131,11 @@ mod tests {
         assert!(!animated_check_done_at(Some(t0), t0));
         assert!(!animated_check_done_at(
             Some(t0),
-            t0 + Duration::from_millis(299)
+            t0 + Duration::from_millis(399)
         ));
         assert!(animated_check_done_at(
             Some(t0),
-            t0 + ANIMATED_CHECK_DURATION
+            t0 + ANIMATED_CHECK_DELAY + ANIMATED_CHECK_DURATION
         ));
         assert!(animated_check_done_at(
             Some(t0),
@@ -199,7 +188,7 @@ mod tests {
         render_frame(vcx);
         assert!(probe.requested() > 0);
 
-        advance(Duration::from_millis(150));
+        advance(Duration::from_millis(250));
         render_frame(vcx);
         assert_idle(vcx);
     }

@@ -238,8 +238,8 @@ pub fn render(
         );
 
     let parity = p.caption(p.tr(
-        "Paridad web: en Loading muestra Spinner teñido con el color de texto del botón y bloquea clics/Enter/Espacio sin atenuar a 0.38; en Success cambia a superficie success con AnimatedCheck (300 ms); en Error cambia a error con Icon::Alert y sacudida horizontal de 300 ms; el ancho entre estados se suaviza en 250 ms (SIGNATURE) sin fijar ancho en reposo (0 frames en reposo y bajo movimiento reducido).",
-        "Web parity: Loading renders Spinner tinted with the button ink and blocks click/Enter/Space without dimming to 0.38; Success switches to the success surface with AnimatedCheck (300 ms); Error switches to error with Icon::Alert and a 300 ms horizontal shake; width transitions ease over 250 ms (SIGNATURE) without locking width at rest (0 frames at rest and under reduced motion).",
+        "Paridad web: compacto por defecto (solo icono al trabajar). En Loading gira un anillo (0.8 s) y bloquea clics/Enter/Espacio sin atenuar; el icono entra con escala .6 → 1 (300 ms POP); en Success pasa a #1F9D5B con la marca trazada (350 ms WIPE tras 50 ms); en Error pasa a error con la cruz trazada y una sacudida de ±4 px en 500 ms; el ancho se desliza en 400 ms (SWATCH), los colores en 250 ms y on_reset vuelve a Idle a los 1800 ms (0 frames en reposo y bajo movimiento reducido).",
+        "Web parity: compact by default (icon only while working). Loading spins a ring (0.8 s) and blocks click/Enter/Space without dimming; the icon pops in from .6 (300 ms POP); Success turns #1F9D5B with a self-drawing check (350 ms WIPE after 50 ms); Error turns error with a drawn cross and a ±4 px, 500 ms shake; the width glides in 400 ms (SWATCH), colours fade in 250 ms and on_reset returns to Idle after 1800 ms (0 frames at rest and under reduced motion).",
     ));
 
     p.section_page(

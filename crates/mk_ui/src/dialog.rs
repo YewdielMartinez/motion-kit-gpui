@@ -4,10 +4,12 @@
 //! Parity notes vs web (`dialog.css` / `dialog/engine.ts`):
 //! - Web uses native `<dialog>` top-layer and `backdrop-filter: blur(4px)`. GPUI has no per-element
 //!   backdrop blur, so the backdrop paints `theme.colors.scrim` faded in lockstep with the surface.
-//! - Desktop Morph uses `700 ms` open (`DIALOG_OPEN_DURATION`) and `500 ms` close
-//!   (`DIALOG_CLOSE_DURATION`) with `300 ms` opener color handover (`SURFACE_COLOR_DURATION`) and
-//!   `Morph` (`SIGNATURE` / `CLOSE`); Sheet uses `duration::BASE` / `duration::FAST` with
-//!   `ease::SHEET` / `ease::CLOSE`.
+//! - Surface (`dialog.css`): `surface_2`, 40 px corners (`--mk-radius-dialog`), no border,
+//!   shadow `0 24 64 -16 / .35`; widths 360 / 400 (default) / 640 / 960 px.
+//! - Morph: `700 ms` open (`DIALOG_OPEN_DURATION`), `500 ms` close (`DIALOG_CLOSE_DURATION`),
+//!   `300 ms` opener colour handover (`SURFACE_COLOR_DURATION`). The backdrop tints in 500 ms on
+//!   the signature curve and fades with the close on `cubic-bezier(.55, .055, .675, .19)`.
+//! - Sheet: rises in 720 ms and drops in 720 ms on `EASE.sheet` (`TIMING.sheet`, `sheet.ts`).
 //! - Web drag-to-dismiss, shared-element text flight, and floating lift are omitted here; width is
 //!   clamped to `viewport.width - 32` and the body scrolls with a `ScrollHandle`.
 //!
@@ -22,22 +24,28 @@
 //!     .child("Are you sure you want to continue?")
 //! ```
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ContentMask, Context, Corner, Corners, Edges, Element,
-    ElementId, Entity, FocusHandle, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Modifiers, MouseButton, ParentElement, Pixels, Position, RenderOnce, ScrollHandle,
-    SharedString, Style, Subscription, Window, actions, anchored, deferred, div, point, prelude::*,
-    px, quad, relative,
+    AnyElement, App, Bounds, ContentMask, Context, Corner, Corners, Element, ElementId, Entity,
+    FocusHandle, GlobalElementId, InspectorElementId, IntoElement, LayoutId, MouseButton,
+    ParentElement, Pixels, Position, RenderOnce, ScrollHandle, SharedString, Style, Subscription,
+    Window, actions, anchored, deferred, div, point, prelude::*, px, relative,
 };
 use mk_icons::Icon;
 use mk_theme::{Radius, Rgba, Theme, tokens};
 
 use crate::button::IconButton;
 use crate::focus::{FocusNext, FocusPrev};
-use crate::motion::{self, Morph, Tween, elevation};
+use crate::motion::{self, Morph, Tween};
+use crate::overlay::esc_watch::watch_escape;
+use crate::overlay::focus_trap::{pull_focus_back, trap_focus};
+use crate::overlay::morph_surface::{
+    SurfaceAlphas, SurfaceLook, content_origin, morph_radii, paint_surface,
+};
+use crate::overlay::shadow;
 
 actions!(
     mk_dialog,
@@ -54,17 +62,18 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([gpui::KeyBinding::new("escape", Cancel, Some(CONTEXT))]);
 }
 
-/// Preset widths for [`Dialog`]. Clamped to `viewport.width - 32`.
+/// Preset widths for [`Dialog`] (`dialog.css` `--mk-dialog-size`). Clamped to
+/// `viewport.width - 32`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DialogSize {
     /// 360 px.
     Sm,
-    /// 440 px (default).
+    /// 400 px (default).
     #[default]
     Md,
     /// 640 px.
     Lg,
-    /// 900 px.
+    /// 960 px.
     Xl,
 }
 
@@ -73,18 +82,16 @@ impl DialogSize {
     pub const fn width(self) -> f32 {
         match self {
             DialogSize::Sm => 360.0,
-            DialogSize::Md => 440.0,
+            DialogSize::Md => 400.0,
             DialogSize::Lg => 640.0,
-            DialogSize::Xl => 900.0,
+            DialogSize::Xl => 960.0,
         }
     }
 
-    /// Corner radius of the dialog surface (`Radius::XL` 32 px for `Md`/`Lg`, `Radius::LG` 24 px otherwise).
+    /// Corner radius of the dialog surface: `--mk-radius-dialog` (`Radius::R2XL`, 40 px) for
+    /// every size.
     pub const fn radius(self) -> f32 {
-        match self {
-            DialogSize::Md | DialogSize::Lg => Radius::XL,
-            DialogSize::Sm | DialogSize::Xl => Radius::LG,
-        }
+        Radius::R2XL
     }
 }
 
@@ -102,7 +109,16 @@ type CloseFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
 const VIEWPORT_MARGIN: f32 = 32.0;
 const SHEET_DEFAULT_MAX_W: f32 = 720.0;
-const MAX_FOCUS_STEPS: usize = 512;
+/// Backdrop tint on open (`TIMING.dialog.backdrop`, on the signature curve).
+const BACKDROP_OPEN: Duration = Duration::from_millis(500);
+/// Backdrop fade on close: the close's own duration on `cubic-bezier(.55, .055, .675, .19)`
+/// (`dialog/engine.ts`).
+const BACKDROP_CLOSE_EASE: motion::Ease =
+    motion::Ease::Cubic(motion::CubicBezier::new(0.55, 0.055, 0.675, 0.19));
+/// Sheet variant: rises in 0.72 s and drops in 0.72 s on `EASE.sheet` (`TIMING.sheet`,
+/// `motion/sheet.ts`).
+const SHEET_OPEN: Duration = Duration::from_millis(720);
+const SHEET_CLOSE: Duration = Duration::from_millis(720);
 
 /// A modal dialog overlay with morph or sheet animation, backdrop scrim, and trapped focus.
 #[derive(IntoElement)]
@@ -184,7 +200,7 @@ impl Dialog {
         self
     }
 
-    /// Preset width (`Sm` 360, `Md` 440, `Lg` 640, `Xl` 900; clamped to `viewport.width - 32`).
+    /// Preset width (`Sm` 360, `Md` 400, `Lg` 640, `Xl` 960; clamped to `viewport.width - 32`).
     pub fn size(mut self, size: DialogSize) -> Self {
         self.size = size;
         self.size_set = true;
@@ -271,19 +287,14 @@ impl DialogState {
         let open_flag = Rc::new(Cell::new(false));
         let last_tab_forward = Rc::new(Cell::new(true));
 
-        let open_ref = open_flag.clone();
-        let dir_ref = last_tab_forward.clone();
-        let trap_handle = focus.clone();
-        let focus_out = window.on_focus_out(&focus, cx, move |_, window, cx| {
-            // If a child like TextField moves focus with its own Tab binding while the modal is
-            // open, keep focus inside the dialog instead of letting it escape behind the scrim.
-            if open_ref.get()
-                && window.focused(cx).is_some()
-                && !trap_handle.contains_focused(window, cx)
-            {
-                trap_focus(&trap_handle, dir_ref.get(), window, cx);
-            }
-        });
+        // A child (a field with its own Tab binding) that moves the focus out is pulled back in.
+        let focus_out = pull_focus_back(
+            &focus,
+            open_flag.clone(),
+            last_tab_forward.clone(),
+            window,
+            cx,
+        );
 
         Self {
             morph: Morph::new()
@@ -315,17 +326,12 @@ impl DialogState {
                 self.prev_focus = current;
             }
             window.focus(&self.focus);
-            self.backdrop.to_at(
-                1.0,
-                motion::DIALOG_CLOSE_DURATION,
-                motion::ease::SIGNATURE,
-                at,
-            );
+            self.backdrop
+                .to_at(1.0, BACKDROP_OPEN, motion::ease::SIGNATURE, at);
             match variant {
                 DialogVariant::Morph => self.morph.open_at(at),
                 DialogVariant::Sheet => {
-                    self.sheet
-                        .to_at(1.0, motion::duration::BASE, motion::ease::SHEET, at);
+                    self.sheet.to_at(1.0, SHEET_OPEN, motion::ease::SHEET, at);
                 }
             }
         } else if !open && self.was_open {
@@ -334,69 +340,20 @@ impl DialogState {
             } else if self.focus.contains_focused(window, cx) {
                 window.blur();
             }
-            self.backdrop
-                .to_at(0.0, motion::DIALOG_CLOSE_DURATION, motion::ease::CLOSE, at);
+            let close = match variant {
+                DialogVariant::Morph => motion::DIALOG_CLOSE_DURATION,
+                DialogVariant::Sheet => SHEET_CLOSE,
+            };
+            self.backdrop.to_at(0.0, close, BACKDROP_CLOSE_EASE, at);
             match variant {
                 DialogVariant::Morph => self.morph.close_at(at),
                 DialogVariant::Sheet => {
-                    self.sheet
-                        .to_at(0.0, motion::duration::FAST, motion::ease::CLOSE, at);
+                    self.sheet.to_at(0.0, SHEET_CLOSE, motion::ease::SHEET, at);
                 }
             }
         }
         self.was_open = open;
     }
-}
-
-struct EscWatch {
-    on_close: Rc<RefCell<Option<CloseFn>>>,
-    last_tab_forward: Rc<Cell<bool>>,
-    _sub: Subscription,
-}
-
-impl EscWatch {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let on_close: Rc<RefCell<Option<CloseFn>>> = Rc::new(RefCell::new(None));
-        let last_tab_forward = Rc::new(Cell::new(true));
-        let close_ref = on_close.clone();
-        let dir_ref = last_tab_forward.clone();
-        let sub = cx.intercept_keystrokes(move |ev, window, cx| {
-            let k = &ev.keystroke;
-            if k.key == "tab" && !(k.modifiers.control || k.modifiers.alt || k.modifiers.platform) {
-                dir_ref.set(!k.modifiers.shift);
-            }
-            if k.key == "escape" && k.modifiers == Modifiers::default() {
-                let f = close_ref.borrow().clone();
-                if let Some(f) = f {
-                    f(window, cx);
-                    cx.stop_propagation();
-                }
-            }
-        });
-        Self {
-            on_close,
-            last_tab_forward,
-            _sub: sub,
-        }
-    }
-}
-
-fn trap_focus(dialog_focus: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) {
-    let start = window.focused(cx);
-    for _ in 0..MAX_FOCUS_STEPS {
-        if forward {
-            window.focus_next();
-        } else {
-            window.focus_prev();
-        }
-        if dialog_focus.contains_focused(window, cx) {
-            return;
-        }
-        if window.focused(cx) == start {
-            break;
-        }
-    }
-    window.focus(dialog_focus);
 }
 
 #[derive(Clone, Copy)]
@@ -505,38 +462,11 @@ impl Element for DialogSurfaceElement {
                     Some(f) => (f.rect, f.progress, f.face_opacity, f.surface_opacity),
                     None => (origin.unwrap_or(final_bounds), 0.0, 0.0, 0.0),
                 };
-                let start_r = match origin {
-                    Some(orig) => origin_radius
-                        .unwrap_or_else(|| (f32::from(orig.size.height) * 0.5).min(final_radius)),
-                    None => origin_radius.unwrap_or(final_radius),
-                };
-                let r = motion::lerp(start_r, final_radius, progress).max(0.0);
-                let radii = Corners::all(px(r)).clamp_radii_for_quad_size(rect.size);
+                let radii = morph_radii(origin, origin_radius, final_radius, progress, rect.size);
 
                 // `shapeOf` alignment: anchor the child's clamped opener region to `rect` so
                 // corners near the trigger grow outward instead of pulling the header off-clip.
-                let content_origin = match origin {
-                    Some(orig) => {
-                        let cw = orig.size.width.min(final_bounds.size.width);
-                        let ch = orig.size.height.min(final_bounds.size.height);
-                        let clamped_left = (orig.origin.x - final_bounds.origin.x)
-                            .clamp(px(0.0), (final_bounds.size.width - cw).max(px(0.0)));
-                        let clamped_top = (orig.origin.y - final_bounds.origin.y)
-                            .clamp(px(0.0), (final_bounds.size.height - ch).max(px(0.0)));
-                        let t_inv = (1.0 - progress).max(0.0);
-                        point(
-                            rect.origin.x + ((orig.size.width - cw) * 0.5 - clamped_left) * t_inv,
-                            rect.origin.y + ((orig.size.height - ch) * 0.5 - clamped_top) * t_inv,
-                        )
-                    }
-                    None => {
-                        let c = rect.center();
-                        point(
-                            c.x - child_bounds.size.width * 0.5,
-                            c.y - child_bounds.size.height * 0.5,
-                        )
-                    }
-                };
+                let content_origin = content_origin(origin, final_bounds, rect, progress);
                 let delta = content_origin - child_bounds.origin;
                 let delta = point(delta.x.round(), delta.y.round());
                 let shadow_alpha = (progress * surface_opacity).clamp(0.0, 1.0);
@@ -609,56 +539,26 @@ impl Element for DialogSurfaceElement {
         cx: &mut App,
     ) {
         let c = self.theme.colors;
-        if prepaint.rect.size.width <= px(0.0) || prepaint.rect.size.height <= px(0.0) {
-            return;
-        }
-        if prepaint.shadow_alpha > 0.001 {
-            let mut shadows = elevation::shadow(&self.theme);
-            if prepaint.shadow_alpha < 1.0 {
-                for s in &mut shadows {
-                    s.color.a *= prepaint.shadow_alpha;
-                }
-            }
-            window.paint_shadows(prepaint.rect, prepaint.radii, &shadows);
-        }
-        if prepaint.surface_alpha > 0.001 {
-            let bg = Rgba {
-                a: c.surface_2.a * prepaint.surface_alpha,
-                ..c.surface_2
-            };
-            window.paint_quad(gpui::fill(prepaint.rect, bg).corner_radii(prepaint.radii));
-        }
-        window.with_content_mask(
-            Some(ContentMask {
-                bounds: prepaint.rect,
-            }),
-            |window| {
-                self.child.paint(window, cx);
+        let look = SurfaceLook {
+            fill: c.surface_2,
+            border: None,
+            shadows: shadow::DIALOG.layers(1.0),
+            radius: 0.0,
+        };
+        let child = &mut self.child;
+        paint_surface(
+            window,
+            prepaint.rect,
+            prepaint.radii,
+            &look,
+            SurfaceAlphas {
+                surface: prepaint.surface_alpha,
+                shadow: prepaint.shadow_alpha,
+                face: prepaint.face_alpha,
             },
+            prepaint.face_color,
+            |window| child.paint(window, cx),
         );
-        if prepaint.face_alpha > 0.001
-            && let Some(fc) = prepaint.face_color
-        {
-            let face_bg = Rgba {
-                a: fc.a * prepaint.face_alpha,
-                ..fc
-            };
-            window.paint_quad(gpui::fill(prepaint.rect, face_bg).corner_radii(prepaint.radii));
-        }
-        if prepaint.surface_alpha > 0.001 {
-            let border = Rgba {
-                a: c.outline_soft.a * prepaint.surface_alpha,
-                ..c.outline_soft
-            };
-            window.paint_quad(quad(
-                prepaint.rect,
-                prepaint.radii,
-                gpui::transparent_black(),
-                Edges::all(px(1.0)),
-                border,
-                BorderStyle::Solid,
-            ));
-        }
     }
 }
 
@@ -704,21 +604,19 @@ impl RenderOnce for Dialog {
         let backdrop_progress = backdrop_state.tick(window).clamp(0.0, 1.0);
 
         if self.open {
-            let watch = window.use_keyed_state(
-                SharedString::from(format!("{}-esc", self.id)),
-                cx,
-                |_, cx| EscWatch::new(cx),
-            );
             let esc_cb = if self.close_on_esc {
                 self.on_close.clone()
             } else {
                 None
             };
-            watch.update(cx, |w, _| {
-                *w.on_close.borrow_mut() = esc_cb;
-                last_tab_forward.set(w.last_tab_forward.get());
-                w.last_tab_forward = last_tab_forward.clone();
-            });
+            let watch = watch_escape(
+                ElementId::Name(SharedString::from(format!("{}-esc", self.id))),
+                esc_cb,
+                window,
+                cx,
+            );
+            // The trap follows the direction of the last Tab the watch saw.
+            last_tab_forward.set(watch.read(cx).tab_forward().get());
         }
 
         let c = self.theme.colors;
@@ -1164,7 +1062,7 @@ mod tests {
         settle(vcx);
         assert_idle(vcx);
         let b_open = testing::bounds_of(vcx, "dlg").unwrap();
-        assert_eq!(f32::from(b_open.size.width), 440.0);
+        assert_eq!(f32::from(b_open.size.width), 400.0);
 
         // Close via Esc: restores focus to trigger immediately, animates back to origin over 500 ms.
         press(vcx, "escape");
@@ -1292,7 +1190,7 @@ mod tests {
         vcx.run_until_parked();
         // Immediately settled at final width without needing settle().
         let b = testing::bounds_of(vcx, "dlg").unwrap();
-        assert_eq!(f32::from(b.size.width), 440.0);
+        assert_eq!(f32::from(b.size.width), 400.0);
         assert_idle(vcx);
 
         view.update(vcx, |h, cx| {
@@ -1318,7 +1216,7 @@ mod tests {
         let short_b = testing::bounds_of(vcx, "dlg").unwrap();
         assert_eq!(
             f32::from(short_b.size.width),
-            900.0_f32.min(f32::from(vp.width) - 32.0)
+            960.0_f32.min(f32::from(vp.width) - 32.0)
         );
         assert!(f32::from(short_b.size.height) < f32::from(vp.height) * 0.5);
 
@@ -1357,7 +1255,7 @@ mod tests {
         settle(vcx);
         assert_idle(vcx);
         let b = testing::bounds_of(vcx, "dlg").unwrap();
-        assert_eq!(f32::from(b.size.width), 440.0);
+        assert_eq!(f32::from(b.size.width), 400.0);
 
         view.update(vcx, |h, cx| {
             h.open = false;

@@ -1,6 +1,11 @@
-//! toast page.
+//! toast page: the web deck (top centre, peeking stack, hover to spread, swipe / wheel up to
+//! dismiss), toasts that grow out of their button, tones, actions and persistent toasts.
 
-use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{AnyElement, Bounds, Context, Entity, Pixels, Window, canvas, div, prelude::*, px};
 use mk_theme::Theme;
 use mk_ui::{
     Button, ButtonKind, GhostButton, Icon, SegmentedControl, Toast, ToastPlacement, Toaster,
@@ -15,6 +20,9 @@ pub struct ToastPageState {
     pub placement: ToastPlacement,
     pub last_theme: Option<Theme>,
     pub undo_count: u32,
+    pub pushed: u32,
+    /// Where the "from its button" trigger was last painted (the toast's origin).
+    pub origin: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl ToastPageState {
@@ -45,6 +53,10 @@ const PLACEMENTS: [ToastPlacement; 4] = [
     ToastPlacement::BottomRight,
 ];
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one page, one example per toast function"
+)]
 pub fn render(
     g: &mut Gallery,
     p: &P,
@@ -56,6 +68,7 @@ pub fn render(
     let toaster = state.ensure_toaster(t, cx);
     let placement = state.placement;
     let undo_count = state.undo_count;
+    let origin_cell = state.origin.clone();
 
     let placement_ix = PLACEMENTS
         .iter()
@@ -72,14 +85,45 @@ pub fn render(
         })
     };
 
+    // A toast that grows out of the button that launched it.
+    let origin_msg = p.tr("Enlace copiado", "Link copied");
+    let origin_btn = {
+        let toaster = toaster.clone();
+        let cell = origin_cell.clone();
+        let track = origin_cell;
+        div()
+            .relative()
+            .child(
+                Button::new(
+                    "toast-trigger-origin",
+                    &t,
+                    p.tr("Desde su botón", "From its button"),
+                    ButtonKind::Primary,
+                )
+                .icon(Icon::Copy)
+                .on_click(move |_, _, cx| {
+                    let mut toast = Toast::new(origin_msg);
+                    if let Some(bounds) = cell.get() {
+                        toast = toast.origin(bounds);
+                    }
+                    toaster.update(cx, |t, cx| {
+                        t.push(toast, cx);
+                    });
+                }),
+            )
+            .child(
+                canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+    };
+
     let this_action = p.this.clone();
     let toaster_action = toaster.clone();
     let action_label = p.tr("Deshacer", "Undo");
     let action_msg = p.tr("Elemento archivado", "Item archived");
-    let action_desc = p.tr(
-        "Puedes revertir esta acción.",
-        "You can revert this action.",
-    );
     let action_btn = Button::new(
         "toast-trigger-action",
         &t,
@@ -89,15 +133,12 @@ pub fn render(
     .icon(Icon::Archive)
     .on_click(move |_, _, cx| {
         let this = this_action.clone();
-        let toast = Toast::success(action_msg).description(action_desc).action(
-            action_label,
-            move |_, cx| {
-                this.update(cx, |g, cx| {
-                    g.state::<ToastPageState>().undo_count += 1;
-                    cx.notify();
-                });
-            },
-        );
+        let toast = Toast::new(action_msg).action(action_label, move |_, cx| {
+            this.update(cx, |g, cx| {
+                g.state::<ToastPageState>().undo_count += 1;
+                cx.notify();
+            });
+        });
         toaster_action.update(cx, |t, cx| {
             t.push(toast, cx);
         });
@@ -105,40 +146,68 @@ pub fn render(
 
     let toaster_persist = toaster.clone();
     let persist_msg = p.tr("Sincronización en curso", "Sync in progress");
-    let persist_desc = p.tr(
-        "No se cierra solo hasta que lo descartes.",
-        "Stays open until dismissed.",
-    );
     let persist_btn = Button::new(
         "toast-trigger-persistent",
         &t,
-        p.tr("Persistente", "Persistent"),
+        p.tr("Persistente (duration 0)", "Persistent (duration 0)"),
         ButtonKind::Outlined,
     )
     .on_click(move |_, _, cx| {
-        let toast = Toast::info(persist_msg)
-            .description(persist_desc)
-            .persistent();
+        let toast = Toast::info(persist_msg).duration(Duration::ZERO);
         toaster_persist.update(cx, |t, cx| {
             t.push(toast, cx);
         });
     });
 
-    let toaster_clear = toaster.clone();
-    let clear_btn = GhostButton::new(
-        "toast-dismiss-all",
+    // Six in a row: the deck keeps five live and three drawn.
+    let this_burst = p.this.clone();
+    let toaster_burst = toaster.clone();
+    let burst_label = p.tr("Notificación", "Notification");
+    let burst_btn = Button::new(
+        "toast-trigger-burst",
         &t,
-        p.tr("Descartar todo", "Dismiss all"),
+        p.tr("Lanzar 6 (máx. 5 vivos)", "Push 6 (max 5 live)"),
+        ButtonKind::Outlined,
     )
-    .icon(Icon::Close)
     .on_click(move |_, _, cx| {
-        toaster_clear.update(cx, |t, cx| t.dismiss_all(cx));
+        let base = this_burst.update(cx, |g, _| {
+            let s = g.state::<ToastPageState>();
+            s.pushed += 6;
+            s.pushed
+        });
+        toaster_burst.update(cx, |t, cx| {
+            for i in 0..6 {
+                t.push(
+                    Toast::neutral(format!("{burst_label} {}", base - 5 + i)),
+                    cx,
+                );
+            }
+        });
     });
+
+    let toaster_dismiss = toaster.clone();
+    let dismiss_btn =
+        GhostButton::new("toast-dismiss-all", &t, p.tr("Cerrar todos", "Dismiss all"))
+            .icon(Icon::Close)
+            .on_click(move |_, _, cx| {
+                toaster_dismiss.update(cx, |t, cx| t.dismiss_all(cx));
+            });
+    let toaster_clear = toaster.clone();
+    let clear_btn = GhostButton::new("toast-clear", &t, p.tr("Vaciar (clear)", "Clear")).on_click(
+        move |_, _, cx| {
+            toaster_clear.update(cx, |t, cx| t.clear(cx));
+        },
+    );
 
     let placement_picker = SegmentedControl::new(
         "toast-placement",
         &t,
-        ["TopCenter", "TopRight", "BottomCenter", "BottomRight"],
+        [
+            p.tr("Arriba (web)", "Top (web)"),
+            p.tr("Arriba dcha.", "Top right"),
+            p.tr("Abajo", "Bottom"),
+            p.tr("Abajo dcha.", "Bottom right"),
+        ],
     )
     .selected(placement_ix)
     .on_change({
@@ -154,34 +223,26 @@ pub fn render(
         }
     });
 
-    let triggers = div()
+    let row = || {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+    };
+
+    let live = div()
         .flex()
         .flex_col()
         .gap(px(16.0))
+        .child(row().child(origin_btn).child(action_btn).child(persist_btn))
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(push_btn(
-                    "toast-trigger-default",
-                    "Default",
-                    Toast::new(p.tr("Copiado al portapapeles", "Copied to clipboard")),
-                ))
+            row()
                 .child(push_btn(
                     "toast-trigger-success",
                     "Success",
-                    Toast::success(p.tr("Cambios guardados", "Changes saved")),
-                ))
-                .child(push_btn(
-                    "toast-trigger-warning",
-                    "Warning",
-                    Toast::warning(p.tr(
-                        "Poco espacio disponible en disco",
-                        "Low disk space remaining",
-                    )),
+                    Toast::new(p.tr("Cambios guardados", "Changes saved")),
                 ))
                 .child(push_btn(
                     "toast-trigger-error",
@@ -192,17 +253,23 @@ pub fn render(
                     "toast-trigger-info",
                     "Info",
                     Toast::info(p.tr("Nueva versión lista", "New update ready")),
+                ))
+                .child(push_btn(
+                    "toast-trigger-neutral",
+                    "Neutral",
+                    Toast::neutral(p.tr("Copiado al portapapeles", "Copied to clipboard")),
+                ))
+                .child(push_btn(
+                    "toast-trigger-noicon",
+                    p.tr("Sin icono", "No icon"),
+                    Toast::new(p.tr("Preferencias aplicadas", "Preferences applied"))
+                        .show_icon(false),
                 )),
         )
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(action_btn)
-                .child(persist_btn)
+            row()
+                .child(burst_btn)
+                .child(dismiss_btn)
                 .child(clear_btn)
                 .when(undo_count > 0, |d| {
                     d.child(p.caption(format!(
@@ -216,7 +283,10 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(p.caption(p.tr("Posición en la ventana", "Viewport placement")))
+                .child(p.caption(p.tr(
+                    "Posición (la del web es arriba al centro; el resto son extras de escritorio)",
+                    "Placement (the web's is top centre; the rest are desktop extras)",
+                )))
                 .child(placement_picker),
         )
         .child(div().absolute().size_0().child(toaster));
@@ -228,54 +298,53 @@ pub fn render(
         .gap(px(12.0))
         .child(Toast::card(
             &t,
-            &Toast::new(p.tr("Notificación neutra", "Neutral notification")).icon(Icon::Info),
+            &Toast::new(p.tr("Proyecto compilado", "Build succeeded")),
         ))
         .child(Toast::card(
             &t,
-            &Toast::success(p.tr("Proyecto compilado", "Build succeeded"))
-                .description(p.tr("42 pruebas pasaron sin avisos.", "42 tests passed cleanly."))
-                .action(p.tr("Ver", "View"), |_, _| {}),
+            &Toast::error(p.tr("Error al publicar", "Failed to publish"))
+                .action(p.tr("Reintentar", "Retry"), |_, _| {}),
+        ))
+        .child(Toast::card(
+            &t,
+            &Toast::info(p.tr("Actualización descargada", "Update downloaded")),
+        ))
+        .child(Toast::card(
+            &t,
+            &Toast::neutral(p.tr("Notificación neutra (sin icono)", "Neutral (no icon)")),
         ))
         .child(Toast::card(
             &t,
             &Toast::warning(p.tr(
                 "El certificado caduca en 3 días",
                 "Certificate expires in 3 days",
-            )),
-        ))
-        .child(Toast::card(
-            &t,
-            &Toast::error(p.tr(
-                "Error al publicar artefactos",
-                "Failed to publish artifacts",
             ))
-            .action(p.tr("Reintentar", "Retry"), |_, _| {}),
-        ))
-        .child(Toast::card(
-            &t,
-            &Toast::info(p.tr("Actualización descargada", "Update downloaded")).dismissible(false),
+            .description(p.tr(
+                "Extra de escritorio: tono y descripción.",
+                "Desktop extra: tone and description.",
+            )),
         ));
 
     p.section_page(
         p.tr(
-            "Pila de notificaciones flotantes en capa diferida (priority 20). Entra con POP (250 ms), pausa el temporizador al pasar el ratón, se descarta arrastrando ±80 px o pulsando el cierre, y pide 0 frames en reposo.",
-            "Deferred floating notification stack (priority 20). Enters with 250 ms POP, pauses countdown on hover, dismisses via ±80 px horizontal drag or close button, and requests 0 frames at rest.",
+            "La pila del web arriba al centro, por encima de los diálogos: los toasts viejos asoman 16 px debajo, 5 % más pequeños (3 visibles, 5 vivos). Al pasar el ratón la pila se despliega y los temporizadores se pausan; al salir se recoge a los 150 ms. Entra bajando 12 px o creciendo desde su botón, con las letras subiendo una a una; sale subiendo 24 px. Se descarta deslizando hacia arriba 48 px, con la rueda (80 px), con su cierre o con su acción.",
+            "The web deck at the top centre, above dialogs: older toasts peek 16 px below, 5 % smaller (3 drawn, 5 live). Hovering spreads the deck and pauses the timers; leaving folds it after 150 ms. Toasts drop in 12 px or grow out of their button, letters rising one by one; they leave 24 px up. Dismiss by swiping up 48 px, the wheel (80 px), the close button or the action.",
         ),
         vec![
             p.example(
-                p.tr("Toaster en vivo y posición", "Live Toaster and placement"),
+                p.tr("Toaster en vivo", "Live toaster"),
                 Some(p.tr(
-                    "Lanza varios tonos, pasa el ratón por encima para pausar o arrastra lateralmente para descartar.",
-                    "Trigger tones, hover the stack to pause timers, or drag horizontally to dismiss.",
+                    "«Desde su botón» usa `Toast::origin`. Lanza varios, pasa el ratón por la pila y desliza uno hacia arriba o gira la rueda sobre él.",
+                    "\"From its button\" uses `Toast::origin`. Push a few, hover the deck, then swipe one up or turn the wheel over it.",
                 )),
-                triggers,
+                live,
                 Some("toast"),
             ),
             p.example(
-                p.tr("Tarjetas estáticas (Toast::card)", "Static preview cards (Toast::card)"),
+                p.tr("Tarjetas estáticas (Toast::card)", "Static cards (Toast::card)"),
                 Some(p.tr(
-                    "Variantes de tono, descripción, acción inline y sin botón de cierre.",
-                    "Tone variants, description, inline action, and non-dismissible state.",
+                    "Tonos del web (success por defecto, error, info, neutral sin icono) y el extra warning.",
+                    "Web tones (success by default, error, info, neutral without icon) and the warning extra.",
                 )),
                 cards,
                 None,
@@ -291,16 +360,15 @@ pub fn open(g: &mut Gallery, _window: &mut Window, cx: &mut Context<Gallery>) {
     let toaster = state.ensure_toaster(theme, cx);
     toaster.update(cx, |t, cx| {
         t.push(
-            Toast::success("Cambios guardados")
+            Toast::info("Nueva versión disponible")
                 .id("open-toast-1")
-                .description("Sincronizado con el workspace.")
-                .action("Deshacer", |_, _| {})
                 .persistent(),
             cx,
         );
         t.push(
-            Toast::info("Nueva versión disponible")
+            Toast::new("Cambios guardados")
                 .id("open-toast-2")
+                .action("Deshacer", |_, _| {})
                 .persistent(),
             cx,
         );

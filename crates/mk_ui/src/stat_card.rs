@@ -1,6 +1,17 @@
 //! `StatCard`: KPI summary card with animated numeric count-up via [`TweenNumber`], trend badge,
 //! optional [`Sparkline`], and caption.
 //!
+//! Motion (web `stat-card/engine.ts`, `motion/count.ts`):
+//! - **First appearance** (the web counts on view): the figure counts from 0 in 600 ms `FLOW`
+//!   (from [`previous_value`](StatCard::previous_value) in 900 ms when one is given); the badge
+//!   pops (`opacity 0 -> 1`, `scale .6 -> 1`, 350 ms `POP` after 450 ms) and its arrow settles
+//!   (`y +-4 -> 0`, 450 ms `CLICK` after 600 ms); the sparkline draws (see [`Sparkline`]); the
+//!   target bar fills in 800 ms `WIPE` after 200 ms.
+//! - **Updates**: the figure counts 900 ms `FLOW`; the trend text rolls in 300 ms; a changed
+//!   trend pops its arrow (`scale .6 -> 1`, 350 ms `CLICK`); the target bar glides 600 ms
+//!   `WIPE`; the sparkline morphs.
+//! - Reduced motion shows every final state at once; nothing asks for frames at rest.
+//!
 //! ```ignore
 //! StatCard::new("revenue", &theme, "Ingresos", 14280.0)
 //!     .format(NumberFormat::ES.prefix("$"))
@@ -23,35 +34,50 @@ use crate::motion::{self, NumberFormat, RollDirection, RollingText, Tween, Tween
 use crate::sparkline::Sparkline;
 use crate::surface::{Card, CardTone};
 
-const TARGET_BAR_DURATION: Duration = Duration::from_millis(600);
-const TREND_NUDGE_DURATION: Duration = Duration::from_millis(300);
-const TREND_NUDGE_PX: f32 = 3.0;
+/// The first count (`countTo` default, `TIMING.number`) and an update count (`engine.ts:218`).
+const COUNT_FIRST: Duration = Duration::from_millis(600);
+const COUNT_UPDATE: Duration = Duration::from_millis(900);
+/// Target bar: entrance 800 ms after 200 ms, update 600 ms, `WIPE` (`engine.ts:199,240`).
+const TARGET_ENTER: Duration = Duration::from_millis(800);
+const TARGET_DELAY: Duration = Duration::from_millis(200);
+const TARGET_UPDATE: Duration = Duration::from_millis(600);
+/// Badge pop: 350 ms `POP` after 450 ms (`engine.ts:230`).
+const BADGE_POP: Duration = Duration::from_millis(350);
+const BADGE_DELAY: Duration = Duration::from_millis(450);
+/// Arrow settle: 450 ms `CLICK` after 600 ms, from `+-4 px` (`engine.ts:231`).
+const ARROW_SETTLE: Duration = Duration::from_millis(450);
+const ARROW_DELAY: Duration = Duration::from_millis(600);
+/// Arrow pop on a trend change: `scale .6 -> 1`, 350 ms `CLICK` (`engine.ts:168`).
+const ARROW_POP: Duration = Duration::from_millis(350);
+/// The trend text roll (`rollDigits(..., 0.3)`, `engine.ts:167`).
+const DELTA_ROLL: Duration = Duration::from_millis(300);
+/// The whole first appearance (the sparkline's dot lands last, at 1150 ms).
+const ENTRANCE_LEN: Duration = Duration::from_millis(1150);
 
-/// Computes the vertical nudge offset in px (`-3.0` peak for `Up`, `+3.0` peak for `Down`) over
-/// normalized progress `0.0..=1.0` using `ease::POP`.
-pub(crate) fn trend_arrow_nudge_y(dir: TrendDirection, t: f32) -> f32 {
-    let peak = match dir {
-        TrendDirection::Up => -TREND_NUDGE_PX,
-        TrendDirection::Down => TREND_NUDGE_PX,
-        TrendDirection::Neutral => return 0.0,
-    };
-    let t = t.clamp(0.0, 1.0);
-    if t >= 1.0 {
-        return 0.0;
-    }
-    if t < 0.4 {
-        peak * ease::POP.solve(t / 0.4).clamp(0.0, 1.1)
+fn share(elapsed: Duration, delay: Duration, total: Duration) -> f32 {
+    (elapsed.saturating_sub(delay).as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+/// `(opacity, scale, arrow y px)` of the trend badge `elapsed` into the entrance.
+pub(crate) fn badge_entrance_at(dir: TrendDirection, elapsed: Duration) -> (f32, f32, f32) {
+    let pop = ease::POP.solve(share(elapsed, BADGE_DELAY, BADGE_POP));
+    let from_y = if dir == TrendDirection::Down {
+        -4.0
     } else {
-        peak * (1.0 - ease::POP.solve((t - 0.4) / 0.6))
-    }
+        4.0
+    };
+    let settle = ease::CLICK.solve(share(elapsed, ARROW_DELAY, ARROW_SETTLE));
+    (
+        pop.clamp(0.0, 1.0),
+        0.6 + 0.4 * pop,
+        from_y * (1.0 - settle),
+    )
 }
 
 struct TrendBadgeState {
     rolling: RollingText,
     last_dir: TrendDirection,
-    last_value: f64,
-    last_changed_at: Option<Instant>,
-    nudge_at: Option<Instant>,
+    arrow_pop_at: Option<Instant>,
 }
 
 /// Trend direction displayed on a [`StatCard`] badge.
@@ -101,7 +127,7 @@ impl StatCard {
             value,
             previous_value: None,
             changed_at: None,
-            duration: Duration::from_millis(450),
+            duration: COUNT_UPDATE,
             format: NumberFormat::ES,
             trend: None,
             spark: None,
@@ -149,8 +175,8 @@ impl StatCard {
         self
     }
 
-    /// Optional numeric goal; paints a `4 px` rounded progress bar (`value / target`) animated
-    /// over `600 ms` with `ease::SIGNATURE`.
+    /// Optional numeric goal; paints a `4 px` rounded progress bar (`value / target`) that fills
+    /// in `800 ms` `WIPE` on the first appearance and glides `600 ms` on updates.
     pub fn target(mut self, target: f32) -> Self {
         self.target = Some(target);
         self
@@ -192,21 +218,45 @@ impl RenderOnce for StatCard {
         let at = motion::now();
         let reduced = motion::reduced_motion();
 
-        let initial_val = self.previous_value.unwrap_or(self.value);
+        // The first appearance (`enter()`, the web counts on view): when it started.
+        let entered_at = *window
+            .use_keyed_state(
+                ElementId::NamedChild(Box::new(self.id.clone()), SharedString::new_static("enter")),
+                cx,
+                |_, _| (!reduced).then(|| self.changed_at.unwrap_or(at)),
+            )
+            .read(cx);
+        let entrance = entered_at
+            .map(|start| at.saturating_duration_since(start))
+            .filter(|e| *e < ENTRANCE_LEN);
+        if entrance.is_some() {
+            motion::request_frame(window);
+        }
+
         let fmt = self.format;
         let dur = self.duration;
+        let (initial_val, first_dur) = match self.previous_value {
+            Some(prev) => (prev, dur),
+            None if reduced => (self.value, dur),
+            None => (0.0, COUNT_FIRST),
+        };
         let counter = window.use_keyed_state(
             ElementId::NamedChild(Box::new(self.id.clone()), SharedString::new_static("count")),
             cx,
             |_, _| {
                 TweenNumber::new(initial_val)
                     .number_format(fmt)
-                    .duration(dur)
-                    .ease(ease::SIGNATURE)
+                    .duration(first_dur)
+                    .ease(ease::FLOW)
             },
         );
         counter.update(cx, |tn, _| {
             if (tn.target() - self.value).abs() > 1e-6 {
+                if !tn.is_running() && (tn.value() - initial_val).abs() > 1e-9 {
+                    // Updates after the first count take 900 ms.
+                    let old = std::mem::replace(tn, TweenNumber::new(0.0));
+                    *tn = old.duration(dur);
+                }
                 tn.to(self.value);
             }
         });
@@ -220,19 +270,12 @@ impl RenderOnce for StatCard {
                 TrendDirection::Neutral => (c.muted, "→"),
             };
 
-            let init_nudge = if !reduced
-                && dir != TrendDirection::Neutral
-                && (self.changed_at.is_some() || self.previous_value.is_some())
-            {
-                Some(self.changed_at.unwrap_or(at))
-            } else {
-                None
-            };
             let init_rolling = RollingText::new(txt.as_ref())
                 .font_family(ty.ui_family)
                 .text_size(px(11.0))
                 .line_height(px(14.0))
                 .font_weight(FontWeight::MEDIUM)
+                .duration(DELTA_ROLL)
                 .text_color(fg);
 
             let badge_state = window.use_keyed_state(
@@ -244,26 +287,19 @@ impl RenderOnce for StatCard {
                 |_, _| TrendBadgeState {
                     rolling: init_rolling,
                     last_dir: dir,
-                    last_value: self.value,
-                    last_changed_at: self.changed_at,
-                    nudge_at: init_nudge,
+                    arrow_pop_at: None,
                 },
             );
 
-            let (nudge_y, rolling_el) = badge_state.update(cx, |st, _| {
-                let old = std::mem::replace(&mut st.rolling, RollingText::new(""));
-                st.rolling = old
-                    .font_family(ty.ui_family)
-                    .text_size(px(11.0))
-                    .line_height(px(14.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg);
-
-                let value_changed = (self.value - st.last_value).abs() > 1e-6;
+            let (arrow_scale, rolling_el) = badge_state.update(cx, |st, _| {
                 let dir_changed = dir != st.last_dir;
+                if dir_changed {
+                    let old = std::mem::replace(&mut st.rolling, RollingText::new(""));
+                    st.rolling = old.text_color(fg);
+                    st.last_dir = dir;
+                    st.arrow_pop_at = (!reduced).then_some(at);
+                }
                 let text_changed = st.rolling.text() != txt.as_ref();
-                let trigger_changed =
-                    self.changed_at != st.last_changed_at && self.changed_at.is_some();
 
                 if text_changed {
                     if dir != TrendDirection::Neutral {
@@ -278,42 +314,33 @@ impl RenderOnce for StatCard {
                     }
                 }
 
-                if value_changed || dir_changed || text_changed || trigger_changed {
-                    st.last_dir = dir;
-                    st.last_value = self.value;
-                    st.last_changed_at = self.changed_at;
-                    if !reduced && dir != TrendDirection::Neutral {
-                        st.nudge_at =
-                            Some(self.changed_at.filter(|_| trigger_changed).unwrap_or(at));
-                    } else {
-                        st.nudge_at = None;
-                    }
-                }
-
-                let ny = match (st.nudge_at, reduced) {
-                    (_, true) | (None, false) => {
-                        st.nudge_at = None;
-                        0.0
-                    }
-                    (Some(start), false) => {
-                        let t_nudge = motion::progress(start, TREND_NUDGE_DURATION, at);
-                        if t_nudge < 1.0 {
+                let scale = match st.arrow_pop_at {
+                    Some(start) if !reduced => {
+                        let t = motion::progress(start, ARROW_POP, at);
+                        if t < 1.0 {
                             motion::request_frame(window);
-                            trend_arrow_nudge_y(dir, t_nudge)
+                            0.6 + 0.4 * ease::CLICK.solve(t)
                         } else {
-                            st.nudge_at = None;
-                            0.0
+                            st.arrow_pop_at = None;
+                            1.0
                         }
+                    }
+                    _ => {
+                        st.arrow_pop_at = None;
+                        1.0
                     }
                 };
 
                 let el = st.rolling.element(window);
-                (ny, el)
+                (scale, el)
             });
+            let (badge_opacity, badge_scale, arrow_y) =
+                entrance.map_or((1.0, 1.0, 0.0), |e| badge_entrance_at(dir, e));
 
             div()
-                .px(px(7.0))
-                .py(px(2.0))
+                .opacity(badge_opacity)
+                .px(px(7.0 * badge_scale))
+                .py(px(2.0 * badge_scale))
                 .rounded_full()
                 .bg(gpui::Rgba {
                     a: fg.a * 0.14,
@@ -330,7 +357,8 @@ impl RenderOnce for StatCard {
                 .child(
                     div()
                         .relative()
-                        .top(px(nudge_y))
+                        .top(px(arrow_y))
+                        .text_size(px(11.0 * arrow_scale))
                         .whitespace_nowrap()
                         .child(arrow),
                 )
@@ -352,7 +380,7 @@ impl RenderOnce for StatCard {
                 .width(px(88.0))
                 .height(px(32.0))
                 .color(color)
-                .animate_from(self.changed_at)
+                .animate_from(entered_at)
         });
 
         let target_bar = self
@@ -360,29 +388,27 @@ impl RenderOnce for StatCard {
             .filter(|&goal| goal.is_finite() && goal > 0.0)
             .map(|goal| {
                 let target_ratio = ((self.value as f32) / goal).clamp(0.0, 1.0);
-                let init_ratio = if reduced {
-                    target_ratio
-                } else if let Some(prev) = self.previous_value {
-                    ((prev as f32) / goal).clamp(0.0, 1.0)
-                } else if self.changed_at.is_some() {
-                    0.0
-                } else {
-                    target_ratio
-                };
                 let bar_tween = window.use_keyed_state(
                     ElementId::NamedChild(
                         Box::new(self.id.clone()),
                         SharedString::new_static("target-bar"),
                     ),
                     cx,
-                    |_, _| Tween::new(init_ratio),
+                    |_, _| {
+                        // First appearance: fills from 0 in 800 ms after 200 ms (`engine.ts:240`).
+                        let mut tw = Tween::new(if reduced { target_ratio } else { 0.0 });
+                        if let Some(start) = entered_at {
+                            tw.to_at(target_ratio, TARGET_ENTER, ease::WIPE, start + TARGET_DELAY);
+                        }
+                        tw
+                    },
                 );
                 let animated_ratio = bar_tween
                     .update(cx, |tw, _| {
                         if reduced {
                             tw.set(target_ratio);
-                        } else {
-                            tw.to_at(target_ratio, TARGET_BAR_DURATION, ease::SIGNATURE, at);
+                        } else if (tw.target() - target_ratio).abs() > 1e-6 {
+                            tw.to(target_ratio, TARGET_UPDATE, ease::WIPE);
                         }
                         tw.tick(window)
                     })
@@ -553,14 +579,18 @@ mod tests {
     use crate::testing::open_window;
 
     #[test]
-    fn trend_arrow_nudge_peaks_in_direction_and_settles_to_zero() {
-        assert_eq!(trend_arrow_nudge_y(TrendDirection::Neutral, 0.4), 0.0);
-        let up_peak = trend_arrow_nudge_y(TrendDirection::Up, 0.4);
-        assert!((up_peak - (-3.0)).abs() < 1e-4, "up_peak={up_peak}");
-        let down_peak = trend_arrow_nudge_y(TrendDirection::Down, 0.4);
-        assert!((down_peak - 3.0).abs() < 1e-4, "down_peak={down_peak}");
-        assert_eq!(trend_arrow_nudge_y(TrendDirection::Up, 1.0), 0.0);
-        assert_eq!(trend_arrow_nudge_y(TrendDirection::Down, 1.0), 0.0);
+    fn badge_entrance_follows_the_engine() {
+        // stat-card/engine.ts:230-231.
+        let ms = Duration::from_millis;
+        assert_eq!(
+            badge_entrance_at(TrendDirection::Up, ms(0)),
+            (0.0, 0.6, 4.0)
+        );
+        assert_eq!(badge_entrance_at(TrendDirection::Down, ms(0)).2, -4.0);
+        let (o, sc, y) = badge_entrance_at(TrendDirection::Up, ms(1050));
+        assert!((o - 1.0).abs() < 1e-4 && (sc - 1.0).abs() < 1e-4 && y.abs() < 1e-3);
+        assert_eq!(COUNT_FIRST.as_millis(), 600);
+        assert_eq!(COUNT_UPDATE.as_millis(), 900);
     }
 
     struct StatHarness {
@@ -613,7 +643,7 @@ mod tests {
             target_label: None,
         });
 
-        advance(Duration::from_millis(700));
+        advance(Duration::from_millis(1200));
         assert_idle(vcx);
 
         let frame = measure(vcx, 560.0, 260.0);
@@ -637,6 +667,7 @@ mod tests {
             target: Some(2000.0),
             target_label: Some("Meta: 2.000"),
         });
+        settle(vcx);
         assert_idle(vcx);
 
         view.update(vcx, |h, cx| {

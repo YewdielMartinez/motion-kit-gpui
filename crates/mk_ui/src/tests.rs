@@ -279,9 +279,10 @@ fn checkbox_and_radio_group_from_the_keyboard(cx: &mut TestAppContext) {
     assert!(checked.get());
     press(vcx, "space");
     assert!(!checked.get());
-    press(vcx, "tab tab enter");
+    // One tab stop for the group (the selected radio); arrows move focus and selection.
+    press(vcx, "tab down");
     assert_eq!(picked.get(), 1, "second radio");
-    press(vcx, "tab space");
+    press(vcx, "down space");
     assert_eq!(picked.get(), 2);
 }
 

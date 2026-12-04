@@ -5,105 +5,101 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
-    MouseButton, Pixels, RenderOnce, Rgba, SharedString, Size, Stateful, Window, canvas, div,
-    prelude::*, px,
+    App, ClickEvent, Div, ElementId, FontWeight, IntoElement, RenderOnce, Rgba, SharedString,
+    Stateful, Window, div, prelude::*, px,
 };
-use mk_icons::{Icon, Rotation, icon, icon_rotated};
+use mk_icons::{Icon, IconSet, Rotation, icon, icon_rotated, icon_set};
 use mk_theme::{Radius, Theme, motion::ease, rgb, tokens};
 
 use crate::focus;
 use crate::motion::{self, Interaction, Tween};
+use crate::press_wiring::{BUTTON_HOLD_SCALE, ButtonRoot, Press};
 use crate::tooltip::Tooltip;
+
+// The press wiring lives in `press_wiring`; these paths stay for the other batches' callers.
+pub(crate) use crate::press_wiring::{finalize_button, is_squashing, press_state};
 
 pub(crate) type ClickFn = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
+/// The roll's fill / arrow transition (`button.css:150-152`, `0.8s var(--mk-ease-quint)`).
 const ROLL_DURATION: Duration = Duration::from_millis(800);
+/// The roll's label colour and text start 0.1 s after the fill (`button.css:152,158`).
+const ROLL_LABEL_DELAY: Duration = Duration::from_millis(100);
+/// The label and its copy sit 150 % of the line apart (`button.css:162`, `inset: 150% 0 auto`).
+const ROLL_TRAVEL: f32 = 1.5;
+/// Gap between icon and label (`button.css:12`).
+const BUTTON_GAP: f32 = 8.0;
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct PressState {
-    pub(crate) pressed_at: Option<Instant>,
-    pub(crate) last_size: Option<Size<Pixels>>,
+/// Icon edge inside a button: the web's 18 px (`button.css:76`) for the stroke set; the 16 × 16
+/// pixel set stays at 16 so its grid is not resampled.
+pub(crate) fn button_icon_size() -> f32 {
+    match icon_set() {
+        IconSet::Stroke => 18.0,
+        IconSet::Pixel => 16.0,
+    }
 }
 
-pub(crate) fn press_state(window: &mut Window, cx: &mut App, id: &ElementId) -> Entity<PressState> {
-    window.use_keyed_state(
-        ElementId::NamedChild(Box::new(id.clone()), "press-state".into()),
-        cx,
-        |_, _| PressState::default(),
+/// Fill and label of a filled / outlined button kind: `(fill, label, border)` (`button.css:2-3,79-98`).
+pub(crate) fn kind_colors(theme: &Theme, kind: ButtonKind) -> (Option<Rgba>, Rgba, Option<Rgba>) {
+    let c = theme.colors;
+    let roles = theme.mk_roles();
+    match kind {
+        ButtonKind::Primary => (Some(rgb(roles.accent)), rgb(roles.on_accent), None),
+        ButtonKind::Tonal => (
+            Some(rgb(roles.secondary_soft)),
+            rgb(roles.on_secondary_soft),
+            None,
+        ),
+        ButtonKind::Secondary => (Some(theme.selected_fill()), theme.on_selected(), None),
+        ButtonKind::Outlined => (None, rgb(roles.accent), Some(c.outline_soft)),
+        ButtonKind::Text => (None, rgb(roles.accent), None),
+        ButtonKind::Ghost => (None, c.muted, None),
+    }
+}
+
+/// Width of `label` set in a button of `size` (for width glides between labels).
+pub(crate) fn label_width(
+    window: &Window,
+    theme: &Theme,
+    size: ButtonSize,
+    label: &SharedString,
+) -> f32 {
+    if label.is_empty() {
+        return 0.0;
+    }
+    let (text_size, weight) = button_typography(theme, size);
+    let mut style = window.text_style();
+    style.font_family = theme.typography.ui_family.into();
+    style.font_weight = weight;
+    let run = [gpui::TextRun {
+        len: label.len(),
+        font: style.font(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    f32::from(
+        window
+            .text_system()
+            .shape_line(label.clone(), px(text_size), &run, None)
+            .width,
     )
 }
 
-pub(crate) fn is_squashing(state: PressState, enabled: bool) -> Option<Size<Pixels>> {
-    if !enabled
-        || motion::reduced_motion()
-        || !motion::squash_running(state.pressed_at, motion::now())
-    {
-        return None;
-    }
-    state
-        .last_size
-        .filter(|s| s.width > px(0.0) && s.height > px(0.0))
-}
-
-/// Hooks `press_squash` (left mouse-down timestamp, resting-size prepaint measurement, and
-/// conditional `motion::press_squash` wrapping) alongside [`focus::wire`] onto a button root.
-///
-/// `on_mouse_down` is registered *before* `focus::wire` so GPUI's bubble-phase reverse dispatch
-/// still runs `focus::wire`'s `prevent_default()` (preventing focus stealing) and also records
-/// `pressed_at` on every enabled press. Resting size is only recorded while not squashing so the
-/// measured size never shrinks recursively across frames.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_button(
-    mut el: Stateful<Div>,
-    id: &ElementId,
-    focus: Option<FocusHandle>,
-    ring_radius: f32,
-    ring_color: Rgba,
-    enabled: bool,
-    state_entity: Entity<PressState>,
-    state: PressState,
-    squashing: Option<Size<Pixels>>,
-    window: &Window,
-) -> AnyElement {
-    el = el.relative();
-    if enabled {
-        let ps = state_entity.clone();
-        el = el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            ps.update(cx, |s, _| s.pressed_at = Some(motion::now()));
-            window.refresh();
-        });
-    }
-    if squashing.is_none() {
-        let ps = state_entity;
-        let measure = canvas(
-            move |bounds, _, cx| {
-                ps.update(cx, |s, _| s.last_size = Some(bounds.size));
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
-        el = el.child(measure);
-        // Edge case: a press started before the first prepaint recorded `last_size`.
-        if enabled
-            && !motion::reduced_motion()
-            && motion::squash_running(state.pressed_at, motion::now())
-        {
-            motion::request_frame(window);
-        }
-    }
-    let wired = focus::wire(el, focus, id, ring_radius, ring_color);
-    if let Some(sz) = squashing {
-        motion::press_squash(wired, sz, state.pressed_at).into_any_element()
-    } else {
-        wired.into_any_element()
+/// Font size and weight of a [`ButtonSize`].
+pub(crate) fn button_typography(theme: &Theme, size: ButtonSize) -> (f32, FontWeight) {
+    let ty = theme.typography;
+    match size {
+        ButtonSize::Sm => (ty.ui_size_sm, FontWeight::MEDIUM),
+        ButtonSize::Md => (ty.ui_size_md, FontWeight::MEDIUM),
+        ButtonSize::Lg => (
+            tokens::type_scale::LABEL_LARGE.size,
+            tokens::type_scale::LABEL_LARGE.font_weight(),
+        ),
     }
 }
-
-fn state_bg_pair(fg: Rgba, bg: Option<Rgba>) -> (Rgba, Rgba) {
+pub(crate) fn state_bg_pair(fg: Rgba, bg: Option<Rgba>) -> (Rgba, Rgba) {
     match bg {
         Some(bg) => (
             motion::state_layer(fg, bg, Interaction::Hover),
@@ -297,9 +293,8 @@ impl RenderOnce for IconButton {
 
         let focus = (enabled && self.focusable && self.on_click.is_some())
             .then(|| focus::handle(window, cx, &id));
-        let ps_entity = press_state(window, cx, &id);
-        let ps_val = *ps_entity.read(cx);
-        let squashing = is_squashing(ps_val, enabled);
+        let press = Press::new(window, cx, &id, enabled).hold(BUTTON_HOLD_SCALE);
+        let squashing = press.squashing();
 
         let el = div()
             .id(id.clone())
@@ -332,16 +327,14 @@ impl RenderOnce for IconButton {
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        finalize_button(
+        press.finish(
             el,
-            &id,
-            focus,
-            self.size / 2.0,
-            theme.focus_ring(),
-            enabled,
-            ps_entity,
-            ps_val,
-            squashing,
+            ButtonRoot {
+                id: &id,
+                focus,
+                ring_radius: self.size / 2.0,
+                ring_color: theme.focus_ring(),
+            },
             window,
         )
     }
@@ -401,15 +394,15 @@ impl RenderOnce for GhostButton {
 /// Visual weight of a [`Button`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
-    /// Main surface action: `text` colored capsule with `bg` colored label.
+    /// Main surface action: `accent` capsule with `on_accent` label (`button.css:79-82`).
     Primary,
     /// Accent-soft action (`theme.selected_fill()` / `theme.on_selected()`).
     Secondary,
     /// Secondary tonal container (`secondary_soft` / `on_secondary_soft`).
     Tonal,
-    /// Transparent fill with 1 px `outline_soft` border and `focus_ring()` label.
+    /// Transparent fill with 1 px `outline_soft` border and `accent` label (`button.css:89-93`).
     Outlined,
-    /// Borderless text action with `focus_ring()` label and 12 px horizontal padding.
+    /// Borderless text action with `accent` label (`button.css:95-99`) and 12 px horizontal padding.
     Text,
     /// Quiet action: transparent fill, `muted` label, switching to `text` + state layer on hover.
     Ghost,
@@ -476,16 +469,56 @@ impl ButtonSize {
     }
 }
 
+/// The roll button's hover state: the fill and arrow follow the pointer at once; the label colour
+/// and text follow [`ROLL_LABEL_DELAY`] later (`button.css:150-158`).
 #[derive(Clone, Copy)]
 struct RollState {
-    tween: Tween<f32>,
+    hovered: bool,
+    changed_at: Instant,
+    fill: Tween<f32>,
+    label: Tween<f32>,
 }
 
 impl Default for RollState {
     fn default() -> Self {
         Self {
-            tween: Tween::new(0.0),
+            hovered: false,
+            changed_at: motion::now(),
+            fill: Tween::new(0.0),
+            label: Tween::new(0.0),
         }
+    }
+}
+
+impl RollState {
+    fn set_hovered(&mut self, hovered: bool, at: Instant) {
+        if hovered == self.hovered {
+            return;
+        }
+        self.hovered = hovered;
+        self.changed_at = at;
+        let target = if hovered { 1.0 } else { 0.0 };
+        self.fill.to_at(target, ROLL_DURATION, ease::QUINT, at);
+    }
+
+    /// Starts the label run once its delay has passed; `true` while it still waits.
+    fn sync_label(&mut self, at: Instant) -> bool {
+        let target = if self.hovered { 1.0 } else { 0.0 };
+        if self.label.target() == target {
+            return false;
+        }
+        let start = self.changed_at + ROLL_LABEL_DELAY;
+        if !motion::reduced_motion() && at < start {
+            return true;
+        }
+        self.label.to_at(target, ROLL_DURATION, ease::QUINT, start);
+        false
+    }
+
+    fn reset(&mut self) {
+        self.hovered = false;
+        self.fill.set(0.0);
+        self.label.set(0.0);
     }
 }
 
@@ -561,7 +594,7 @@ impl Button {
         Self::new(id, theme, label, ButtonKind::Tonal)
     }
 
-    /// Outlined button: transparent background, 1 px `outline_soft` border, `focus_ring()` label.
+    /// Outlined button: transparent background, 1 px `outline_soft` border, `accent` label.
     pub fn outlined(
         id: impl Into<SharedString>,
         theme: &Theme,
@@ -570,7 +603,7 @@ impl Button {
         Self::new(id, theme, label, ButtonKind::Outlined)
     }
 
-    /// Text-only button: transparent background, `focus_ring()` label, 12 px horizontal padding.
+    /// Text-only button: transparent background, `accent` label, 12 px horizontal padding.
     pub fn text(
         id: impl Into<SharedString>,
         theme: &Theme,
@@ -644,18 +677,10 @@ impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = self.theme.colors;
         let ty = self.theme.typography;
-        let roles = self.theme.mk_roles();
         let enabled = !self.disabled;
         let id = ElementId::from(self.id.clone());
 
-        let (text_size, weight) = match self.size {
-            ButtonSize::Sm => (ty.ui_size_sm, FontWeight::MEDIUM),
-            ButtonSize::Md => (ty.ui_size_md, FontWeight::MEDIUM),
-            ButtonSize::Lg => (
-                tokens::type_scale::LABEL_LARGE.size,
-                tokens::type_scale::LABEL_LARGE.font_weight(),
-            ),
-        };
+        let (text_size, weight) = button_typography(&self.theme, self.size);
         let pad_x = if !self.roll && self.kind == ButtonKind::Text {
             12.0
         } else {
@@ -663,12 +688,12 @@ impl RenderOnce for Button {
         };
         let radius = self.size.radius();
         let ring_radius = self.size.ring_radius();
+        let icon_size = button_icon_size();
 
         let focus = (enabled && self.focusable && self.on_click.is_some())
             .then(|| focus::handle(window, cx, &id));
-        let ps_entity = press_state(window, cx, &id);
-        let ps_val = *ps_entity.read(cx);
-        let squashing = is_squashing(ps_val, enabled);
+        let press = Press::new(window, cx, &id, enabled).hold(BUTTON_HOLD_SCALE);
+        let squashing = press.squashing();
 
         let probe_label = self.label.clone();
         let base: Stateful<Div> = div().id(id.clone());
@@ -684,7 +709,7 @@ impl RenderOnce for Button {
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
+            .gap(px(BUTTON_GAP))
             .when(radius >= Radius::FULL, |d| d.rounded_full())
             .when(radius < Radius::FULL, |d| d.rounded(px(radius)))
             .font_family(ty.ui_family)
@@ -701,44 +726,52 @@ impl RenderOnce for Button {
             if enabled {
                 let rs = roll_state.clone();
                 el = el.cursor_pointer().on_hover(move |hovered, window, cx| {
-                    rs.update(cx, |s, _| {
-                        s.tween
-                            .to(if *hovered { 1.0 } else { 0.0 }, ROLL_DURATION, ease::QUINT);
-                    });
+                    rs.update(cx, |s, _| s.set_hovered(*hovered, motion::now()));
                     window.refresh();
                 });
             }
-            let p = if enabled {
-                roll_state.read(cx).tween.tick(window).clamp(0.0, 1.0)
-            } else {
-                roll_state.update(cx, |s, _| s.tween.set(0.0));
-                0.0
-            };
+            let (p, q) = roll_state.update(cx, |s, _| {
+                if !enabled {
+                    s.reset();
+                    return (0.0, 0.0);
+                }
+                if s.sync_label(motion::now()) {
+                    motion::request_frame(window);
+                }
+                (
+                    s.fill.tick(window).clamp(0.0, 1.0),
+                    s.label.tick(window).clamp(0.0, 1.0),
+                )
+            });
             let bg_from = Rgba { a: 0.0, ..c.text };
             let bg = motion::lerp(bg_from, c.text, p);
-            let fg = motion::lerp(c.text, c.bg, p);
-            let slide = if motion::reduced_motion() { 0.0 } else { p };
+            // The label colour (and the inset outline, `currentColor`) follows 0.1 s later.
+            let fg = motion::lerp(c.text, c.bg, q);
+            let reduced = motion::reduced_motion();
+            let slide = if reduced { 0.0 } else { p };
+            let roll = if reduced { 0.0 } else { q };
             let line_h = self.size.line_height();
+            let travel = line_h * ROLL_TRAVEL;
 
-            el = el.border_1().border_color(c.text).bg(bg).text_color(fg);
+            el = el.border_1().border_color(fg).bg(bg).text_color(fg);
             if let Some(ic) = self.icon {
                 let icon_box = div()
                     .relative()
-                    .size(px(16.0))
+                    .size(px(icon_size))
                     .flex_none()
                     .overflow_hidden()
                     .child(
                         div()
                             .relative()
-                            .left(px(16.0 * slide))
-                            .child(icon(ic, 16.0, fg)),
+                            .left(px(icon_size * slide))
+                            .child(icon(ic, icon_size, fg)),
                     )
                     .child(
                         div()
                             .absolute()
                             .top_0()
-                            .left(px(16.0 * (slide - 1.0)))
-                            .child(icon(ic, 16.0, fg)),
+                            .left(px(icon_size * (slide - 1.0)))
+                            .child(icon(ic, icon_size, fg)),
                     );
                 el = el.child(icon_box);
             }
@@ -750,7 +783,7 @@ impl RenderOnce for Button {
                 .child(
                     div()
                         .relative()
-                        .top(px(-line_h * slide))
+                        .top(px(-travel * roll))
                         .h(px(line_h))
                         .flex()
                         .items_center()
@@ -761,7 +794,7 @@ impl RenderOnce for Button {
                     div()
                         .absolute()
                         .left_0()
-                        .top(px(line_h * (1.0 - slide)))
+                        .top(px(travel * (1.0 - roll)))
                         .h(px(line_h))
                         .flex()
                         .items_center()
@@ -770,22 +803,7 @@ impl RenderOnce for Button {
                 );
             el = el.child(label_box);
         } else {
-            let (bg, fg, border): (Option<Rgba>, Rgba, Option<Rgba>) = match self.kind {
-                ButtonKind::Primary => (Some(c.text), c.bg, None),
-                ButtonKind::Tonal => (
-                    Some(rgb(roles.secondary_soft)),
-                    rgb(roles.on_secondary_soft),
-                    None,
-                ),
-                ButtonKind::Secondary => (
-                    Some(self.theme.selected_fill()),
-                    self.theme.on_selected(),
-                    None,
-                ),
-                ButtonKind::Outlined => (None, self.theme.focus_ring(), Some(c.outline_soft)),
-                ButtonKind::Text => (None, self.theme.focus_ring(), None),
-                ButtonKind::Ghost => (None, c.muted, None),
-            };
+            let (bg, fg, border) = kind_colors(&self.theme, self.kind);
             let is_ghost = self.kind == ButtonKind::Ghost;
             let state_fg = if is_ghost { c.text } else { fg };
             let (hover_bg, press_bg) = state_bg_pair(state_fg, bg);
@@ -820,7 +838,7 @@ impl RenderOnce for Button {
                         })
                 })
                 .when_some(self.icon, |d, ic| {
-                    let g_icon = icon(ic, 16.0, fg);
+                    let g_icon = icon(ic, icon_size, fg);
                     let g_icon = match ghost_group {
                         Some(g) => g_icon.group_hover(g, move |s| s.text_color(c.text)),
                         None => g_icon,
@@ -838,16 +856,14 @@ impl RenderOnce for Button {
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        finalize_button(
+        press.finish(
             el,
-            &id,
-            focus,
-            ring_radius,
-            self.theme.focus_ring(),
-            enabled,
-            ps_entity,
-            ps_val,
-            squashing,
+            ButtonRoot {
+                id: &id,
+                focus,
+                ring_radius,
+                ring_color: self.theme.focus_ring(),
+            },
             window,
         )
     }
@@ -858,7 +874,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use gpui::{Context, Render, TestAppContext, div};
+    use gpui::{Context, MouseButton, Render, TestAppContext, div};
 
     use super::*;
     use crate::motion::PRESS_DOWN;

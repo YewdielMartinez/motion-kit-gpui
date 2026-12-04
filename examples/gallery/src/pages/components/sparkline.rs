@@ -116,8 +116,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Minigráfica vectorial en canvas con relleno opcional bajo la curva, trazado progresivo (450 ms SIGNATURE) y punto final con rebote (300 ms POP).",
-            "Compact canvas sparkline with optional area fill, 450 ms SIGNATURE draw-in, and 300 ms POP bouncing end dot.",
+            "Minigráfica vectorial en canvas con relleno opcional bajo la curva, trazado progresivo (900 ms WIPE), área que aparece (500 ms) y punto final que salta (300 ms POP); los datos nuevos se transforman en 600 ms SWATCH.",
+            "Compact canvas sparkline with optional area fill, 900 ms WIPE draw-in, a 500 ms area fade and a 300 ms POP end dot; new data morphs in 600 ms SWATCH.",
         ),
         vec![p.example(
             p.tr("Variantes y animación", "Variants and animation"),

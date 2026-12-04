@@ -172,8 +172,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Flujo cronológico con avatares de color determinista e insignia, resaltado is_live de 900 ms, píldora «↑ N novedades» y botón «Cargar más».",
-            "Day-grouped activity stream with deterministic color avatars and badges, 900 ms is_live highlight fade, floating new-items pill, and Load more.",
+            "Flujo cronológico con avatares de color determinista e insignia, resaltado is_live de 2,4 s, píldora «↑ N novedades» y botón «Cargar más».",
+            "Day-grouped activity stream with deterministic color avatars and badges, 2.4 s is_live highlight fade, floating new-items pill, and Load more.",
         ),
         vec![p.example(
             p.tr("Actividad en vivo", "Live activity"),

@@ -8,9 +8,10 @@ use gpui::{
 };
 use mk_theme::Theme;
 
-use crate::button::{ClickFn, finalize_button, is_squashing, press_state};
+use crate::button::ClickFn;
 use crate::focus;
 use crate::motion::{DISABLED_OPACITY, HOVER_LAYER, Interaction, PRESS_LAYER, state_layer};
+use crate::press_wiring::{ButtonRoot, Press};
 use crate::tooltip::Tooltip;
 use mk_icons::{Icon, icon, icon_at};
 
@@ -168,9 +169,8 @@ impl RenderOnce for Pill {
         let ring_radius = h / 2.0;
         let id = ElementId::from(self.id.clone());
         let focus = (interactive && self.focusable).then(|| focus::handle(window, cx, &id));
-        let ps_entity = press_state(window, cx, &id);
-        let ps_val = *ps_entity.read(cx);
-        let squashing = is_squashing(ps_val, interactive);
+        let press = Press::new(window, cx, &id, interactive);
+        let squashing = press.squashing();
 
         let fg = if self.active {
             self.theme.on_selected()
@@ -261,16 +261,14 @@ impl RenderOnce for Pill {
         if enabled && let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        finalize_button(
+        press.finish(
             el,
-            &id,
-            focus,
-            ring_radius,
-            self.theme.focus_ring(),
-            interactive,
-            ps_entity,
-            ps_val,
-            squashing,
+            ButtonRoot {
+                id: &id,
+                focus,
+                ring_radius,
+                ring_color: self.theme.focus_ring(),
+            },
             window,
         )
     }

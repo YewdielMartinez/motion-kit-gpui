@@ -70,7 +70,7 @@ impl Field {
         self
     }
 
-    /// Marks the field as invalid even when no error message is shown.
+    /// Marks the field as invalid even when no error message is shown: the hint turns `error`.
     pub fn invalid(mut self, invalid: bool) -> Self {
         self.invalid = invalid;
         self
@@ -100,10 +100,13 @@ impl RenderOnce for Field {
         let ty = self.theme.typography;
         let label_ts = type_scale::LABEL_MEDIUM;
         let body_ts = type_scale::BODY_SMALL;
+        // An invalid field paints its hint in `error` too (`.mk-field:has([aria-invalid]) .mk-field__hint`,
+        // `field.css:115-116`).
+        let hint_color = if self.invalid { c.error } else { c.muted };
         let message = self
             .error
             .map(|e| (e, c.error))
-            .or_else(|| self.hint.map(|h| (h, c.muted)));
+            .or_else(|| self.hint.map(|h| (h, hint_color)));
 
         div()
             .id(ElementId::from(self.id))

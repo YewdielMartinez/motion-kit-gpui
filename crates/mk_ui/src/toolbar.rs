@@ -94,22 +94,21 @@ impl ToolbarItem {
     }
 }
 
-fn power2_in_f32(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * t
-}
-
-fn power2_out_f32(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
-fn elastic_settle(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
+/// GSAP `elastic.out(amplitude, period)` at `t` (`0..=1`), as GSAP's `_configElastic` computes it:
+/// `a · 2^(-10t) · sin((t - s) · 2π / p) + 1`, with `s = p / 2π · asin(1 / a)` and `p` divided by
+/// the amplitude when it is below 1. Overshoots and rings around 1 before settling.
+pub(crate) fn elastic_out(amplitude: f32, period: f32, t: f32) -> f32 {
+    use std::f32::consts::TAU;
+    if t <= 0.0 {
+        return 0.0;
+    }
     if t >= 1.0 {
         return 1.0;
     }
-    1.0 - (-7.0 * t).exp() * (t * 14.0).cos() * (1.0 - t)
+    let a = amplitude.max(1.0);
+    let p = period / amplitude.min(1.0);
+    let s = p / TAU * (1.0 / a).asin();
+    a * 2f32.powf(-10.0 * t) * ((t - s) * TAU / p).sin() + 1.0
 }
 
 /// Computes the `(min, max)` coordinates along the toolbar axis during a 3-stage slime
@@ -149,7 +148,7 @@ pub fn slime_bounds_at(from: (f32, f32), to: (f32, f32), elapsed_ms: f32) -> (f3
 
     let lead_t = (elapsed_ms / SLIME_LEAD_MS).clamp(0.0, 1.0);
     let trail_t = ((elapsed_ms - SLIME_TRAIL_DELAY_MS) / SLIME_TRAIL_DUR_MS).clamp(0.0, 1.0);
-    let lead_p = power2_in_f32(lead_t);
+    let lead_p = crate::motion::gsap::POWER2_IN.solve(lead_t);
     let trail_p = ease::SWATCH.solve(trail_t);
 
     let forward = to.0 > from.0 || ((to.0 - from.0).abs() < f32::EPSILON && to.1 >= from.1);
@@ -176,10 +175,11 @@ pub fn slime_cross_scale_at(from_span: f32, target_span: f32, elapsed_ms: f32) -
         return 1.0;
     }
     if elapsed_ms < SLIME_SQUEEZE_MS {
-        1.0 - 0.16 * power2_in_f32(elapsed_ms / SLIME_SQUEEZE_MS)
+        1.0 - 0.16 * crate::motion::gsap::POWER2_IN.solve(elapsed_ms / SLIME_SQUEEZE_MS)
     } else {
         let t = ((elapsed_ms - SLIME_SQUEEZE_MS) / SLIME_RELAX_DUR_MS).clamp(0.0, 1.0);
-        0.84 + 0.16 * elastic_settle(t)
+        // `elastic.out(1, 0.45)` (`toolbar/engine.ts:105`).
+        0.84 + 0.16 * elastic_out(1.0, 0.45, t)
     }
 }
 
@@ -191,10 +191,11 @@ pub fn slime_squish_scale_at(elapsed_ms: f32) -> f32 {
         return 1.0;
     }
     if elapsed_ms < 100.0 {
-        1.0 - 0.12 * power2_out_f32(elapsed_ms / 100.0)
+        1.0 - 0.12 * crate::motion::gsap::POWER2_OUT.solve(elapsed_ms / 100.0)
     } else {
         let t = ((elapsed_ms - 100.0) / 450.0).clamp(0.0, 1.0);
-        0.88 + 0.12 * elastic_settle(t)
+        // `elastic.out(1, 0.4)` (`toolbar/engine.ts:113`).
+        0.88 + 0.12 * elastic_out(1.0, 0.4, t)
     }
 }
 
@@ -1082,6 +1083,23 @@ mod tests {
         settle,
     };
     use crate::testing::{self, press};
+
+    #[test]
+    fn elastic_out_matches_gsap_samples() {
+        // GSAP `elastic.out(1, 0.45)`: 0.45 / 4 = 0.1125 is where the sine starts, so
+        // f(t) = 2^(-10t) · sin((t - 0.1125) · 2π / 0.45) + 1.
+        assert_eq!(elastic_out(1.0, 0.45, 0.0), 0.0);
+        assert_eq!(elastic_out(1.0, 0.45, 1.0), 1.0);
+        let t = 0.3_f32;
+        let expected = 2f32.powf(-3.0) * ((t - 0.1125) * std::f32::consts::TAU / 0.45).sin() + 1.0;
+        assert!((elastic_out(1.0, 0.45, t) - expected).abs() < 1e-5);
+        // It overshoots and rings before settling.
+        let peak = (1..100)
+            .map(|i| elastic_out(1.0, 0.4, i as f32 / 100.0))
+            .fold(f32::MIN, f32::max);
+        assert!(peak > 1.0);
+        assert!((elastic_out(1.0, 0.4, 0.99) - 1.0).abs() < 0.01);
+    }
 
     #[test]
     fn slime_bounds_forward_backward_stretch_and_settle() {

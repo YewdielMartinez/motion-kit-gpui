@@ -9,9 +9,9 @@
 // Core (lote 1a).
 use mk_ui::motion::{
     CubicBezier, DISABLED_OPACITY, Ease, FOCUS_LAYER, HOVER_LAYER, Interaction, Lerp, LinearEase,
-    MotionPreference, PRESS_LAYER, Spring, SpringValue, Stagger, Tween, clamped, duration, ease,
-    elevation, frames_requested, lerp, motion_preference, note_frame_request, now, progress,
-    reduced_motion, refresh_system_motion, request_frame, set_motion_preference,
+    MotionPreference, PRESS_LAYER, Power, PowerDir, Spring, SpringValue, Stagger, Tween, clamped,
+    duration, ease, elevation, frames_requested, gsap, lerp, motion_preference, note_frame_request,
+    now, progress, reduced_motion, refresh_system_motion, request_frame, set_motion_preference,
     set_reduced_motion, spring, stagger, state_layer, system_prefers_reduced,
 };
 // Element primitives (lote 1b).
@@ -37,6 +37,8 @@ use mk_ui::motion::{
     Burst, BurstDot, BurstRing, Confetti, ConfettiPiece, DrawMode, DrawPath, PathPoint,
     polyline_length, trim_polyline,
 };
+// Activity loops (lote 5).
+use mk_ui::motion::{loop_frame, loop_phase, loop_phase_at};
 // The main items are also at the crate root.
 use mk_ui::{
     Burst as RootBurst, Confetti as RootConfetti, DrawPath as RootDrawPath, Enter as RootEnter,

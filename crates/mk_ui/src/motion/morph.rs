@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{Bounds, Pixels, Point, Window};
 
+use mk_theme::motion::gsap;
+
 use super::{Lerp, Tween, duration, ease, now, request_frame};
 
 /// The rect `t` of the way from `from` to `to` (`t = 0` is `from`, `t = 1` is `to`). `t` is not
@@ -48,10 +50,8 @@ pub const MENU_CLOSE_DURATION: Duration = Duration::from_millis(320);
 /// Opener color handover duration while morphing open (`300 ms`, web `TIMING.dialog.surfaceColor`).
 pub const SURFACE_COLOR_DURATION: Duration = Duration::from_millis(300);
 
-/// Share of the open duration the content takes to fade in (the shape travels the whole time).
-const CONTENT_IN: f32 = 0.6;
-/// Share of the close duration the content takes to fade out (it leaves before the shape lands).
-const CONTENT_OUT: f32 = 0.4;
+// The web fades the content over the whole open (`SIGNATURE`) and the whole close (`fadeAway`,
+// the `CLOSE` curve) together with the shape (`morph.ts` `morphOpen` / `morphClose`).
 
 /// Extended frame for painting full web-parity morph surfaces (rect + content + color handover).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -139,6 +139,9 @@ pub struct Morph {
     shape: Tween<f32>,
     content: Tween<f32>,
     face: Tween<f32>,
+    /// Surface opacity while folding back into the opener (`1 -> 0` on `power3.in`, timed on the
+    /// clock rather than on the shape's progress, as the web's separate `opacity` tween).
+    surface: Tween<f32>,
     open_dur: Duration,
     close_dur: Duration,
 }
@@ -157,6 +160,7 @@ impl Morph {
             shape: Tween::new(0.0),
             content: Tween::new(0.0),
             face: Tween::new(1.0),
+            surface: Tween::new(1.0),
             open_dur: duration::BASE,
             close_dur: duration::BASE,
         }
@@ -187,8 +191,8 @@ impl Morph {
     pub fn open_at(&mut self, at: Instant) {
         self.open = true;
         self.shape.to_at(1.0, self.open_dur, ease::SIGNATURE, at);
-        self.content
-            .to_at(1.0, self.open_dur.mul_f32(CONTENT_IN), ease::SIGNATURE, at);
+        self.content.to_at(1.0, self.open_dur, ease::SIGNATURE, at);
+        self.surface.set(1.0);
         self.face
             .to_at(0.0, SURFACE_COLOR_DURATION, ease::SIGNATURE, at);
     }
@@ -202,9 +206,9 @@ impl Morph {
     pub fn close_at(&mut self, at: Instant) {
         self.open = false;
         self.shape.to_at(0.0, self.close_dur, ease::SIGNATURE, at);
-        self.content
-            .to_at(0.0, self.close_dur.mul_f32(CONTENT_OUT), ease::CLOSE, at);
+        self.content.to_at(0.0, self.close_dur, ease::CLOSE, at);
         self.face.to_at(1.0, self.close_dur, ease::SIGNATURE, at);
+        self.surface.to_at(0.0, self.close_dur, gsap::POWER3_IN, at);
     }
 
     /// Opens or closes according to `open`.
@@ -237,6 +241,7 @@ impl Morph {
         self.shape.is_running_at(at)
             || self.content.is_running_at(at)
             || self.face.is_running_at(at)
+            || self.surface.is_running_at(at)
     }
 
     /// Shape progress at `at`: `0.0` at the trigger, `1.0` fully open.
@@ -266,8 +271,8 @@ impl Morph {
             let is_closing = !self.open;
             let surface_opacity = if origin.is_some() {
                 if is_closing {
-                    // Closing surface fades on power3.in as it folds back into the opener.
-                    (1.0 - (1.0 - progress).powi(3)).clamp(0.0, 1.0)
+                    // Closing surface fades on power3.in (over time) as it folds into the opener.
+                    self.surface.value_at(at).clamp(0.0, 1.0)
                 } else {
                     1.0
                 }
@@ -411,10 +416,11 @@ mod tests {
         assert!(near(m.rect_at(Some(trigger()), target(), end), target()));
         assert!(!m.is_running_at(end));
         assert!(m.is_visible_at(end), "open stays visible");
-        // Content fades in faster than the shape grows.
+        // Content fades in with the shape, over the whole open (web `morphOpen`).
         assert!(m.content_opacity_at(t0) < 0.01);
-        assert!((m.content_opacity_at(t0 + MS(280)) - 1.0).abs() < 1e-4);
-        assert!(m.progress_at(t0 + MS(280)) < 1.0);
+        let content_mid = m.content_opacity_at(t0 + MS(280));
+        assert!(content_mid > 0.5 && content_mid < 1.0, "{content_mid}");
+        assert!((m.content_opacity_at(end) - 1.0).abs() < 1e-4);
     }
 
     #[test]
@@ -426,9 +432,15 @@ mod tests {
         m.close_at(t0);
         assert!(!m.is_open(), "the model flips at once");
         assert!(m.is_visible_at(t0 + MS(200)), "still shown while folding");
-        // The content is gone before the shape lands.
-        assert!(m.content_opacity_at(t0 + MS(190)) < 0.01);
+        // The content fades with `CLOSE` over the whole close, together with the shape.
+        let content_mid = m.content_opacity_at(t0 + MS(190));
+        assert!(content_mid > 0.0 && content_mid < 1.0, "{content_mid}");
         assert!(m.progress_at(t0 + MS(190)) > 0.0);
+        // The surface fades on power3.in over time: at 30 % of the close it is still ~0.99 opaque.
+        let frame = m
+            .surface_frame_at(Some(trigger()), target(), t0 + MS(135))
+            .unwrap();
+        assert!((frame.surface_opacity - (1.0 - 0.3_f32.powi(4))).abs() < 0.01);
         let end = t0 + duration::BASE;
         assert!(near(m.rect_at(Some(trigger()), target(), end), trigger()));
         assert!(!m.is_visible_at(end));

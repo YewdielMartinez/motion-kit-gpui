@@ -134,8 +134,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Barra de pestañas con indicador deslizante (SlideIndicator con SWATCH en 450 ms o DOCK_PILL). Tab entra en la pestaña activa; Left/Right/Home/End saltan los ítems deshabilitados.",
-            "Tab bar with a sliding indicator (SlideIndicator with SWATCH in 450 ms or DOCK_PILL). Tab lands on the active tab; Left/Right/Home/End skip disabled items.",
+            "Barra de pestañas con indicador deslizante (SlideIndicator con SIGNATURE en 450 ms, como el web, o DOCK_PILL). Tab entra en la pestaña activa; Left/Right/Home/End saltan los ítems deshabilitados.",
+            "Tab bar with a sliding indicator (SlideIndicator with SIGNATURE in 450 ms, like the web, or DOCK_PILL). Tab lands on the active tab; Left/Right/Home/End skip disabled items.",
         ),
         vec![
             p.example(

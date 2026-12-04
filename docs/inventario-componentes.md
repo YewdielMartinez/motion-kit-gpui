@@ -80,7 +80,7 @@ corchetes, el componente de mk_ui que sustituye o amplía. **T**: tamaño. **P**
 | `nav` | 7 estilos de escritorio con indicador; barra de cristal en móvil | B | `NavRail` / `NavList` con `SlideIndicator` (estilos de escritorio); la barra móvil no se porta [amplía `Pill::full_width`] | ✓ | M | 2 |
 | `breadcrumb` | Agrupa los niveles intermedios en "…" cuando falta espacio | A | `Breadcrumb::new(id, segments)` con `MeasuredWidth` | ✓ | S | 1 |
 | `pagination` | Elipsis, controles animados, teclado | A | `Pagination::new(id, page, total)` | ✓ | S | 2 |
-| `steps` | Flujo por pasos con transición entre pasos (`stepChange`), contador y estado ocupado | A | `Steps::new(id, step, n)`: transición `enter/exit` lateral | ✓ | M | 2 |
+| `steps` | Flujo por pasos con transición entre pasos (`stepChange`), contador y estado ocupado | A | `Steps::new(id, step, n)`: el contenido nuevo cae como `flowIn` (y −20, 500 ms `FLOW`, 50 ms entre elementos; sin `flowOut` previo: solo se conoce el contenido nuevo) | ✓ | M | 2 |
 | `stepper` | Indicadores de pasos (horizontal, vertical, compacto, puntos) con progreso animado | A | `StepIndicator::new(n, current).layout(..)` | ✓ | S | 2 |
 | `drilldown-menu` | Menú jerárquico; los niveles entran y salen lateralmente | A | `DrilldownMenu` (sobre `Menu`) | ✓ | M | 2 |
 | `branch-nav` | Árbol con raíl y ramas curvas; la línea de acento **se dibuja** hasta el hijo activo; secciones plegables con blur | A | `BranchNav::new(id, tree)`: ramas con `PathBuilder`, trazo activo con `DrawPath` | canvas | M | 2 |
@@ -110,8 +110,8 @@ corchetes, el componente de mk_ui que sustituye o amplía. **T**: tamaño. **P**
 | `hover-card` | Vista previa por puntero, foco o toque, dentro del viewport, `Esc` | A | `HoverCard::new(id, trigger, content)`: retardo de entrada y salida | ✓ | M | 2 |
 | `menu` | Menú anclado a un botón, entrada escalonada (`POP`, 40 ms), teclado | A | `Menu::new(id).items(..)`, que también usa `Select` [sustituye la lista interna de `Select`] | ✓ | M | 1 |
 | `context-menu` | Clic derecho, tecla Menú o Shift+F10; dentro del viewport | A | `ContextMenu::attach(el, items)` | ✓ | M | 1 |
-| `command-search` | Paleta de comandos (Ctrl K): búsqueda aproximada con letras marcadas, grupos, resultados que entran con `blurIn` | A | `CommandPalette::new(id).groups(..)`: fuzzy + resaltado + escalonado | ✓ | L | 1 |
-| `toast` | Pila de notificaciones que sale de un botón; deslizar para descartar | A | `Toaster` (entidad global) + `Toast`: entrada `pop`, salida `blurOut(left)`, arrastre con ratón | ✓ | M | 1 |
+| `command-search` | Paleta de comandos (Ctrl K): búsqueda aproximada con letras marcadas, grupos, resultados que entran con `blurIn` | A | `CommandPalette::new(id).origin(..).groups(..)`: crece desde su botón y se pliega al cerrar, fuzzy + letras marcadas, filas nuevas con `blurIn` (lote 2: paridad web) | ✓ | L | 1 |
+| `toast` | Pila de notificaciones que sale de un botón; deslizar para descartar | A | `Toaster` (entidad) + `Toast`: baraja del web arriba al centro (asoman 16 px, −5 %, 3 visibles, 5 vivos), hover despliega y pausa, entrada desde `origin` o bajando 12 px, letras que suben, salida 24 px arriba, descarte deslizando arriba 48 px o rueda 80 px (lote 2) | ✓ | M | 1 |
 | `notification-stack` | Notificaciones apiladas que se expanden, acciones, descarte con movimiento | A | `ToastStack::expanded(b)` (sobre `Toaster`) | ✓ | M | 2 |
 | `image-preview` | Visor en diálogo que crece desde la miniatura, galería, zoom, arrastrar para cerrar | B | Visor de imágenes (gpui `img`): morph desde la miniatura, zoom con rueda; el arrastre para cerrar pasa a `Esc` o clic fuera | ✓ | M | 3 |
 | `trailer` | Vídeo en modal | C | gpui no reproduce vídeo | ✗ | — | — |
@@ -167,7 +167,7 @@ corchetes, el componente de mk_ui que sustituye o amplía. **T**: tamaño. **P**
 | Componente | Firma | Clase | GPUI | Anim. | T | P |
 |---|---|---|---|---|---|---|
 | `virtual-list` | Solo dibuja lo visible de miles de filas | A | Ya existe `VirtualList` (`uniform_list`); añadir entrada escalonada de filas nuevas [amplía] | ✓ | S | 1 |
-| `tree-view` | Nodos expandibles (chevron que gira, altura animada), casillas de tres estados, búsqueda | A | `TreeView::new(id, nodes)` virtualizado | ✓ | L | 1 |
+| `tree-view` | Nodos expandibles (chevron que gira, altura animada), casillas de tres estados, búsqueda | A | `TreeView::new(id, nodes)` virtualizado; la altura que crece (320 ms) / se pliega (240 ms) se dibuja recortando las filas de la rama y desplazando las de debajo (las filas que solo entrarían en el viewport por el cambio aparecen al terminar) | ✓ | L | 1 |
 | `file-explorer` | Árbol + ruta + vistas + acciones | A | `FileExplorer` (sobre `TreeView` + `Breadcrumb` + `FileIcon`) | ✓ | L | 2 |
 | `json-viewer` | Nodos expandibles, tipos coloreados, búsqueda, copia | A | `JsonViewer` (sobre `TreeView`) | ✓ | M | 2 |
 | `code-block` | Título, lenguaje, números de línea, copiar con confirmación (icono → check) | A | `CodeBlock::new(code).lang(..)` (Geist Mono; el resaltado lo pone la app) | ✓ | M | 1 |
@@ -398,14 +398,14 @@ Claude, 16 px y rect only.
 
 | Componente | Base | Animación |
 |---|---|---|
-| `AnimatedCheck` | `DrawPath` (trazo de 2 px) → `Icon::Check` | trazo 0 → 1 en 300 ms (`SIGNATURE`) y luego intercambio por el pixel art |
+| `AnimatedCheck` | `DrawPath` (trazo de 2 px) | trazo 0 → 1 en 350 ms (`WIPE`) tras 50 ms (`loading-button/engine.ts:124`); queda el trazo en reposo |
 | `NotificationBell` | `Icon::Bell` | `rotate` amortiguado (14°, 900 ms) + onda en `canvas` + insignia `pop` |
 | `LikeHeart` | `Icon::Heart`/`HeartFilled` | tamaño con `spring::PRESS` + `Burst` |
 | `StatusDot` | quad redondo | halo con opacidad 0,6 → 0 y ×2,6 en 1,6 s, solo en línea y visible |
 | `SidebarToggle` | `SidebarLeft` ↔ `Close` | crossfade de 150 ms (o tres barras con `rotate`) |
 | `Chevron` | `ChevronRight` | `rotate` 0 → 90° en 250 ms |
 | `Spinner` (existe) | dither | + variante de 8 segmentos por pasos |
-| `CopyButton` | `Copy` → `Check` | crossfade + `AnimatedCheck`, vuelve en 1,5 s |
+| `CopyButton` | `Copy` → `Check` | la marca entra con escala .4 → 1 (400 ms `POP`), colores invertidos, ancho con `PLAYFUL` 450 ms; vuelve a los 2 s (`FEEDBACK_MS`) |
 
 ---
 

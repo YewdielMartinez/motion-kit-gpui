@@ -1,8 +1,8 @@
 //! `Tabs`: tab bar with a sliding indicator ([`TabsVariant::Pill`] or [`TabsVariant::Underline`]).
 //!
 //! Stateless: the caller owns the selected index and updates from `on_change`. The indicator
-//! moves via [`SlideIndicator`] (`SWATCH` over 450 ms by default, 0 frames at rest, snaps under
-//! reduced motion). Keyboard navigation uses a roving `Tab` stop on the active (or first enabled)
+//! moves via [`SlideIndicator`] (`SIGNATURE` over 450 ms by default, the web `slideIndicator`;
+//! 0 frames at rest, snaps under reduced motion). Keyboard navigation uses a roving `Tab` stop on the active (or first enabled)
 //! tab; `Left` / `Right` / `Home` / `End` move focus and selection across enabled tabs (skipping
 //! disabled ones), and `Enter` / `Space` activate the focused tab.
 //!
@@ -157,7 +157,7 @@ pub struct Tabs {
 
 impl Tabs {
     /// Creates a tab bar with `items`, defaulting to [`TabsVariant::Pill`] and
-    /// [`IndicatorMotion::SWATCH`].
+    /// [`IndicatorMotion::SIGNATURE`].
     pub fn new<T: Into<TabItem>>(
         id: impl Into<SharedString>,
         theme: &Theme,
@@ -169,7 +169,7 @@ impl Tabs {
             items: items.into_iter().map(Into::into).collect(),
             selected: 0,
             variant: TabsVariant::Pill,
-            motion: IndicatorMotion::SWATCH,
+            motion: IndicatorMotion::SIGNATURE,
             compact: false,
             focusable: true,
             on_change: None,
@@ -188,7 +188,7 @@ impl Tabs {
         self
     }
 
-    /// Indicator animation curve/spring (defaults to [`IndicatorMotion::SWATCH`], 450 ms).
+    /// Indicator animation curve/spring (defaults to [`IndicatorMotion::SIGNATURE`], 450 ms).
     pub fn motion(mut self, motion: IndicatorMotion) -> Self {
         self.motion = motion;
         self
@@ -597,7 +597,7 @@ mod tests {
             selected: 0,
             variant: TabsVariant::Pill,
             compact: false,
-            motion: IndicatorMotion::SWATCH,
+            motion: IndicatorMotion::SIGNATURE,
             disable_middle: false,
             last_changed: last.clone(),
             after_hits: Rc::new(Cell::new(0)),
@@ -630,7 +630,7 @@ mod tests {
             selected: 0,
             variant: TabsVariant::Underline,
             compact: true,
-            motion: IndicatorMotion::SWATCH,
+            motion: IndicatorMotion::SIGNATURE,
             disable_middle: false,
             last_changed: last.clone(),
             after_hits: Rc::new(Cell::new(0)),
@@ -680,7 +680,7 @@ mod tests {
             selected: 0,
             variant: TabsVariant::Pill,
             compact: false,
-            motion: IndicatorMotion::SWATCH,
+            motion: IndicatorMotion::SIGNATURE,
             disable_middle: true,
             last_changed: last.clone(),
             after_hits: after.clone(),
@@ -768,7 +768,7 @@ mod tests {
                 selected: 1,
                 variant,
                 compact: false,
-                motion: IndicatorMotion::SWATCH,
+                motion: IndicatorMotion::SIGNATURE,
                 disable_middle: false,
                 last_changed: Rc::new(Cell::new(None)),
                 after_hits: Rc::new(Cell::new(0)),
@@ -790,7 +790,7 @@ mod tests {
             selected: 0,
             variant: TabsVariant::Pill,
             compact: false,
-            motion: IndicatorMotion::SWATCH,
+            motion: IndicatorMotion::SIGNATURE,
             disable_middle: false,
             last_changed: Rc::new(Cell::new(None)),
             after_hits: Rc::new(Cell::new(0)),

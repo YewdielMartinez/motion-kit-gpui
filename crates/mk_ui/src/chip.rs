@@ -1,23 +1,27 @@
 //! `Chip`: assist, filter, and input chips.
 //!
-//! Capsule-shaped compact controls (`28` px default height, `24` px compact) with Material state
-//! layers (8 % hover, 10 % press), `selected_fill()` / `on_selected()` selection colours,
-//! keyboard focus ring, optional circular 20 × 20 remove button, and `press_squash` feedback.
+//! The web `.mk-chip` (`css/controls/chip.css`): 32 px capsules with 16 px sides, an 8 px gap and
+//! `label-large` text on `surface-4` (`24` px when compact), Material state layers (8 % hover,
+//! 10 % press), `selected_fill()` / `on_selected()` selection colours fading in 0.25 s
+//! (`transition: background-color 0.25s ease, color 0.25s ease`), a keyboard focus ring, an
+//! optional circular 22 × 22 remove button (input chips keep 6 px on the right), and the kit's
+//! pointer press squash ([`Press`]).
 //!
 //! Stateless: the caller owns `selected` / the list of tags and re-renders from callbacks.
 
-use std::time::Instant;
+use std::time::Duration;
 
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, IntoElement, MouseButton, Pixels, RenderOnce, Rgba,
-    SharedString, Size, Window, canvas, div, prelude::*, px,
+    App, ClickEvent, ElementId, IntoElement, MouseButton, RenderOnce, Rgba, SharedString, Window,
+    div, prelude::*, px,
 };
 use mk_icons::{Icon, icon};
-use mk_theme::Theme;
+use mk_theme::{Theme, tokens};
 
-use crate::button::ClickFn;
+use crate::button::{ClickFn, button_icon_size};
 use crate::focus;
-use crate::motion::{self, DISABLED_OPACITY, Interaction, press_squash, state_layer};
+use crate::motion::{DISABLED_OPACITY, Interaction, Tween, ease, state_layer};
+use crate::press_wiring::Press;
 use crate::tooltip::Tooltip;
 
 type ToggleFn = Box<dyn Fn(bool, &mut Window, &mut App) + 'static>;
@@ -37,11 +41,10 @@ pub enum ChipKind {
     Input,
 }
 
-#[derive(Default)]
-struct ChipMotionState {
-    pressed_at: Option<Instant>,
-    size: Option<Size<Pixels>>,
-}
+/// The colour fade between rest and selected (`chip.css:22-23`).
+const CHIP_COLOR_DURATION: Duration = Duration::from_millis(250);
+/// Chip height (`height: 32px`, `chip.css:7`); 24 px when compact.
+pub(crate) const CHIP_HEIGHT: f32 = 32.0;
 
 /// A capsule chip (`Assist`, `Filter`, or `Input`).
 ///
@@ -200,16 +203,14 @@ impl RenderOnce for Chip {
         let c = self.theme.colors;
         let ty = self.theme.typography;
         let enabled = !self.disabled;
-        let h = if self.compact { 24.0 } else { 28.0 };
+        let h = if self.compact { 24.0 } else { CHIP_HEIGHT };
         let ring_radius = h / 2.0;
 
-        let (bg, fg) = if self.selected {
+        let (bg_target, fg_target) = if self.selected {
             (self.theme.selected_fill(), self.theme.on_selected())
         } else {
             (c.surface_3, c.text)
         };
-        let hover_bg = state_layer(fg, bg, Interaction::Hover);
-        let press_bg = state_layer(fg, bg, Interaction::Press);
 
         let body_interactive = enabled && (self.on_click.is_some() || self.on_toggle.is_some());
         let has_remove = self.on_remove.is_some();
@@ -219,37 +220,48 @@ impl RenderOnce for Chip {
         let body_focus =
             (body_interactive && self.focusable).then(|| focus::handle(window, cx, &id));
 
-        let motion_state = window.use_keyed_state(
-            ElementId::NamedChild(Box::new(id.clone()), "chip-motion".into()),
-            cx,
-            |_, _| ChipMotionState::default(),
-        );
-        let (pressed_at, measured_size) = {
-            let s = motion_state.read(cx);
-            (s.pressed_at, s.size)
-        };
-        let squashing = body_interactive && motion::squash_running(pressed_at, motion::now());
+        let (bg, fg) = window
+            .use_keyed_state(
+                ElementId::NamedChild(Box::new(id.clone()), "chip-colors".into()),
+                cx,
+                |_, _| (Tween::new(bg_target), Tween::new(fg_target)),
+            )
+            .update(cx, |(b, f), _| {
+                b.to(bg_target, CHIP_COLOR_DURATION, ease::FLOW);
+                f.to(fg_target, CHIP_COLOR_DURATION, ease::FLOW);
+                (b.tick(window), f.tick(window))
+            });
+        let press = Press::new(window, cx, &id, body_interactive);
+        let squashing = press.squashing();
 
         let leading = if self.selected && self.check_when_selected {
             Some(Icon::Check)
         } else {
             self.icon
         };
-        let icon_size = if self.compact { 14.0 } else { 16.0 };
+        let hover_bg = state_layer(fg, bg, Interaction::Hover);
+        let press_bg = state_layer(fg, bg, Interaction::Press);
+        let label_large = tokens::type_scale::LABEL_LARGE;
+        let icon_size = if self.compact {
+            14.0
+        } else {
+            button_icon_size()
+        };
         let text_size = if self.compact {
             ty.ui_size_sm
         } else {
-            ty.ui_size_md
+            label_large.size
         };
-        let gap = if self.compact { 4.0 } else { 6.0 };
-        let pad_l = if self.compact { 10.0 } else { 12.0 };
+        let gap = if self.compact { 4.0 } else { 8.0 };
+        let pad_l = if self.compact { 10.0 } else { 16.0 };
         let pad_r = if has_remove {
-            if self.compact { 2.0 } else { 4.0 }
+            if self.compact { 2.0 } else { 6.0 }
         } else if self.compact {
             10.0
         } else {
-            12.0
+            16.0
         };
+        let remove_d = if self.compact { 20.0 } else { 22.0 };
 
         let remove_btn = self.on_remove.map(|on_remove| {
             let remove_id = ElementId::from(SharedString::from(format!("{}-remove", self.id)));
@@ -260,7 +272,7 @@ impl RenderOnce for Chip {
             let mut btn = div()
                 .id(remove_id.clone())
                 .occlude()
-                .size(px(20.0))
+                .size(px(remove_d))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -284,7 +296,13 @@ impl RenderOnce for Chip {
                         on_remove(ev, window, cx);
                     });
             }
-            focus::wire(btn, remove_focus, &remove_id, 10.0, self.theme.focus_ring())
+            focus::wire(
+                btn,
+                remove_focus,
+                &remove_id,
+                remove_d / 2.0,
+                self.theme.focus_ring(),
+            )
         });
 
         let pill_id = ElementId::NamedChild(Box::new(id.clone()), "chip-pill".into());
@@ -301,7 +319,7 @@ impl RenderOnce for Chip {
             .bg(bg)
             .font_family(ty.ui_family)
             .text_size(px(text_size))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(label_large.font_weight())
             .text_color(fg)
             .whitespace_nowrap()
             .when(body_interactive, |d| {
@@ -312,27 +330,11 @@ impl RenderOnce for Chip {
             .child(self.label.clone())
             .when_some(remove_btn, |d, btn| d.child(btn));
 
-        let body = if squashing && let Some(size) = measured_size {
-            press_squash(pill.size_full(), size, pressed_at).into_any_element()
+        let body = if squashing.is_some() {
+            press.wrap(pill.size_full(), window)
         } else {
             pill.h(px(h)).flex_none().into_any_element()
         };
-
-        let measure_state = motion_state.clone();
-        let measure = canvas(
-            move |bounds, _, cx| {
-                measure_state.update(cx, |s, _| {
-                    if s.size != Some(bounds.size) {
-                        s.size = Some(bounds.size);
-                    }
-                });
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .size_full();
 
         let probe_label = self.label;
         let mut el = div()
@@ -344,26 +346,15 @@ impl RenderOnce for Chip {
             .rounded_full()
             .when(self.disabled, |d| d.opacity(DISABLED_OPACITY))
             .when(body_interactive, |d| d.cursor_pointer())
-            .child(body)
-            .when(body_interactive, |d| d.child(measure));
+            .child(body);
+        el = press.attach(el, window);
 
         if body_interactive {
-            let down_state = motion_state.clone();
-            el = el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                if !motion::reduced_motion() {
-                    down_state.update(cx, |s, _| s.pressed_at = Some(motion::now()));
-                    window.refresh();
-                }
-            });
-            let click_state = motion_state;
             let selected = self.selected;
             let on_click = self.on_click;
             let on_toggle = self.on_toggle;
+            // The squash is a pointer effect only (like the web press); keys just activate.
             el = el.on_click(move |ev, window, cx| {
-                if !motion::reduced_motion() && matches!(ev, ClickEvent::Keyboard(_)) {
-                    click_state.update(cx, |s, _| s.pressed_at = Some(motion::now()));
-                    window.refresh();
-                }
                 if let Some(f) = &on_toggle {
                     f(!selected, window, cx);
                 }
@@ -692,7 +683,11 @@ mod tests {
                 .size
                 .height,
         );
-        assert!((default_h - 28.0).abs() < 0.5, "default height {default_h}");
+        // `chip.css:7`: `height: 32px`.
+        assert!(
+            (default_h - CHIP_HEIGHT).abs() < 0.5,
+            "default height {default_h}"
+        );
         assert!((compact_h - 24.0).abs() < 0.5, "compact height {compact_h}");
     }
 }

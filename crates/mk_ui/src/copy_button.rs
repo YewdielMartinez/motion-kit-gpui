@@ -1,23 +1,70 @@
-//! Copy-to-clipboard button with [`AnimatedCheck`] feedback and one-shot revert timer support.
+//! Copy-to-clipboard button with check feedback and one-shot revert timer support: the web
+//! code-block copy button (`components/code-block`). At rest it is a translucent `text` 8 % pill
+//! (14 % on hover); copied, it inverts to `text` / `bg` (colours fade 0.2 s), the check pops in
+//! (scale .4 -> 1, 0.4 s `POP`, `code-block.css:247`) and the button springs to its new width
+//! (0.45 s `PLAYFUL`, `code-block/engine.ts:176`). The feedback lasts 2 s (`FEEDBACK_MS`). The
+//! check's `rotate(-20deg)` / `blur(6px)` entrance is not reproduced (GPUI).
 
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, ClipboardItem, Context, ElementId, FontWeight, IntoElement, RenderOnce, SharedString,
-    Window, div, prelude::*, px,
+    App, ClipboardItem, Context, ElementId, IntoElement, RenderOnce, Rgba, SharedString, Window,
+    div, prelude::*, px,
 };
 use mk_icons::{Icon, icon};
-use mk_theme::{Radius, Theme, tokens};
+use mk_theme::{Radius, Theme};
 
 use crate::animated_check::AnimatedCheck;
-use crate::button::{ButtonSize, finalize_button, is_squashing, press_state};
+use crate::button::ButtonSize;
+use crate::button::{button_typography, label_width};
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
-use crate::motion::{self, Interaction};
+use crate::motion::{self, Tween, ease};
+use crate::press_wiring::{BUTTON_HOLD_SCALE, ButtonRoot, Press};
 use crate::tooltip::Tooltip;
 
-/// How long [`CopyButton`] / [`CopyFeedback`] stay in the copied confirmation state (1.5 s).
-pub const COPY_REVERT_DURATION: Duration = Duration::from_millis(1500);
+/// How long [`CopyButton`] / [`CopyFeedback`] stay in the copied confirmation state
+/// (`FEEDBACK_MS = 2000`, `code-block/engine.ts:44`).
+pub const COPY_REVERT_DURATION: Duration = Duration::from_millis(2000);
+/// The width spring between labels (`duration: 0.45, ease: EASE.playful`, `engine.ts:176`).
+pub const COPY_WIDTH_DURATION: Duration = Duration::from_millis(450);
+/// The check's pop (`animation: mk-code-check 0.4s cubic-bezier(.1,.8,0,1.1)`).
+pub const COPY_CHECK_POP: Duration = Duration::from_millis(400);
+/// Colour fade (`transition: background-color 0.2s ease, color 0.2s ease`).
+pub(crate) const COPY_COLOR_DURATION: Duration = Duration::from_millis(200);
+
+/// How far the colours are toward the copied look at `at` (`0` rest, `1` copied): they fade in
+/// over [`COPY_COLOR_DURATION`] after the copy and fade back during the last
+/// [`COPY_COLOR_DURATION`] of the feedback, so the button is at rest when it reverts.
+pub(crate) fn copied_mix_at(copied_at: Instant, at: Instant) -> f32 {
+    let fade = COPY_COLOR_DURATION;
+    let e = at.saturating_duration_since(copied_at);
+    if e >= COPY_REVERT_DURATION {
+        return 0.0;
+    }
+    if motion::reduced_motion() {
+        return 1.0;
+    }
+    let fade_in = motion::progress(copied_at, fade, at);
+    let fade_out = motion::progress(copied_at + COPY_REVERT_DURATION - fade, fade, at);
+    ease::FLOW.solve(fade_in) * (1.0 - ease::FLOW.solve(fade_out))
+}
+
+/// The check's pop at `at`: `(scale, opacity)` (`scale .4 -> 1`, `opacity 0 -> 1`, `POP`).
+pub(crate) fn check_pop_at(copied_at: Option<Instant>, at: Instant) -> (f32, f32) {
+    let Some(start) = copied_at else {
+        return (1.0, 1.0);
+    };
+    let t = motion::progress(start, COPY_CHECK_POP, at);
+    let e = ease::POP.solve(t);
+    (0.4 + 0.6 * e, e.clamp(0.0, 1.0))
+}
+
+/// What the button keeps across frames: the colour fades and the width spring.
+struct CopyAnim {
+    width: Tween<f32>,
+    label_key: Option<SharedString>,
+}
 
 type CopyFn = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 
@@ -223,42 +270,83 @@ impl RenderOnce for CopyButton {
             self.label.clone()
         };
 
-        let (text_size, weight) = match self.size {
-            ButtonSize::Sm => (ty.ui_size_sm, FontWeight::MEDIUM),
-            ButtonSize::Md => (ty.ui_size_md, FontWeight::MEDIUM),
-            ButtonSize::Lg => (
-                tokens::type_scale::LABEL_LARGE.size,
-                tokens::type_scale::LABEL_LARGE.font_weight(),
-            ),
-        };
+        let (text_size, weight) = button_typography(&self.theme, self.size);
         let radius = self.size.radius();
         let ring_radius = match self.size {
             ButtonSize::Sm => Radius::SM,
             ButtonSize::Md | ButtonSize::Lg => self.size.height() / 2.0,
         };
 
-        let (bg, border, fg) = if is_copied {
-            (
-                motion::lerp(c.surface_2, c.success, 0.14),
-                motion::lerp(c.outline_soft, c.success, 0.45),
-                c.success,
-            )
-        } else {
-            (c.surface_2, c.outline_soft, c.text)
+        // `code-block.css:191,214,223`: `text` 8 % at rest (14 % hover); copied inverts.
+        let mix = match self.copied_at {
+            Some(at0) => {
+                let m = copied_mix_at(at0, now);
+                let e = now.saturating_duration_since(at0);
+                let fading = e < COPY_COLOR_DURATION
+                    || (e >= COPY_REVERT_DURATION - COPY_COLOR_DURATION
+                        && e < COPY_REVERT_DURATION);
+                if fading && !motion::reduced_motion() {
+                    motion::request_frame(window);
+                }
+                m
+            }
+            None if self.copied => 1.0,
+            None => 0.0,
         };
-        let hover_bg = motion::state_layer(fg, bg, Interaction::Hover);
-        let press_bg = motion::state_layer(fg, bg, Interaction::Press);
-
+        let bg = motion::lerp(Rgba { a: 0.08, ..c.text }, c.text, mix);
+        let fg = motion::lerp(c.text, c.bg, mix);
+        let hover_bg = Rgba { a: 0.14, ..c.text };
+        let natural_w = active_label.as_ref().map(|l| {
+            (self.size.padding_x() * 2.0
+                + 16.0
+                + 6.0
+                + label_width(window, &self.theme, self.size, l))
+            .ceil()
+        });
         let id = self.id;
         let focus = (enabled && self.focusable).then(|| focus::handle(window, cx, &id));
-        let ps_entity = press_state(window, cx, &id);
-        let ps_val = *ps_entity.read(cx);
-        let squashing = is_squashing(ps_val, enabled);
+        let anim = window.use_keyed_state(
+            ElementId::NamedChild(Box::new(id.clone()), "copy-anim".into()),
+            cx,
+            |_, _| CopyAnim {
+                width: Tween::new(natural_w.unwrap_or(0.0)),
+                label_key: active_label.clone(),
+            },
+        );
+        let label_key = active_label.clone();
+        let width = anim.update(cx, |a, _| {
+            if let Some(w) = natural_w {
+                if a.label_key != label_key && a.width.target() > 0.0 {
+                    a.width.to(w, COPY_WIDTH_DURATION, ease::PLAYFUL);
+                } else if a.label_key != label_key || a.width.target() <= 0.0 {
+                    a.width.set(w);
+                }
+            }
+            a.label_key = label_key;
+            a.width.is_running().then(|| a.width.tick(window))
+        });
+        let press = Press::new(window, cx, &id, enabled).hold(BUTTON_HOLD_SCALE);
+        let squashing = press.squashing();
 
         let glyph = if is_copied {
-            AnimatedCheck::new(fg.into())
+            let (scale, alpha) = check_pop_at(self.copied_at, now);
+            if self
+                .copied_at
+                .is_some_and(|t| motion::progress(t, COPY_CHECK_POP, now) < 1.0)
+            {
+                motion::request_frame(window);
+            }
+            div()
                 .size(px(16.0))
-                .animate_from(self.copied_at)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .opacity(alpha)
+                        .child(AnimatedCheck::new(fg.into()).size(px(16.0 * scale))),
+                )
                 .into_any_element()
         } else {
             icon(Icon::Copy, 16.0, fg).into_any_element()
@@ -284,13 +372,14 @@ impl RenderOnce for CopyButton {
             .when(squashing.is_none() && active_label.is_some(), |d| {
                 d.h(px(self.size.height()))
             })
+            .when_some(width.filter(|_| squashing.is_none()), |d, w| {
+                d.w(px(w)).overflow_hidden()
+            })
             .when(active_label.is_some(), |d| {
                 d.px(px(self.size.padding_x())).gap(px(6.0))
             })
             .when(radius >= Radius::FULL, |d| d.rounded_full())
             .when(radius < Radius::FULL, |d| d.rounded(px(radius)))
-            .border_1()
-            .border_color(border)
             .bg(bg)
             .text_color(fg)
             .font_family(ty.ui_family)
@@ -298,9 +387,10 @@ impl RenderOnce for CopyButton {
             .font_weight(weight)
             .when(self.disabled, |d| d.opacity(crate::DISABLED_OPACITY))
             .when(enabled, |d| {
-                d.cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(press_bg))
+                d.when(!is_copied, |d| {
+                    d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                })
+                .when(is_copied, |d| d.cursor_pointer())
             })
             .child(glyph)
             .when_some(active_label, |d, lbl| {
@@ -324,16 +414,14 @@ impl RenderOnce for CopyButton {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
 
-        finalize_button(
+        press.finish(
             el,
-            &id,
-            focus,
-            ring_radius,
-            self.theme.focus_ring(),
-            enabled,
-            ps_entity,
-            ps_val,
-            squashing,
+            ButtonRoot {
+                id: &id,
+                focus,
+                ring_radius,
+                ring_color: self.theme.focus_ring(),
+            },
             window,
         )
     }
@@ -347,7 +435,6 @@ mod tests {
     use gpui::{Context, Render, TestAppContext};
 
     use super::*;
-    use crate::animated_check::ANIMATED_CHECK_DURATION;
     use crate::layout_audit::{audit_scene, check_texts, measure};
     use crate::motion::testing::{
         FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
@@ -446,7 +533,7 @@ mod tests {
         assert!((f32::from(rest_size.width) - 32.0).abs() < 0.5);
         assert!((f32::from(rest_size.height) - 32.0).abs() < 0.5);
 
-        // Programmatic feedback starts the 300 ms AnimatedCheck and settles idle at 300 ms.
+        // Programmatic feedback pops the check in (400 ms) and the colours fade (200 ms).
         view.update(vcx, |h, cx| {
             h.feedback.schedule_revert(cx);
         });
@@ -455,16 +542,18 @@ mod tests {
         assert!(probe.requested() > 0);
         assert!(view.read_with(vcx, |h, _| h.feedback.is_copied()));
 
-        advance(ANIMATED_CHECK_DURATION);
+        advance(COPY_CHECK_POP);
         render_frame(vcx);
         assert_idle(vcx);
         assert!(view.read_with(vcx, |h, _| h.feedback.is_copied()));
 
-        // Advancing past 1500 ms triggers the one-shot revert timer cleanly with 0 idle frames.
-        advance(COPY_REVERT_DURATION - ANIMATED_CHECK_DURATION);
+        // Advancing past 2000 ms triggers the one-shot revert timer.
+        advance(COPY_REVERT_DURATION - COPY_CHECK_POP);
         vcx.executor().advance_clock(COPY_REVERT_DURATION);
         vcx.run_until_parked();
         assert!(!view.read_with(vcx, |h, _| h.feedback.is_copied()));
+        // The colours fade back (0.2 s), then nothing runs.
+        crate::motion::testing::settle(vcx);
         assert_idle(vcx);
     }
 
@@ -583,5 +672,18 @@ mod tests {
                 "layout_audit failed (labeled={labeled}, copied={static_copied}, size={size:?}): {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn copied_colours_fade_in_and_back_within_the_2_s_feedback() {
+        let _r = reduced_motion_override(false);
+        let t0 = motion::now();
+        assert_eq!(COPY_REVERT_DURATION, Duration::from_millis(2000));
+        assert!(copied_mix_at(t0, t0).abs() < 1e-4);
+        assert!((copied_mix_at(t0, t0 + Duration::from_millis(1000)) - 1.0).abs() < 1e-4);
+        assert!(copied_mix_at(t0, t0 + COPY_REVERT_DURATION).abs() < 1e-4);
+        let (s, a) = check_pop_at(Some(t0), t0);
+        assert!((s - 0.4).abs() < 1e-4 && a.abs() < 1e-4);
+        assert_eq!(check_pop_at(Some(t0), t0 + COPY_CHECK_POP), (1.0, 1.0));
     }
 }

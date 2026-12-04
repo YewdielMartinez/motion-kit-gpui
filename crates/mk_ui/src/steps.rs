@@ -7,8 +7,11 @@
 //!   resolution from `current` when `StepItem::state` is `None`.
 //! - Completed steps draw in [`AnimatedCheck`] (`300 ms`), connectors fill over `300 ms`
 //!   (`ease::SIGNATURE`), active `Dots` capsules resize smoothly (`20 px` vs `8 px`, `250 ms`), and
-//!   [`Steps`] slides active content laterally (`±24 px -> 0`, `250 ms` `ease::SIGNATURE` via
-//!   [`step_slide_offset_at`]).
+//!   [`Steps`] drops the new step's content in like the web `flowIn` (`y -20 -> 0` out of a blur,
+//!   [`STEP_CHANGE_DURATION`] `500 ms` `ease::FLOW`, items `50 ms` apart; `motion/flow.ts`,
+//!   `steps/engine.ts:106-117`) via [`step_flow_pose_at`]. gpui cannot blur: the opacity enters on
+//!   `e²`, as [`motion::enter_pose`] does. The web first flows the old items out (`flowOut`, down
+//!   20 px); here only the new content is known, so the change is the entrance alone.
 //! - Zero frames at rest (`assert_idle`), instant completion under [`motion::reduced_motion()`], and
 //!   full keyboard support (`Tab` / `Shift+Tab` + `Enter` / `Space`) with `theme.focus_ring()`.
 //!
@@ -52,13 +55,22 @@ use crate::motion::{
     self, Enter, HOVER_LAYER, PRESS_LAYER, RollAlign, RollDirection, RollingText, Tween,
 };
 
-/// Duration of the step content lateral slide and dot capsule transition (`250 ms`).
+/// Duration of the dot capsule transition (`250 ms`).
 pub const STEP_TRANSITION_DURATION: Duration = Duration::from_millis(250);
+
+/// Duration of one content item's entrance on a step change: `TIMING.onboarding.step`, `500 ms`
+/// (`core/timing.ts:83`, `steps/engine.ts:68`).
+pub const STEP_CHANGE_DURATION: Duration = Duration::from_millis(500);
+
+/// Delay between consecutive content items: `TIMING.flowStagger`, `50 ms` (`core/timing.ts:8`).
+const STEP_CHANGE_STAGGER: Duration = Duration::from_millis(50);
+
+/// Distance the content drops from: `flowIn`'s `y = 20` (`motion/flow.ts:61`).
+const FLOW_DROP_PX: f32 = 20.0;
 
 /// Duration of the connector bar and compact progress bar fill transition (`300 ms`).
 const STEP_CONNECTOR_DURATION: Duration = Duration::from_millis(300);
 
-const SLIDE_OFFSET_PX: f32 = 24.0;
 const CIRCLE_SIZE_PX: f32 = 24.0;
 const DOT_CURRENT_WIDTH_PX: f32 = 20.0;
 const DOT_IDLE_WIDTH_PX: f32 = 8.0;
@@ -94,13 +106,14 @@ pub enum StepState {
     Error,
 }
 
-/// Navigation direction used to drive the lateral slide of [`Steps`] content.
+/// Navigation direction of the latest step change. The web step change drops the content in the
+/// same way both ways, so it no longer changes the motion; it stays for callers that track it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepDirection {
-    /// Moving to a later step (`+24 px -> 0`).
+    /// Moving to a later step.
     #[default]
     Forward,
-    /// Returning to an earlier step (`-24 px -> 0`).
+    /// Returning to an earlier step.
     Backward,
 }
 
@@ -159,45 +172,41 @@ impl From<SharedString> for StepItem {
     }
 }
 
-/// Computes `(offset_x_px, opacity)` for the active step content transition at `at` over
-/// [`STEP_TRANSITION_DURATION`] (`250 ms`) with `ease::SIGNATURE`.
-///
-/// Slides `+24 px -> 0` on [`StepDirection::Forward`] and `-24 px -> 0` on
-/// [`StepDirection::Backward`], while fading opacity `0.0 -> 1.0`. Returns `(0.0, 1.0)` when
-/// `changed_at` is `None`, the transition has finished, or [`motion::reduced_motion()`] is active.
+/// `(offset_y_px, opacity)` of content item `index` after a step change at `changed_at`, at `at`:
+/// the web `flowIn` (`y -20 -> 0`, `500 ms` `ease::FLOW`, `50 ms` apart; opacity on `e²` in place
+/// of the blur). `(0.0, 1.0)` without a change, once done, and under reduced motion.
 ///
 /// ```
 /// use std::time::Instant;
-/// use mk_ui::steps::{STEP_TRANSITION_DURATION, StepDirection, step_slide_offset_at};
+/// use mk_ui::steps::{STEP_CHANGE_DURATION, step_flow_pose_at};
 ///
 /// let t0 = Instant::now();
-/// assert_eq!(step_slide_offset_at(StepDirection::Forward, None, t0), (0.0, 1.0));
-/// assert_eq!(
-///     step_slide_offset_at(StepDirection::Forward, Some(t0), t0 + STEP_TRANSITION_DURATION),
-///     (0.0, 1.0)
-/// );
+/// assert_eq!(step_flow_pose_at(0, None, t0), (0.0, 1.0));
+/// assert_eq!(step_flow_pose_at(0, Some(t0), t0 + STEP_CHANGE_DURATION), (0.0, 1.0));
 /// ```
-pub fn step_slide_offset_at(
-    direction: StepDirection,
-    changed_at: Option<Instant>,
-    at: Instant,
-) -> (f32, f32) {
-    if motion::reduced_motion() {
-        return (0.0, 1.0);
-    }
+pub fn step_flow_pose_at(index: usize, changed_at: Option<Instant>, at: Instant) -> (f32, f32) {
     let Some(start) = changed_at else {
         return (0.0, 1.0);
     };
-    let linear = motion::progress(start, STEP_TRANSITION_DURATION, at);
-    if linear >= 1.0 {
+    if motion::reduced_motion() {
         return (0.0, 1.0);
     }
-    let eased = ease::SIGNATURE.solve(linear).clamp(0.0, 1.0);
-    let sign = match direction {
-        StepDirection::Forward => 1.0,
-        StepDirection::Backward => -1.0,
-    };
-    (sign * SLIDE_OFFSET_PX * (1.0 - eased), eased)
+    let elapsed = at.saturating_duration_since(start);
+    let delay = STEP_CHANGE_STAGGER * index as u32;
+    if elapsed <= delay {
+        return (-FLOW_DROP_PX, 0.0);
+    }
+    let p = ((elapsed - delay).as_secs_f32() / STEP_CHANGE_DURATION.as_secs_f32()).min(1.0);
+    if p >= 1.0 {
+        return (0.0, 1.0);
+    }
+    let e = ease::FLOW.solve(p).clamp(0.0, 1.0);
+    (-FLOW_DROP_PX * (1.0 - e), e * e)
+}
+
+/// How long the step change of `items` content items lasts.
+fn step_change_total(items: usize) -> Duration {
+    STEP_CHANGE_STAGGER * items.saturating_sub(1) as u32 + STEP_CHANGE_DURATION
 }
 
 /// Computes eased connector fill progress in `0.0..=1.0` at `at` over `300 ms` with
@@ -1070,7 +1079,8 @@ struct StepsSlideState {
     counter_roll: Option<(usize, RollingText)>,
 }
 
-/// Complete step-by-step wizard combining [`StepIndicator`], a laterally animated content slot,
+/// Complete step-by-step wizard combining [`StepIndicator`], a content slot that flows in on each
+/// step change,
 /// and a bottom navigation bar (`"Paso X de Y"`, `"Anterior"`, `"Siguiente"` / `"Finalizar"`).
 ///
 /// ```ignore
@@ -1089,10 +1099,9 @@ pub struct Steps {
     items: Vec<StepItem>,
     current: usize,
     layout: StepLayout,
-    direction: StepDirection,
     changed_at: Option<Instant>,
     changed_at_set: bool,
-    content: Option<AnyElement>,
+    content: Vec<AnyElement>,
     busy: bool,
     clickable_steps: bool,
     prev_label: SharedString,
@@ -1121,10 +1130,9 @@ impl Steps {
             items,
             current,
             layout: StepLayout::default(),
-            direction: StepDirection::default(),
             changed_at: None,
             changed_at_set: false,
-            content: None,
+            content: Vec::new(),
             busy: false,
             clickable_steps: false,
             prev_label: SharedString::new_static("Anterior"),
@@ -1146,10 +1154,10 @@ impl Steps {
         self
     }
 
-    /// Sets the slide [`StepDirection`] for the active content (`Forward` or `Backward`).
+    /// Records the [`StepDirection`] of the latest change (it does not change the motion: the web
+    /// step change drops the content in the same way both ways).
     #[must_use]
-    pub fn direction(mut self, direction: StepDirection) -> Self {
-        self.direction = direction;
+    pub fn direction(self, _direction: StepDirection) -> Self {
         self
     }
 
@@ -1161,10 +1169,21 @@ impl Steps {
         self
     }
 
-    /// Active step content, animated laterally with [`step_slide_offset_at`].
+    /// Active step content as one block; it flows in on a step change ([`step_flow_pose_at`]).
     #[must_use]
     pub fn content(mut self, content: impl IntoElement) -> Self {
-        self.content = Some(content.into_any_element());
+        self.content = vec![content.into_any_element()];
+        self
+    }
+
+    /// Active step content as separate items (the web `[data-mk-flow-item]`s): each flows in
+    /// `50 ms` after the previous one on a step change.
+    #[must_use]
+    pub fn content_items(mut self, items: impl IntoIterator<Item = impl IntoElement>) -> Self {
+        self.content = items
+            .into_iter()
+            .map(IntoElement::into_any_element)
+            .collect();
         self
     }
 
@@ -1261,6 +1280,7 @@ impl RenderOnce for Steps {
         };
         let is_last = len == 0 || safe_current + 1 >= len;
         let id_str = self.id.to_string();
+        let content_len = self.content.len();
 
         let slide_state_id = ElementId::NamedChild(
             Box::new(self.id.clone()),
@@ -1289,7 +1309,7 @@ impl RenderOnce for Steps {
                         if let Some(started) = st.auto_changed_at
                             && (motion::reduced_motion()
                                 || at.saturating_duration_since(started)
-                                    >= STEP_TRANSITION_DURATION)
+                                    >= step_change_total(content_len).max(STEP_TRANSITION_DURATION))
                         {
                             st.auto_changed_at = None;
                         }
@@ -1329,26 +1349,27 @@ impl RenderOnce for Steps {
             indicator = indicator.on_select(move |ix, w, cx| on_select(ix, w, cx));
         }
 
-        let content_el = self.content.map(|content| {
-            let (offset_x, opacity) =
-                step_slide_offset_at(self.direction, effective_changed_at, at);
-            let sliding = !motion::reduced_motion()
-                && effective_changed_at
-                    .is_some_and(|s| at.saturating_duration_since(s) < STEP_TRANSITION_DURATION);
-            if sliding {
+        let content_el = (!self.content.is_empty()).then(|| {
+            let flowing = !motion::reduced_motion()
+                && effective_changed_at.is_some_and(|s| {
+                    at.saturating_duration_since(s) < step_change_total(content_len)
+                });
+            if flowing {
                 motion::request_frame(window);
             }
-            let inner = div()
-                .relative()
-                .left(px(offset_x))
-                .opacity(opacity)
+            div()
                 .w_full()
-                .child(content);
-            if offset_x.abs() > 0.01 {
-                div().w_full().overflow_hidden().child(inner)
-            } else {
-                div().w_full().child(inner)
-            }
+                .flex()
+                .flex_col()
+                .children(self.content.into_iter().enumerate().map(|(ix, item)| {
+                    let (offset_y, opacity) = step_flow_pose_at(ix, effective_changed_at, at);
+                    div()
+                        .relative()
+                        .top(px(offset_y))
+                        .opacity(opacity)
+                        .w_full()
+                        .child(item)
+                }))
         });
 
         let counter_el = counter_roll_el;
@@ -1450,48 +1471,27 @@ mod tests {
     }
 
     #[test]
-    fn step_slide_offset_at_slides_24px_forward_and_backward_in_250ms() {
+    fn step_flow_pose_drops_items_20px_in_500ms_flow_50ms_apart() {
         let _r = reduced_motion_override(false);
         let t0 = motion::now();
 
-        assert_eq!(
-            step_slide_offset_at(StepDirection::Forward, None, t0),
-            (0.0, 1.0)
-        );
-        assert_eq!(
-            step_slide_offset_at(StepDirection::Backward, None, t0),
-            (0.0, 1.0)
-        );
+        assert_eq!(step_flow_pose_at(0, None, t0), (0.0, 1.0));
+        assert_eq!(step_flow_pose_at(0, Some(t0), t0), (-20.0, 0.0));
+        // The second item waits its 50 ms turn (`TIMING.flowStagger`).
+        assert_eq!(step_flow_pose_at(1, Some(t0), t0 + ms(50)), (-20.0, 0.0));
 
-        let (x_start_f, op_start_f) = step_slide_offset_at(StepDirection::Forward, Some(t0), t0);
-        assert!((x_start_f - 24.0).abs() < 1e-4 && op_start_f.abs() < 1e-4);
-
-        let (x_mid_f, op_mid_f) =
-            step_slide_offset_at(StepDirection::Forward, Some(t0), t0 + ms(125));
-        assert!(x_mid_f > 0.0 && x_mid_f < 24.0, "x_mid_f={x_mid_f}");
-        assert!(op_mid_f > 0.5 && op_mid_f < 1.0, "op_mid_f={op_mid_f}");
+        let (y_mid, op_mid) = step_flow_pose_at(0, Some(t0), t0 + ms(250));
+        let e = ease::FLOW.solve(0.5);
+        assert!((y_mid + 20.0 * (1.0 - e)).abs() < 1e-4, "y_mid={y_mid}");
+        assert!((op_mid - e * e).abs() < 1e-4, "op_mid={op_mid}");
 
         assert_eq!(
-            step_slide_offset_at(
-                StepDirection::Forward,
-                Some(t0),
-                t0 + STEP_TRANSITION_DURATION
-            ),
+            step_flow_pose_at(0, Some(t0), t0 + STEP_CHANGE_DURATION),
             (0.0, 1.0)
         );
-
-        let (x_start_b, op_start_b) = step_slide_offset_at(StepDirection::Backward, Some(t0), t0);
-        assert!((x_start_b + 24.0).abs() < 1e-4 && op_start_b.abs() < 1e-4);
-
-        let (x_mid_b, op_mid_b) =
-            step_slide_offset_at(StepDirection::Backward, Some(t0), t0 + ms(125));
-        assert!(x_mid_b < 0.0 && x_mid_b > -24.0, "x_mid_b={x_mid_b}");
-        assert!(op_mid_b > 0.5 && op_mid_b < 1.0, "op_mid_b={op_mid_b}");
-
-        assert_eq!(
-            step_slide_offset_at(StepDirection::Backward, Some(t0), t0 + ms(400)),
-            (0.0, 1.0)
-        );
+        assert_eq!(step_flow_pose_at(1, Some(t0), t0 + ms(550)), (0.0, 1.0));
+        assert_eq!(step_change_total(3), ms(600));
+        assert_eq!(STEP_CHANGE_DURATION, ms(500));
     }
 
     #[test]
@@ -1524,14 +1524,8 @@ mod tests {
         let _r = reduced_motion_override(true);
         let t0 = motion::now();
 
-        assert_eq!(
-            step_slide_offset_at(StepDirection::Forward, Some(t0), t0),
-            (0.0, 1.0)
-        );
-        assert_eq!(
-            step_slide_offset_at(StepDirection::Backward, Some(t0), t0),
-            (0.0, 1.0)
-        );
+        assert_eq!(step_flow_pose_at(0, Some(t0), t0), (0.0, 1.0));
+        assert_eq!(step_flow_pose_at(3, Some(t0), t0), (0.0, 1.0));
         assert_eq!(step_connector_progress_at(true, Some(t0), t0), 1.0);
         assert_eq!(step_connector_progress_at(false, Some(t0), t0), 0.0);
     }

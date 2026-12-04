@@ -1,10 +1,17 @@
 //! `TreeView`: virtualized hierarchical tree with expandable branches, 3-state checkboxes,
 //! case-insensitive search filtering, and full keyboard navigation.
 //!
-//! Renders visible rows through [`VirtualList`](crate::VirtualList) (default `28 px` row height),
-//! rotating `Icon::ChevronRight` (`0° → 90°` in `250 ms` on `ease::SIGNATURE`), subtle vertical
-//! indent guides, active selection in `theme.selected_fill()` / `theme.on_selected()`, and
-//! keyboard-only focus rings in `theme.focus_ring()`.
+//! Renders visible rows through [`VirtualList`](crate::VirtualList) (default `36 px` rows indented
+//! `20 px` a level, the web `2.25rem` / `1.25rem`, `tree-view.css:67-68`), rotating
+//! `Icon::ChevronRight` (`0° → 90°` in `300 ms` on `ease::SWATCH`, `tree-view.css:101`), subtle
+//! vertical indent guides, active selection on a `10 px` `theme.selected_fill()` pill that glides
+//! (`300 ms` `SWATCH`), and keyboard-only focus rings in `theme.focus_ring()`.
+//!
+//! Opening a branch grows it (`320 ms` `SIGNATURE`, opacity `.5 → 1`) while its first 14 rows slide
+//! in from `-6 px` (`300 ms` `power2.out`, `25 ms` apart, [`RowEnter::BRANCH_OPEN`]); closing folds
+//! it (`240 ms` `power2.in` to opacity 0), as `tree-view/engine.ts:315-341`. The rows stay
+//! virtualized, so the height change is drawn by clipping the branch rows and shifting the rows
+//! below it: rows that only enter the viewport because of the change appear when it ends.
 //!
 //! ```ignore
 //! TreeView::new("project-tree", &theme, nodes)
@@ -19,6 +26,7 @@
 //! ```
 
 use std::collections::HashSet;
+use std::f32::consts::FRAC_PI_2;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -33,18 +41,23 @@ use mk_icons::{FileIcon, Icon, file_icon, icon};
 use mk_theme::Theme;
 
 use crate::checkbox::Checkbox;
-use crate::disclosure::{DISCLOSURE_CHEVRON_DURATION, disclosure_chevron_radians_at};
 use crate::empty_state::EmptyState;
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
 use crate::list::VirtualList;
-use crate::motion::{self, DISABLED_OPACITY, Tween};
+use crate::motion::{self, DISABLED_OPACITY, RowEnter, Tween};
+use mk_theme::Radius;
 
+/// The selection pill glides in `300 ms` `SWATCH` (`tree-view/engine.ts:279`).
 const PILL_DURATION: Duration = Duration::from_millis(300);
-const BRANCH_ENTER_DURATION: Duration = Duration::from_millis(240);
-const BRANCH_ENTER_STAGGER: Duration = Duration::from_millis(25);
-const BRANCH_ENTER_MAX_STAGGER_INDEX: usize = 14;
-const BRANCH_ENTER_OFFSET_PX: f32 = 10.0;
+/// The chevron turns in `300 ms` `SWATCH` (`tree-view.css:101`).
+pub(crate) const TREE_CHEVRON_DURATION: Duration = Duration::from_millis(300);
+/// An opening branch grows in `320 ms` `SIGNATURE` (`tree-view/engine.ts:324`).
+const BRANCH_GROW_DURATION: Duration = Duration::from_millis(320);
+/// A closing branch folds in `240 ms` `power2.in` (`tree-view/engine.ts:329-334`).
+const BRANCH_COLLAPSE_DURATION: Duration = Duration::from_millis(240);
+/// Row hover wash: `color-mix(text 5%)` (`tree-view.css:76`).
+pub(crate) const TREE_HOVER_ALPHA: f32 = 0.05;
 
 type ToggleFn = Rc<dyn Fn(SharedString, bool, &mut Window, &mut App) + 'static>;
 type SelectFn = Rc<dyn Fn(SharedString, &mut Window, &mut App) + 'static>;
@@ -474,8 +487,8 @@ impl TreeView {
             checkable: false,
             checked: HashSet::new(),
             query: SharedString::default(),
-            row_height: 28.0,
-            indent: 16.0,
+            row_height: 36.0,
+            indent: 20.0,
             mono: false,
             toggled_at: None,
             toggled_id: None,
@@ -529,7 +542,8 @@ impl TreeView {
         self
     }
 
-    /// Animates the chevron rotation of `node_id` starting at `at` (`250 ms` `SIGNATURE`).
+    /// Animates the toggle of `node_id` that happened at `at`: the chevron turns (`300 ms`
+    /// `SWATCH`) and the branch grows or folds (see the module docs).
     pub fn toggled_at(mut self, at: Option<Instant>, node_id: Option<SharedString>) -> Self {
         self.toggled_at = at;
         self.toggled_id = node_id;
@@ -601,23 +615,64 @@ impl TreeViewState {
     }
 }
 
-/// Computes `(offset_x_px, opacity)` for a staggered child row entering a newly expanded branch
-/// (`10 px -> 0` and `0 -> 1` in `240 ms` `ease::SIGNATURE`, `25 ms` between rows).
-pub(crate) fn branch_enter_pose_at(rel: usize, started: Instant, at: Instant) -> (f32, f32) {
-    if motion::reduced_motion() {
-        return (0.0, 1.0);
+/// Chevron angle (radians, `0` closed, `π/2` open) of a tree row toggled at `toggled_at`: it turns
+/// in [`TREE_CHEVRON_DURATION`] on `ease::SWATCH`, overshoot included (`tree-view.css:101`).
+pub(crate) fn tree_chevron_radians_at(open: bool, toggled_at: Option<Instant>, at: Instant) -> f32 {
+    let target = if open { 1.0 } else { 0.0 };
+    let Some(start) = toggled_at else {
+        return FRAC_PI_2 * target;
+    };
+    let p = motion::progress(start, TREE_CHEVRON_DURATION, at);
+    if p >= 1.0 {
+        return FRAC_PI_2 * target;
     }
-    let delay = BRANCH_ENTER_STAGGER * (rel.min(BRANCH_ENTER_MAX_STAGGER_INDEX) as u32);
-    let elapsed = at.saturating_duration_since(started);
-    if elapsed <= delay {
-        return (BRANCH_ENTER_OFFSET_PX, 0.0);
+    let e = motion::ease::SWATCH.solve(p);
+    let from = 1.0 - target;
+    FRAC_PI_2 * (from + (target - from) * e)
+}
+
+/// How a branch that was just toggled draws its height change, `at`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BranchMotion {
+    /// Visible height of the branch's rows (they are clipped below it), px.
+    pub visible: f32,
+    /// Vertical shift of every row below the branch, px (negative: up).
+    pub below_dy: f32,
+    /// Opacity of the branch's rows.
+    pub opacity: f32,
+    /// Whether the change still runs.
+    pub running: bool,
+}
+
+/// The height change of a branch of `group_h` px that was opened (`open`) or closed at `started`:
+/// opening grows `0 -> h` in `320 ms` `SIGNATURE` with opacity `.5 -> 1`; closing folds `h -> 0`
+/// in `240 ms` `power2.in` with opacity `1 -> 0` (`tree-view/engine.ts:324,329-334`). Reduced
+/// motion: the final state.
+pub(crate) fn branch_motion_at(
+    open: bool,
+    group_h: f32,
+    started: Instant,
+    at: Instant,
+) -> BranchMotion {
+    if open {
+        let p = motion::progress(started, BRANCH_GROW_DURATION, at);
+        let e = motion::ease::SIGNATURE.solve(p);
+        BranchMotion {
+            visible: (group_h * e).clamp(0.0, group_h),
+            below_dy: -group_h * (1.0 - e),
+            opacity: 0.5 + 0.5 * e.clamp(0.0, 1.0),
+            running: p < 1.0,
+        }
+    } else {
+        let p = motion::progress(started, BRANCH_COLLAPSE_DURATION, at);
+        let e = motion::gsap::POWER2_IN.solve(p);
+        BranchMotion {
+            visible: group_h * (1.0 - e),
+            below_dy: -group_h * e,
+            opacity: 1.0 - e,
+            running: p < 1.0,
+        }
     }
-    if elapsed >= delay + BRANCH_ENTER_DURATION {
-        return (0.0, 1.0);
-    }
-    let p = ((elapsed - delay).as_secs_f32() / BRANCH_ENTER_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-    let e = motion::ease::SIGNATURE.solve(p).clamp(0.0, 1.0);
-    (BRANCH_ENTER_OFFSET_PX * (1.0 - e), e)
 }
 
 impl RenderOnce for TreeView {
@@ -626,6 +681,7 @@ impl RenderOnce for TreeView {
         let t = self.theme;
         let c = t.colors;
         let ty = t.typography;
+        // The rows the keyboard works on: the tree as it is now.
         let rows = flatten_tree(
             &self.nodes,
             &self.expanded,
@@ -634,6 +690,7 @@ impl RenderOnce for TreeView {
             self.query.as_ref(),
         );
         let at = motion::now();
+        let reduced = motion::reduced_motion();
         let state_id = ElementId::NamedChild(
             Box::new(self.id.clone()),
             SharedString::new_static("tv-state"),
@@ -641,100 +698,137 @@ impl RenderOnce for TreeView {
         let state_entity =
             window.use_keyed_state(state_id, cx, |_, _| TreeViewState::new(self.row_height));
 
-        let max_branch_dur =
-            BRANCH_ENTER_STAGGER * (BRANCH_ENTER_MAX_STAGGER_INDEX as u32) + BRANCH_ENTER_DURATION;
-        let max_toggle_dur = max_branch_dur.max(DISCLOSURE_CHEVRON_DURATION);
+        let max_toggle_dur = RowEnter::BRANCH_OPEN
+            .total(RowEnter::BRANCH_OPEN.max_rows)
+            .max(TREE_CHEVRON_DURATION)
+            .max(BRANCH_GROW_DURATION)
+            .max(BRANCH_COLLAPSE_DURATION);
 
-        let selected_ix = self
-            .selected
-            .as_ref()
-            .and_then(|sel| rows.iter().position(|r| &r.id == sel));
-
-        let (
-            (eff_toggled_at, eff_toggled_id),
-            (pill_visible, pill_y_val, pill_h_val),
-            default_scroll,
-        ) = state_entity.update(cx, |st, _| {
-            let eff_toggle = if self.toggled_at.is_some() && self.toggled_id.is_some() {
+        let (eff_toggled_at, eff_toggled_id, eff_open) = state_entity.update(cx, |st, _| {
+            if let (Some(t0), Some(id)) = (self.toggled_at, self.toggled_id.clone()) {
                 st.interactive_toggle = None;
-                (self.toggled_at, self.toggled_id.clone())
+                let open = self.expanded.contains(&id);
+                (Some(t0), Some(id), open)
             } else if let Some((t0, id, open)) = st.interactive_toggle.clone()
                 && self.expanded.contains(&id) == open
                 && at.saturating_duration_since(t0) < max_toggle_dur
             {
-                (Some(t0), Some(id))
+                (Some(t0), Some(id), open)
             } else {
                 st.interactive_toggle = None;
-                (None, None)
-            };
-
-            match (selected_ix, &self.selected) {
-                (Some(ix), Some(sel_id)) => {
-                    let target_y = ix as f32 * self.row_height;
-                    let target_h = self.row_height;
-                    if !st.pill_visible {
-                        st.pill_y.set(target_y);
-                        st.pill_h.set(target_h);
-                        st.pill_visible = true;
-                        st.last_selected = Some(sel_id.clone());
-                    } else if st.last_selected.as_ref() != Some(sel_id) {
-                        st.pill_y
-                            .to_at(target_y, PILL_DURATION, motion::ease::SWATCH, at);
-                        st.pill_h
-                            .to_at(target_h, PILL_DURATION, motion::ease::SWATCH, at);
-                        st.last_selected = Some(sel_id.clone());
-                    } else {
-                        if st.pill_y.target() != target_y {
-                            st.pill_y.set(target_y);
-                        }
-                        if st.pill_h.target() != target_h {
-                            st.pill_h.set(target_h);
-                        }
-                    }
-                }
-                _ => {
-                    st.pill_visible = false;
-                    st.last_selected = None;
-                    st.pill_y.set(0.0);
-                    st.pill_h.set(self.row_height);
-                }
+                (None, None, false)
             }
-
-            let pill_out = if st.pill_visible {
-                (true, st.pill_y.tick(window), st.pill_h.tick(window))
-            } else {
-                (false, 0.0, self.row_height)
-            };
-
-            (eff_toggle, pill_out, st.scroll_handle.clone())
         });
 
-        let mut desc_ord: Vec<Option<usize>> = vec![None; rows.len()];
-        if let (Some(start), Some(tid)) = (eff_toggled_at, eff_toggled_id.as_ref())
-            && let Some(parent_ix) = rows.iter().position(|r| r.id == *tid && r.expanded)
-        {
-            let parent_depth = rows[parent_ix].depth;
-            let mut ord = 0usize;
-            for (ix, r) in rows.iter().enumerate().skip(parent_ix + 1) {
-                if r.depth > parent_depth {
-                    desc_ord[ix] = Some(ord);
-                    ord += 1;
-                } else {
-                    break;
-                }
+        // A branch that is folding keeps its rows on screen until the fold ends.
+        let closing = match (eff_toggled_at, &eff_toggled_id) {
+            (Some(t0), Some(id))
+                if !eff_open
+                    && !reduced
+                    && at.saturating_duration_since(t0) < BRANCH_COLLAPSE_DURATION =>
+            {
+                Some(id.clone())
             }
-            if ord > 0 && !motion::reduced_motion() {
-                let max_rel = (ord - 1).min(BRANCH_ENTER_MAX_STAGGER_INDEX) as u32;
-                let total_dur = BRANCH_ENTER_STAGGER * max_rel + BRANCH_ENTER_DURATION;
-                if at.saturating_duration_since(start) < total_dur {
+            _ => None,
+        };
+        let shown: Vec<FlatTreeRow> = match &closing {
+            Some(id) => {
+                let mut expanded = self.expanded.clone();
+                expanded.insert(id.clone());
+                flatten_tree(
+                    &self.nodes,
+                    &expanded,
+                    self.selected.as_ref().map(|s| s.as_ref()),
+                    &self.checked,
+                    self.query.as_ref(),
+                )
+            }
+            None => rows.clone(),
+        };
+
+        // The toggled branch's rows (`group`) and how its height change draws now.
+        let mut desc_ord: Vec<Option<usize>> = vec![None; shown.len()];
+        let mut group: Option<(Range<usize>, BranchMotion)> = None;
+        if let (Some(start), Some(tid)) = (eff_toggled_at, eff_toggled_id.as_ref())
+            && let Some(parent_ix) = shown.iter().position(|r| r.id == *tid && r.expanded)
+        {
+            let parent_depth = shown[parent_ix].depth;
+            let first = parent_ix + 1;
+            let mut end = first;
+            while end < shown.len() && shown[end].depth > parent_depth {
+                if eff_open {
+                    desc_ord[end] = Some(end - first);
+                }
+                end += 1;
+            }
+            if end > first && !reduced {
+                let group_h = (end - first) as f32 * self.row_height;
+                let bm = branch_motion_at(eff_open, group_h, start, at);
+                let entering = eff_open && RowEnter::BRANCH_OPEN.running_at(end - first, start, at);
+                if bm.running || entering {
                     motion::request_frame(window);
+                }
+                if bm.running {
+                    group = Some((first..end, bm));
                 }
             }
         }
 
+        let selected_ix = self
+            .selected
+            .as_ref()
+            .and_then(|sel| shown.iter().position(|r| &r.id == sel))
+            .filter(|ix| closing.is_none() || group.as_ref().is_none_or(|(g, _)| !g.contains(ix)));
+        // The pill rides with the rows below a branch that grows or folds.
+        let pill_dy = match (&group, selected_ix) {
+            (Some((g, bm)), Some(ix)) if ix >= g.end => bm.below_dy,
+            _ => 0.0,
+        };
+
+        let ((pill_visible, pill_y_val, pill_h_val), default_scroll) =
+            state_entity.update(cx, |st, _| {
+                match (selected_ix, &self.selected) {
+                    (Some(ix), Some(sel_id)) => {
+                        let target_y = ix as f32 * self.row_height;
+                        let target_h = self.row_height;
+                        if !st.pill_visible {
+                            st.pill_y.set(target_y);
+                            st.pill_h.set(target_h);
+                            st.pill_visible = true;
+                            st.last_selected = Some(sel_id.clone());
+                        } else if st.last_selected.as_ref() != Some(sel_id) {
+                            st.pill_y
+                                .to_at(target_y, PILL_DURATION, motion::ease::SWATCH, at);
+                            st.pill_h
+                                .to_at(target_h, PILL_DURATION, motion::ease::SWATCH, at);
+                            st.last_selected = Some(sel_id.clone());
+                        } else {
+                            if st.pill_y.target() != target_y {
+                                st.pill_y.set(target_y);
+                            }
+                            if st.pill_h.target() != target_h {
+                                st.pill_h.set(target_h);
+                            }
+                        }
+                    }
+                    _ => {
+                        st.pill_visible = false;
+                        st.last_selected = None;
+                        st.pill_y.set(0.0);
+                        st.pill_h.set(self.row_height);
+                    }
+                }
+
+                let pill_out = if st.pill_visible {
+                    (true, st.pill_y.tick(window), st.pill_h.tick(window))
+                } else {
+                    (false, 0.0, self.row_height)
+                };
+                (pill_out, st.scroll_handle.clone())
+            });
+
         let chevron_animating = eff_toggled_at.is_some_and(|start| {
-            !motion::reduced_motion()
-                && at.saturating_duration_since(start) < DISCLOSURE_CHEVRON_DURATION
+            !reduced && at.saturating_duration_since(start) < TREE_CHEVRON_DURATION
         });
         if chevron_animating {
             motion::request_frame(window);
@@ -747,6 +841,7 @@ impl RenderOnce for TreeView {
         };
 
         let key_rows = Rc::new(rows);
+        let shown = Rc::new(shown);
         let key_select = self.on_select.clone();
         let key_toggle = self.on_toggle.clone();
         let key_check = self.on_check.clone();
@@ -755,7 +850,7 @@ impl RenderOnce for TreeView {
         let active_scroll = self.scroll.unwrap_or(default_scroll);
         let state_for_key = state_entity.clone();
 
-        let body = if key_rows.is_empty() {
+        let body = if shown.is_empty() {
             div()
                 .flex_1()
                 .flex()
@@ -768,8 +863,9 @@ impl RenderOnce for TreeView {
                 )
                 .into_any_element()
         } else {
-            let rows_ref = key_rows.clone();
+            let rows_ref = shown;
             let desc_ord_ref = Rc::new(desc_ord);
+            let group_ref = group;
             let row_h = self.row_height;
             let indent = self.indent;
             let mono = self.mono;
@@ -795,7 +891,7 @@ impl RenderOnce for TreeView {
                         let is_disabled = row.disabled;
                         let fg = if is_selected { t.on_selected() } else { c.text };
                         let hover_bg = gpui::Rgba {
-                            a: motion::HOVER_LAYER,
+                            a: TREE_HOVER_ALPHA,
                             ..fg
                         };
 
@@ -805,7 +901,7 @@ impl RenderOnce for TreeView {
                         let is_toggled_row = eff_toggled_id
                             .as_ref()
                             .is_some_and(|tid| tid.as_ref() == row.id.as_ref());
-                        let angle = disclosure_chevron_radians_at(
+                        let angle = tree_chevron_radians_at(
                             row.expanded,
                             if is_toggled_row { eff_toggled_at } else { None },
                             at,
@@ -813,10 +909,15 @@ impl RenderOnce for TreeView {
 
                         let mut el = div()
                             .id(row_el_id)
+                            .debug_selector({
+                                let sel = format!("tv-row-{}", row.id);
+                                move || sel
+                            })
                             .w_full()
                             .h(px(row_h))
-                            .px(px(6.0))
-                            .rounded(px(6.0))
+                            .pl(px(4.0))
+                            .pr(px(8.0))
+                            .rounded(px(Radius::PILL))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -829,11 +930,31 @@ impl RenderOnce for TreeView {
                                 d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                             });
 
-                        if let (Some(rel), Some(start)) = (desc_ord_ref[ix], eff_toggled_at) {
-                            let (offset_x, opacity) = branch_enter_pose_at(rel, start, at);
-                            if offset_x.abs() > f32::EPSILON || opacity < 1.0 {
-                                el = el.relative().left(px(offset_x)).opacity(opacity);
+                        // Branch height change: rows inside are clipped and faded, rows
+                        // below shift with it; the opened rows also slide in.
+                        let mut clip_h: Option<f32> = None;
+                        let mut dy = 0.0_f32;
+                        let mut opacity = 1.0_f32;
+                        if let Some((g, bm)) = &group_ref {
+                            if g.contains(&ix) {
+                                let local = (ix - g.start) as f32 * row_h;
+                                clip_h = Some((bm.visible - local).clamp(0.0, row_h));
+                                opacity *= bm.opacity;
+                            } else if ix >= g.end {
+                                dy = bm.below_dy;
                             }
+                        }
+                        let mut dx = 0.0_f32;
+                        if let (Some(rel), Some(start)) = (desc_ord_ref[ix], eff_toggled_at) {
+                            let (offset_x, o) = RowEnter::BRANCH_OPEN.pose_at(rel, start, at);
+                            dx = offset_x;
+                            opacity *= o;
+                        }
+                        if dx.abs() > f32::EPSILON || dy.abs() > f32::EPSILON {
+                            el = el.relative().left(px(dx)).top(px(dy));
+                        }
+                        if opacity < 1.0 {
+                            el = el.opacity(opacity);
                         }
 
                         if row.depth > 0 {
@@ -862,12 +983,12 @@ impl RenderOnce for TreeView {
                                     "tv-chev-{ix}-{}",
                                     row.id
                                 ))))
-                                .size(px(18.0))
+                                .size(px(20.0))
                                 .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(4.0))
+                                .rounded(px(Radius::CHIP))
                                 .child(
                                     icon(Icon::ChevronRight, 12.0, c.muted).with_transformation(
                                         Transformation::rotate(radians(angle)),
@@ -887,7 +1008,7 @@ impl RenderOnce for TreeView {
                                 })
                                 .into_any_element()
                         } else {
-                            div().size(px(18.0)).flex_none().into_any_element()
+                            div().size(px(20.0)).flex_none().into_any_element()
                         };
                         el = el.child(chev_slot);
 
@@ -993,7 +1114,14 @@ impl RenderOnce for TreeView {
                             });
                         }
 
-                        el.into_any_element()
+                        match clip_h {
+                            Some(h) => div()
+                                .w_full()
+                                .h(px(row_h))
+                                .child(div().w_full().h(px(h)).overflow_hidden().child(el))
+                                .into_any_element(),
+                            None => el.into_any_element(),
+                        }
                     })
                     .collect()
             })
@@ -1010,22 +1138,29 @@ impl RenderOnce for TreeView {
                         return;
                     }
                     let scroll_y = f32::from(scroll_for_pill.0.borrow().base_handle.offset().y);
-                    let y = bounds.origin.y + px(pill_y_val + scroll_y);
+                    let y = bounds.origin.y + px(pill_y_val + pill_dy + scroll_y);
                     let pill_bounds = Bounds::new(
                         point(bounds.origin.x, y),
                         size(bounds.size.width, px(pill_h_val)),
                     );
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        window.paint_quad(fill(pill_bounds, pill_fill).corner_radii(px(6.0)));
+                        window.paint_quad(
+                            fill(pill_bounds, pill_fill).corner_radii(px(Radius::PILL)),
+                        );
                     });
                 },
             )
             .absolute()
             .inset_0();
 
+            // A flex column so the list gets the box's height as a flex item: with a plain block
+            // box its `size_full()` resolved against an indefinite height and came out 0 px, so
+            // no row was ever built (only the pill, an absolute layer, showed).
             div()
                 .relative()
                 .flex_1()
+                .flex()
+                .flex_col()
                 .w_full()
                 .min_h_0()
                 .overflow_hidden()
@@ -1037,7 +1172,7 @@ impl RenderOnce for TreeView {
         let container = layout_probe::mark(
             self.base
                 .id(self.id.clone())
-                .rounded(px(10.0))
+                .rounded(px(Radius::PILL))
                 .bg(c.surface_1)
                 .p(px(4.0))
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
@@ -1341,7 +1476,8 @@ mod tests {
         press(vcx, "tab right");
         assert!(log.borrow().iter().any(|e| e == "toggle:crates:true"));
 
-        advance(Duration::from_millis(300));
+        // The branch grows for 320 ms and its rows enter 25 ms apart in 300 ms each.
+        advance(Duration::from_millis(400));
         assert_idle(vcx);
 
         press(vcx, "down");
@@ -1376,6 +1512,106 @@ mod tests {
         assert!(bad.is_empty(), "layout issues: {bad:?}");
     }
 
+    struct NarrowTreeHost;
+
+    impl gpui::Render for NarrowTreeHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::dark();
+            let mut expanded = HashSet::new();
+            expanded.insert(SharedString::from("crates"));
+            // Like the FileExplorer side panel: a narrow column (clamp(136px, 30%, 208px)) whose
+            // tree fills the remaining height.
+            div().size_full().flex().flex_row().child(
+                div().w(px(160.0)).h_full().flex().flex_col().child(
+                    TreeView::new("tv-narrow", &theme, sample_tree())
+                        .expanded(expanded)
+                        .selected(Some(SharedString::from("crates")))
+                        .flex_1()
+                        .min_h_0(),
+                ),
+            )
+        }
+    }
+
+    /// The FileExplorer side panel: a fixed-height flex row, a 160 px block column with
+    /// `h_full()`, and the tree with `h_full().w_full()` inside it.
+    struct SidePanelTreeHost;
+
+    impl gpui::Render for SidePanelTreeHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::dark();
+            let mut expanded = HashSet::new();
+            expanded.insert(SharedString::from("crates"));
+            div().w(px(600.0)).h(px(320.0)).flex().flex_col().child(
+                div().flex_1().min_h_0().flex().flex_row().child(
+                    div().w(px(160.0)).flex_none().h_full().min_h_0().child(
+                        TreeView::new("tv-side", &theme, sample_tree())
+                            .expanded(expanded)
+                            .selected(Some(SharedString::from("crates")))
+                            .h_full()
+                            .w_full(),
+                    ),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn rows_paint_in_a_side_panel_with_percentage_height(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (_, vcx) = open_window(cx, |_, _| SidePanelTreeHost);
+        render_frame(vcx);
+        let row = crate::testing::bounds_of(vcx, "tv-row-crates")
+            .expect("the first row must be painted in the side panel");
+        assert!((f32::from(row.size.height) - 36.0).abs() < 0.5, "{row:?}");
+    }
+
+    struct ExplorerHost;
+
+    impl gpui::Render for ExplorerHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::file_explorer::{FileEntry, FileExplorer};
+            let theme = Theme::dark();
+            let entries = vec![
+                FileEntry::dir("docs", "Documentos")
+                    .children(vec![FileEntry::file("docs/cv.pdf", "cv.pdf")]),
+                FileEntry::dir("src", "src"),
+            ];
+            div().size_full().p(px(12.0)).child(
+                FileExplorer::new("fe-probe", &theme, entries)
+                    .h(px(340.0))
+                    .root_label("Mi unidad"),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn rows_paint_in_the_file_explorer_side_panel(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (_, vcx) = open_window(cx, |_, _| ExplorerHost);
+        vcx.simulate_resize(gpui::size(px(1280.0), px(820.0)));
+        vcx.run_until_parked();
+        let root = crate::testing::bounds_of(vcx, "tv-row-")
+            .expect("the side tree must paint its root row");
+        assert!((f32::from(root.size.height) - 36.0).abs() < 0.5, "{root:?}");
+        assert!(crate::testing::bounds_of(vcx, "tv-row-docs").is_some());
+    }
+
+    #[gpui::test]
+    fn rows_paint_in_a_narrow_flex_column(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (_, vcx) = open_window(cx, |_, _| NarrowTreeHost);
+        render_frame(vcx);
+        let row =
+            crate::testing::bounds_of(vcx, "tv-row-crates").expect("the first row must be painted");
+        assert!((f32::from(row.size.height) - 36.0).abs() < 0.5, "{row:?}");
+        assert!(f32::from(row.size.width) > 100.0, "{row:?}");
+        assert!(crate::testing::bounds_of(vcx, "tv-row-crates/mk_ui").is_some());
+    }
+
     #[test]
     fn highlight_match_ranges_ignores_case_and_accents() {
         assert_eq!(highlight_match_ranges("Canción", "cancion"), vec![0..8]);
@@ -1396,26 +1632,47 @@ mod tests {
     }
 
     #[test]
-    fn branch_enter_pose_staggers_and_respects_reduced_motion() {
+    fn branch_grows_and_folds_with_the_web_timings_and_chevron_swings() {
         let _clock = freeze_clock();
         let _r = reduced_motion_override(false);
         let t0 = motion::now();
 
-        assert_eq!(branch_enter_pose_at(0, t0, t0), (10.0, 0.0));
+        // Opening: from 0 px (rows below pulled up by the whole branch) to its height in 320 ms.
+        let start = branch_motion_at(true, 72.0, t0, t0);
         assert_eq!(
-            branch_enter_pose_at(1, t0, t0 + Duration::from_millis(25)),
-            (10.0, 0.0)
+            (start.visible, start.below_dy, start.opacity),
+            (0.0, -72.0, 0.5)
         );
-        let (x_mid, op_mid) = branch_enter_pose_at(1, t0, t0 + Duration::from_millis(145));
-        assert!(x_mid > 0.0 && x_mid < 10.0);
-        assert!(op_mid > 0.0 && op_mid < 1.0);
+        assert!(start.running);
+        let done = branch_motion_at(true, 72.0, t0, t0 + Duration::from_millis(320));
         assert_eq!(
-            branch_enter_pose_at(1, t0, t0 + Duration::from_millis(265)),
-            (0.0, 1.0)
+            (done.visible, done.below_dy, done.opacity),
+            (72.0, 0.0, 1.0)
         );
+        assert!(!done.running);
+
+        // Closing: `power2.in` keeps most of the height early and folds it at the end (240 ms).
+        let early = branch_motion_at(false, 72.0, t0, t0 + Duration::from_millis(60));
+        assert!(early.visible > 60.0 && early.opacity > 0.9, "{early:?}");
+        let end = branch_motion_at(false, 72.0, t0, t0 + Duration::from_millis(240));
+        assert_eq!((end.visible, end.below_dy, end.opacity), (0.0, -72.0, 0.0));
+        assert!(!end.running);
+
+        // The chevron overshoots 90° on `SWATCH` and lands on it at 300 ms.
+        let peak = (0..=30)
+            .map(|i| tree_chevron_radians_at(true, Some(t0), t0 + Duration::from_millis(i * 10)))
+            .fold(f32::MIN, f32::max);
+        assert!(peak > FRAC_PI_2);
+        assert_eq!(
+            tree_chevron_radians_at(true, Some(t0), t0 + TREE_CHEVRON_DURATION),
+            FRAC_PI_2
+        );
+        assert_eq!(tree_chevron_radians_at(false, Some(t0), t0), FRAC_PI_2);
 
         let _r2 = reduced_motion_override(true);
-        assert_eq!(branch_enter_pose_at(0, t0, t0), (0.0, 1.0));
+        let reduced = branch_motion_at(false, 72.0, t0, t0);
+        assert!(!reduced.running && reduced.visible == 0.0);
+        assert_eq!(tree_chevron_radians_at(true, Some(t0), t0), FRAC_PI_2);
     }
 
     #[gpui::test]
@@ -1485,12 +1742,16 @@ mod tests {
         });
         assert_idle(vcx);
 
-        // Expand `crates/mk_ui` (has 2 children: 25 ms stagger + 240 ms duration = 265 ms).
+        // Expand `crates/mk_ui` (2 children: 25 ms stagger + 300 ms = 325 ms; growth 320 ms).
         let probe = FrameProbe::start();
         press(vcx, "tab right");
         assert!(probe.requested() > 0, "branch expand must request frames");
 
-        advance(Duration::from_millis(270));
+        advance(Duration::from_millis(320));
+        let still = FrameProbe::start();
+        render_frame(vcx);
+        assert!(still.requested() > 0, "second row still entering at 320 ms");
+        advance(Duration::from_millis(10));
         assert_idle(vcx);
 
         // Set a search query to exercise StyledText::with_highlights + layout_audit.

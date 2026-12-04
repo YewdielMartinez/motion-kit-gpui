@@ -1,32 +1,61 @@
-//! Bounded page selector (`Pagination`) with `30×30 px` rounded buttons, ellipsis compression,
-//! optional edge (first/last) and compact (`"3 / 12"`) modes, `press_squash`, and full keyboard
-//! navigation (`Tab`, `Enter`/`Space`, `ArrowLeft`/`ArrowRight`/`Home`/`End`).
+//! Bounded page selector (`Pagination`) with `40 px` round buttons on `surface_2`
+//! (`pagination.css:5`), ellipsis compression, optional edge (first/last) and compact (`"3 / 12"`)
+//! modes, `press_squash`, and full keyboard navigation (`Tab`, `Enter`/`Space`,
+//! `ArrowLeft`/`ArrowRight`/`Home`/`End`).
+//!
+//! Motion (`pagination/engine.ts:86-96`): the selection pill glides in `400 ms` `SWATCH`; new
+//! numbers pop `0.6 -> 1` in `300 ms` `POP` (opacity on `e²` in place of the web blur); the arrows
+//! lean `4 px` the way they go and settle (`450 ms` `CLICK`). Not yet: the web also slides the
+//! numbers that stay to their new place (`350 ms` `SWATCH`) when the window moves; wrapping the
+//! row in the FLIP `reflow_container` broke the pill's measurement, so it is pending.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, IntoElement, KeyDownEvent, ParentElement,
-    RenderOnce, Rgba, SharedString, Size, Stateful, Styled, Window, canvas, div, prelude::*, px,
-    size,
+    RenderOnce, Rgba, SharedString, Stateful, Styled, Window, div, prelude::*, px,
 };
 use mk_icons::{Icon, Rotation, icon_rotated};
-use mk_theme::{Theme, motion::ease};
+use mk_theme::{Radius, Theme, motion::ease};
 
 use crate::button::{finalize_button, is_squashing, press_state};
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
-use crate::motion::{self, Enter, IndicatorMotion, Interaction, SlideIndicator, Stagger};
+use crate::motion::{self, IndicatorMotion, Interaction, SlideIndicator};
 
 type ChangeFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
 type ActivateFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
-const BTN_SIZE: f32 = 30.0;
-const BTN_RADIUS: f32 = 8.0;
+/// Buttons: `min-width` / `height` `2.5rem` (`pagination.css:5`).
+const BTN_SIZE: f32 = 40.0;
+const BTN_RADIUS: f32 = Radius::FULL;
 const ICON_SIZE: f32 = 14.0;
 const ARROW_NUDGE_PX: f32 = 4.0;
 const ARROW_NUDGE_DUR: Duration = Duration::from_millis(450);
+/// The pill under the current page: `400 ms` `SWATCH` (`pagination/engine.ts:96`).
+const PILL_MOTION: IndicatorMotion = IndicatorMotion::Tween {
+    duration: Duration::from_millis(400),
+    ease: ease::SWATCH,
+};
+/// New page numbers pop `0.6 -> 1` in `300 ms` `POP` (`pagination/engine.ts:89`).
+const POP_DURATION: Duration = Duration::from_millis(300);
+const POP_FROM_SCALE: f32 = 0.6;
+
+/// `(scale, opacity)` of a page number that popped in at `started`, at `at`: `0.6 -> 1` on `POP`
+/// (overshoot included), opacity on `e²` (the web fades out of a 4 px blur).
+fn pop_pose_at(started: Option<Instant>, at: Instant) -> (f32, f32) {
+    let Some(t0) = started else {
+        return (1.0, 1.0);
+    };
+    let p = motion::progress(t0, POP_DURATION, at);
+    if p >= 1.0 {
+        return (1.0, 1.0);
+    }
+    let e = ease::POP.solve(p);
+    let o = e.clamp(0.0, 1.0);
+    (POP_FROM_SCALE + (1.0 - POP_FROM_SCALE) * e, o * o)
+}
 
 struct PaginationAnimState {
     pill: SlideIndicator,
@@ -34,7 +63,6 @@ struct PaginationAnimState {
     prev_pages: Vec<usize>,
     pop_pages: Vec<usize>,
     pop_at: Option<Instant>,
-    page_sizes: HashMap<usize, Size<gpui::Pixels>>,
     nudge_first_at: Option<Instant>,
     nudge_prev_at: Option<Instant>,
     nudge_next_at: Option<Instant>,
@@ -44,12 +72,11 @@ struct PaginationAnimState {
 impl Default for PaginationAnimState {
     fn default() -> Self {
         Self {
-            pill: SlideIndicator::with_motion(IndicatorMotion::SWATCH),
+            pill: SlideIndicator::with_motion(PILL_MOTION),
             mounted: false,
             prev_pages: Vec::new(),
             pop_pages: Vec::new(),
             pop_at: None,
-            page_sizes: HashMap::new(),
             nudge_first_at: None,
             nudge_prev_at: None,
             nudge_next_at: None,
@@ -255,6 +282,7 @@ fn pg_button(
     btn_id: ElementId,
     content: AnyElement,
     square: bool,
+    scale: f32,
     bg: Rgba,
     fg: Rgba,
     parent_disabled: bool,
@@ -280,10 +308,11 @@ fn pg_button(
         .flex_none()
         .when(squashing.is_some(), |d| d.size_full())
         .when(squashing.is_none(), |d| {
+            let side = px(BTN_SIZE * scale);
             if square {
-                d.size(px(BTN_SIZE))
+                d.size(side)
             } else {
-                d.min_w(px(BTN_SIZE)).h(px(BTN_SIZE)).px(px(6.0))
+                d.min_w(side).h(side).px(px(6.0 * scale))
             }
         })
         .rounded(px(BTN_RADIUS))
@@ -365,7 +394,7 @@ impl RenderOnce for Pagination {
         let anim_entity =
             window.use_keyed_state(anim_key, cx, |_, _| PaginationAnimState::default());
 
-        let (pill, pop_pages, pop_at, page_sizes, dx_first, dx_prev, dx_next, dx_last) =
+        let (pill, pop_pages, pop_at, dx_first, dx_prev, dx_next, dx_last) =
             anim_entity.update(cx, |st, _| {
                 if self.compact {
                     st.pill.select(None);
@@ -394,7 +423,7 @@ impl RenderOnce for Pagination {
 
                     if let Some(t0) = st.pop_at
                         && (motion::reduced_motion()
-                            || at.saturating_duration_since(t0) >= Enter::Pop.duration())
+                            || at.saturating_duration_since(t0) >= POP_DURATION)
                     {
                         st.pop_at = None;
                         st.pop_pages.clear();
@@ -426,7 +455,6 @@ impl RenderOnce for Pagination {
                     st.pill.clone(),
                     st.pop_pages.clone(),
                     st.pop_at,
-                    st.page_sizes.clone(),
                     dx_first,
                     dx_prev,
                     dx_next,
@@ -450,6 +478,7 @@ impl RenderOnce for Pagination {
                 child_id(&id, "first"),
                 icon_rotated(Icon::ToTop, Rotation::Deg270, ICON_SIZE, c.text).into_any_element(),
                 true,
+                1.0,
                 c.surface_2,
                 c.text,
                 self.disabled,
@@ -473,6 +502,7 @@ impl RenderOnce for Pagination {
             icon_rotated(Icon::ChevronRight, Rotation::Deg180, ICON_SIZE, c.text)
                 .into_any_element(),
             true,
+            1.0,
             c.surface_2,
             c.text,
             self.disabled,
@@ -507,7 +537,6 @@ impl RenderOnce for Pagination {
         } else {
             let mut page_slot_ix = 0usize;
             let mut page_slots_els: Vec<AnyElement> = Vec::with_capacity(slots.len());
-            let pop_timing = Stagger::new(Enter::Pop.duration(), Duration::ZERO, Duration::ZERO);
 
             for slot in slots {
                 match slot {
@@ -522,8 +551,18 @@ impl RenderOnce for Pagination {
                             c.surface_2
                         };
                         let fg = if active { selected_fg } else { c.text };
+                        let is_popping =
+                            pop_at.is_some() && !motion::reduced_motion() && pop_pages.contains(&n);
+                        let (scale, pop_opacity) = if is_popping {
+                            pop_pose_at(pop_at, at)
+                        } else {
+                            (1.0, 1.0)
+                        };
+                        if scale != 1.0 || pop_opacity < 1.0 {
+                            motion::request_frame(window);
+                        }
                         let label = div()
-                            .text_size(px(ty.ui_size_sm))
+                            .text_size(px(ty.ui_size_sm * scale.max(0.1)))
                             .font_weight(FontWeight::MEDIUM)
                             .whitespace_nowrap()
                             .child(n.to_string())
@@ -532,6 +571,7 @@ impl RenderOnce for Pagination {
                             page_button_id(&id, n),
                             label,
                             false,
+                            scale,
                             bg,
                             fg,
                             self.disabled,
@@ -545,58 +585,43 @@ impl RenderOnce for Pagination {
                             cx,
                         );
 
-                        let is_popping =
-                            pop_at.is_some() && !motion::reduced_motion() && pop_pages.contains(&n);
+                        // A popping number keeps its full-size slot (a transform in the web).
                         let btn_el = if is_popping {
-                            let sz = page_sizes
-                                .get(&n)
-                                .copied()
-                                .unwrap_or_else(|| size(px(BTN_SIZE), px(BTN_SIZE)));
-                            motion::enter_with(btn, Enter::Pop, Some(sz), 0, pop_timing, pop_at)
+                            div()
+                                .flex_none()
+                                .min_w(px(BTN_SIZE))
+                                .h(px(BTN_SIZE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(pop_opacity)
+                                .child(btn)
                                 .into_any_element()
                         } else {
                             btn
                         };
 
-                        let anim_meas = anim_entity.clone();
                         let slot_el = div()
                             .relative()
                             .flex_none()
                             .child(pill.item(page_slot_ix))
-                            .child(
-                                canvas(
-                                    move |bounds, _, cx| {
-                                        anim_meas.update(cx, |st, _| {
-                                            st.page_sizes.insert(n, bounds.size);
-                                        });
-                                    },
-                                    |_, (), _, _| {},
-                                )
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full(),
-                            )
-                            .child(btn_el)
-                            .into_any_element();
-                        page_slots_els.push(slot_el);
+                            .child(btn_el);
+                        page_slots_els.push(slot_el.into_any_element());
                         page_slot_ix += 1;
                     }
                     PageSlot::Ellipsis => {
-                        page_slots_els.push(
-                            div()
-                                .min_w(px(20.0))
-                                .h(px(BTN_SIZE))
-                                .px(px(2.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(ty.ui_size_sm))
-                                .text_color(c.muted)
-                                .whitespace_nowrap()
-                                .child("…")
-                                .into_any_element(),
-                        );
+                        let gap = div()
+                            .min_w(px(20.0))
+                            .h(px(BTN_SIZE))
+                            .px(px(2.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(ty.ui_size_sm))
+                            .text_color(c.muted)
+                            .whitespace_nowrap()
+                            .child("…");
+                        page_slots_els.push(gap.into_any_element());
                     }
                 }
             }
@@ -605,10 +630,10 @@ impl RenderOnce for Pagination {
                 .relative()
                 .flex()
                 .flex_row()
-                .flex_wrap()
                 .items_center()
                 .gap(px(4.0))
-                .child(pill.layer(selected_bg, px(BTN_RADIUS)))
+                // A painted quad does not clamp its radius like a styled div: half the height.
+                .child(pill.layer(selected_bg, px(BTN_SIZE / 2.0)))
                 .children(page_slots_els)
                 .into_any_element();
             children.push(pages_row);
@@ -619,6 +644,7 @@ impl RenderOnce for Pagination {
             child_id(&id, "next"),
             icon_rotated(Icon::ChevronRight, Rotation::None, ICON_SIZE, c.text).into_any_element(),
             true,
+            1.0,
             c.surface_2,
             c.text,
             self.disabled,
@@ -641,6 +667,7 @@ impl RenderOnce for Pagination {
                 child_id(&id, "last"),
                 icon_rotated(Icon::ToTop, Rotation::Deg90, ICON_SIZE, c.text).into_any_element(),
                 true,
+                1.0,
                 c.surface_2,
                 c.text,
                 self.disabled,
@@ -733,6 +760,26 @@ mod tests {
                 PageSlot::Ellipsis => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn new_numbers_pop_from_0_6_on_pop_in_300ms() {
+        let _r = crate::motion::testing::reduced_motion_override(false);
+        let t0 = motion::now();
+        assert_eq!(pop_pose_at(None, t0), (1.0, 1.0));
+        assert_eq!(pop_pose_at(Some(t0), t0), (0.6, 0.0));
+        let peak = (0..=30)
+            .map(|i| pop_pose_at(Some(t0), t0 + Duration::from_millis(i * 10)).0)
+            .fold(f32::MIN, f32::max);
+        assert!(peak > 1.0, "POP overshoots");
+        assert_eq!(pop_pose_at(Some(t0), t0 + POP_DURATION), (1.0, 1.0));
+        assert_eq!(
+            PILL_MOTION,
+            IndicatorMotion::Tween {
+                duration: Duration::from_millis(400),
+                ease: ease::SWATCH
+            }
+        );
     }
 
     #[test]
@@ -861,8 +908,8 @@ mod tests {
         assert_idle(vcx);
 
         let b1 = bounds_of(vcx, "pg-main-1").expect("page 1 bounds");
-        assert!((f32::from(b1.size.width) - 30.0).abs() < 0.5);
-        assert!((f32::from(b1.size.height) - 30.0).abs() < 0.5);
+        assert!((f32::from(b1.size.width) - 40.0).abs() < 0.5);
+        assert!((f32::from(b1.size.height) - 40.0).abs() < 0.5);
 
         // At page 1, prev and first are inert.
         click_id(vcx, "pg-main-prev");

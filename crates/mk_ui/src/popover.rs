@@ -2,16 +2,17 @@
 //!
 //! It morphs out of the trigger that opens it (via [`motion::Morph`](crate::motion::Morph) and
 //! [`positioner`](crate::positioner)), flips and clamps inside the viewport, and costs nothing at
-//! rest: the 320 ms open / 240 ms close morph asks for frames only while moving, after which the
-//! window is idle again (`0` frames at rest). With reduced motion (see
-//! [`crate::set_reduced_motion`]) it opens and closes instantaneously.
+//! rest: the morph asks for frames only while moving (`0` frames at rest). With reduced motion
+//! (see [`crate::set_reduced_motion`]) it opens and closes instantaneously.
 //!
-//! # Parity with web `@yewdiel21/motion-kit`
+//! # Parity with web (`components/popover`)
 //!
-//! - Uses `Radius::MD` (`16` px), `surface_2`, `1` px `outline_soft` border, and
-//!   [`elevation::shadow`](crate::elevation::shadow).
-//! - Open / close morph durations are `320` ms / `240` ms (tuned for responsive desktop
-//!   interactions vs web's `450` ms `SIGNATURE` / `350` ms menu timing).
+//! - `popover.css`: 20 px corners on `surface_1`, no border, shadow `0 16 48 -12 / .35`,
+//!   16 px padding, 12 px between children, 224–352 px wide, 8 px from the trigger.
+//! - The web popover is an anchored dialog: it grows out of its trigger in 700 ms and folds back in
+//!   500 ms (`morphOpen` / `morphClose`); its children enter with `flowInMenu` (last first,
+//!   350 ms, 40 ms apart, after 100 ms). GPUI cannot scale arbitrary children, so their opacity
+//!   (`e²`) carries the 90 % -> 1 growth and the blur.
 //! - Narrow windows (`< 720` px) with `.sheet_when_narrow(true)` open as a bottom sheet with
 //!   `scrim` backdrop and `ease::SHEET` slide-up.
 //!
@@ -29,26 +30,34 @@
 //! When `open` flips back to `false` and focus is inside the panel, focus is restored to the
 //! element that held focus before opening.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use gpui::size;
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, BoxShadow, ContentMask, Context, Corners, DispatchPhase,
     Display, Edges, Element, ElementId, FocusHandle, GlobalElementId, HitboxBehavior,
-    InspectorElementId, IntoElement, LayoutId, Modifiers, MouseDownEvent, ParentElement, Pixels,
-    Point, Position, RenderOnce, Rgba, SharedString, Size, Style, Subscription, Window, actions,
-    canvas, deferred, div, point, prelude::*, px, size,
+    InspectorElementId, IntoElement, LayoutId, MouseDownEvent, ParentElement, Pixels, Point,
+    Position, RenderOnce, Rgba, SharedString, Size, Style, Window, actions, canvas, deferred, div,
+    point, prelude::*, px,
 };
 use mk_theme::{Radius, Theme, motion::ease};
 
-use crate::motion::{
-    Enter, Morph, MorphFrame, Stagger, Tween, elevation, enter_pose, now, reduced_motion,
-    request_frame,
-};
+use crate::motion::{Morph, Tween, now, request_frame};
+use crate::overlay::entrance;
+use crate::overlay::esc_watch::watch_escape;
+use crate::overlay::focus_restore::restore_focus;
+#[cfg(test)]
+use crate::overlay::morph_surface::MorphProbe;
+use crate::overlay::morph_surface::{AnchoredMorph, SurfaceLook};
+use crate::overlay::shadow;
 #[cfg(test)]
 use crate::positioner::ResolvedPosition;
-use crate::positioner::{Align, PositionRequest, Side, resolve_position};
+use crate::positioner::{Align, Side};
 
 actions!(
     mk_popover,
@@ -135,7 +144,7 @@ impl Popover {
             open: false,
             placement: Placement::default(),
             width: None,
-            padding: 8.0,
+            padding: PADDING,
             sheet_when_narrow: false,
             esc_interceptor: true,
             on_dismiss: None,
@@ -165,7 +174,7 @@ impl Popover {
         self
     }
 
-    /// Inner padding in px (default 8).
+    /// Inner padding in px (default 16, `popover.css`).
     pub fn padding(mut self, padding: f32) -> Self {
         self.padding = padding;
         self
@@ -198,37 +207,20 @@ impl ParentElement for Popover {
     }
 }
 
-/// Esc interceptor of an open popover. Dropped (and the subscription with it) as soon as a frame
-/// is rendered without the popover being open.
-struct EscWatch {
-    dismiss: Rc<RefCell<Option<DismissFn>>>,
-    _sub: Subscription,
-}
-
-impl EscWatch {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let dismiss: Rc<RefCell<Option<DismissFn>>> = Rc::new(RefCell::new(None));
-        let handler = dismiss.clone();
-        let sub = cx.intercept_keystrokes(move |ev, window, cx| {
-            if ev.keystroke.key == "escape" && ev.keystroke.modifiers == Modifiers::default() {
-                let f = handler.borrow().clone();
-                if let Some(f) = f {
-                    f(window, cx);
-                    // The terminal must not also receive this Esc.
-                    cx.stop_propagation();
-                }
-            }
-        });
-        Self { dismiss, _sub: sub }
-    }
-}
-
-/// Distance between the trigger and the panel.
-const GAP: f32 = 6.0;
-/// Viewport margin for positioner clamping.
+/// Distance between the trigger and the panel (`motion/anchor.ts` `GAP`).
+const GAP: f32 = 8.0;
+/// Viewport margin for positioner clamping (`EDGE`).
 const MARGIN: f32 = 8.0;
-const OPEN_DURATION: Duration = Duration::from_millis(320);
-const CLOSE_DURATION: Duration = Duration::from_millis(240);
+/// The web popover is an anchored dialog: `morphOpen` / `morphClose` at their defaults.
+const OPEN_DURATION: Duration = crate::motion::DIALOG_OPEN_DURATION;
+const CLOSE_DURATION: Duration = crate::motion::DIALOG_CLOSE_DURATION;
+/// `popover.css`: 20 px corners on `surface_1`, 1 rem padding, 0.75 rem between children,
+/// `min(14rem)` to `min(22rem)` wide.
+const RADIUS: f32 = 20.0;
+const PADDING: f32 = 16.0;
+const CHILD_GAP: f32 = 12.0;
+const MIN_WIDTH: f32 = 224.0;
+const MAX_WIDTH: f32 = 352.0;
 
 struct PopoverState {
     morph: Morph,
@@ -263,232 +255,6 @@ impl PopoverState {
             #[cfg(test)]
             last_resolved: Rc::new(Cell::new(None)),
         }
-    }
-}
-
-struct MorphPanelPrepaint {
-    panel_rect: Bounds<Pixels>,
-    hit_bounds: Bounds<Pixels>,
-    surface_alpha: f32,
-    shadow_alpha: f32,
-}
-
-struct MorphPanelElement {
-    inner: AnyElement,
-    morph: Morph,
-    open: bool,
-    preferred_side: Side,
-    align: Align,
-    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    panel_size: Rc<Cell<Option<Size<Pixels>>>>,
-    bg: Rgba,
-    border_color: Rgba,
-    shadows: Vec<BoxShadow>,
-    on_dismiss: Option<DismissFn>,
-    #[cfg(test)]
-    last_panel_rect: Rc<Cell<Option<Bounds<Pixels>>>>,
-    #[cfg(test)]
-    last_resolved: Rc<Cell<Option<ResolvedPosition>>>,
-}
-
-impl Element for MorphPanelElement {
-    type RequestLayoutState = LayoutId;
-    type PrepaintState = MorphPanelPrepaint;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let inner_layout_id = self.inner.request_layout(window, cx);
-        let style = Style {
-            position: Position::Absolute,
-            display: Display::Flex,
-            ..Style::default()
-        };
-        let layout_id = window.request_layout(style, [inner_layout_id], cx);
-        (layout_id, inner_layout_id)
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        inner_layout_id: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let measured_size = window.layout_bounds(*inner_layout_id).size;
-        let popup_size = if self.open {
-            self.panel_size.set(Some(measured_size));
-            measured_size
-        } else {
-            self.panel_size.get().unwrap_or(measured_size)
-        };
-
-        let trigger = self.trigger_bounds.get();
-        let anchor = trigger.unwrap_or_else(|| Bounds::new(bounds.origin, size(px(0.0), px(0.0))));
-        let viewport = Bounds {
-            origin: Point::default(),
-            size: window.viewport_size(),
-        };
-        let client_inset = window.client_inset().unwrap_or(px(0.0));
-        let req = PositionRequest::new(anchor, popup_size, viewport)
-            .preferred_side(self.preferred_side)
-            .align(self.align)
-            .offset(px(GAP))
-            .margin(px(MARGIN))
-            .flip(true)
-            .clamp(true)
-            .frame_insets(Edges::all(client_inset));
-        let resolved = resolve_position(&req);
-        let final_bounds = resolved.bounds(popup_size);
-
-        let frame = self
-            .morph
-            .tick(window, trigger, final_bounds)
-            .unwrap_or(MorphFrame {
-                rect: final_bounds,
-                progress: 1.0,
-                content_opacity: 1.0,
-            });
-
-        let panel_rect = Bounds::new(
-            point(frame.rect.origin.x.round(), frame.rect.origin.y.round()),
-            size(
-                frame.rect.size.width.round(),
-                frame.rect.size.height.round(),
-            ),
-        );
-
-        #[cfg(test)]
-        {
-            self.last_panel_rect.set(Some(panel_rect));
-            self.last_resolved.set(Some(resolved));
-        }
-
-        let hit_bounds = panel_rect.union(&Bounds::new(panel_rect.origin, popup_size));
-        if self.open {
-            window.insert_hitbox(panel_rect, HitboxBehavior::BlockMouse);
-        }
-
-        let delta = panel_rect.origin - bounds.origin;
-        let delta = point(delta.x.round(), delta.y.round());
-
-        if self.open {
-            window.with_element_offset(delta, |window| {
-                self.inner.prepaint(window, cx);
-            });
-        } else {
-            // While closing, prevent hitboxes inside the shrinking panel from catching clicks.
-            window.with_content_mask(
-                Some(ContentMask {
-                    bounds: Bounds::default(),
-                }),
-                |window| {
-                    window.with_element_offset(delta, |window| {
-                        self.inner.prepaint(window, cx);
-                    });
-                },
-            );
-        }
-
-        let surface_alpha = if trigger.is_some() {
-            (frame.progress / 0.15).clamp(0.0, 1.0)
-        } else {
-            frame.progress.clamp(0.0, 1.0)
-        };
-        let shadow_alpha = frame.progress.clamp(0.0, 1.0);
-
-        MorphPanelPrepaint {
-            panel_rect,
-            hit_bounds,
-            surface_alpha,
-            shadow_alpha,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _inner_layout_id: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let rect = prepaint.panel_rect;
-        if rect.size.width > px(0.0) && rect.size.height > px(0.0) {
-            let corner_radii = Corners::all(px(Radius::MD)).clamp_radii_for_quad_size(rect.size);
-            if prepaint.shadow_alpha > 0.001 {
-                let mut shadows = self.shadows.clone();
-                if prepaint.shadow_alpha < 1.0 {
-                    for s in &mut shadows {
-                        s.color.a *= prepaint.shadow_alpha;
-                    }
-                }
-                window.paint_shadows(rect, corner_radii, &shadows);
-            }
-            if prepaint.surface_alpha > 0.001 {
-                let bg = Rgba {
-                    a: self.bg.a * prepaint.surface_alpha,
-                    ..self.bg
-                };
-                window.paint_quad(gpui::fill(rect, bg).corner_radii(corner_radii));
-            }
-            window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
-                self.inner.paint(window, cx);
-            });
-            if prepaint.surface_alpha > 0.001 {
-                let border = Rgba {
-                    a: self.border_color.a * prepaint.surface_alpha,
-                    ..self.border_color
-                };
-                window.paint_quad(gpui::quad(
-                    rect,
-                    corner_radii,
-                    gpui::transparent_black(),
-                    Edges::all(px(1.0)),
-                    border,
-                    BorderStyle::default(),
-                ));
-            }
-        }
-
-        if self.open
-            && let Some(dismiss) = self.on_dismiss.clone()
-        {
-            let hit_bounds = prepaint.hit_bounds;
-            let trigger = self.trigger_bounds.clone();
-            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture
-                    && !hit_bounds.contains(&ev.position)
-                    && !trigger.get().is_some_and(|tb| tb.contains(&ev.position))
-                {
-                    dismiss(window, cx);
-                }
-            });
-        }
-    }
-}
-
-impl IntoElement for MorphPanelElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -656,12 +422,12 @@ impl RenderOnce for Popover {
         if self.open && self.esc_interceptor {
             // Esc is a window-level shortcut: dispatch-tree key listeners only run on the focused
             // path, so an interceptor (alive only while the popover is open) is used instead.
-            let watch = window.use_keyed_state(
-                SharedString::from(format!("{}-esc", self.id)),
+            watch_escape(
+                ElementId::Name(SharedString::from(format!("{}-esc", self.id))),
+                self.on_dismiss.clone(),
+                window,
                 cx,
-                |_, cx| EscWatch::new(cx),
             );
-            watch.update(cx, |w, _| *w.dismiss.borrow_mut() = self.on_dismiss.clone());
         }
 
         let at = now();
@@ -710,11 +476,7 @@ impl RenderOnce for Popover {
                 st.backdrop.to_at(0.0, CLOSE_DURATION, ease::SIGNATURE, at);
                 st.was_open = false;
                 if focus_in_panel {
-                    if let Some(prev) = st.prev_focus.take() {
-                        window.focus(&prev);
-                    } else {
-                        window.blur();
-                    }
+                    restore_focus(st.prev_focus.take(), window);
                 } else {
                     st.prev_focus = None;
                 }
@@ -762,29 +524,20 @@ impl RenderOnce for Popover {
             let on_cancel = self.open.then(|| self.on_dismiss.clone()).flatten();
             let panel_selector = format!("{}-panel", self.id);
 
+            // `flowInMenu` on the children (last first, 90 % -> 1 out of a blur): GPUI cannot
+            // scale arbitrary content, so their opacity carries it (`e²`).
             let child_count = self.children.len();
             let stagger_elapsed = rs.opened_at.map(|s| at.saturating_duration_since(s));
-            let stagger_running = !reduced_motion()
-                && self.open
-                && stagger_elapsed.is_some_and(|el| el < Stagger::MENU.total(child_count));
+            let stagger_running = self.open
+                && stagger_elapsed.is_some_and(|el| entrance::items_running(child_count, el));
             let staggered_children: Vec<AnyElement> = self
                 .children
                 .into_iter()
                 .enumerate()
                 .map(|(ix, child)| match stagger_elapsed {
-                    Some(el) if self.open && !reduced_motion() => {
-                        let pose = enter_pose(Enter::Pop, ix, Stagger::MENU, el);
-                        let dy = if pose.is_rest() {
-                            0.0
-                        } else {
-                            -4.0 * (1.0 - pose.opacity)
-                        };
-                        div()
-                            .relative()
-                            .top(px(dy))
-                            .opacity(pose.opacity)
-                            .child(child)
-                            .into_any_element()
+                    Some(el) if self.open => {
+                        let pose = entrance::item_pose(ix, child_count, el);
+                        div().opacity(pose.opacity).child(child).into_any_element()
                     }
                     _ => child,
                 })
@@ -799,9 +552,13 @@ impl RenderOnce for Popover {
                 .when_some(on_cancel, |d, dismiss| {
                     d.on_action(move |_: &Cancel, window, cx| dismiss(window, cx))
                 })
-                .when_some(self.width, |d, w| d.w(px(w)))
-                .border_1()
-                .border_color(gpui::transparent_black())
+                .map(|d| match self.width {
+                    Some(w) => d.w(px(w)),
+                    None => d.min_w(px(MIN_WIDTH)).max_w(px(MAX_WIDTH)),
+                })
+                .flex()
+                .flex_col()
+                .gap(px(CHILD_GAP))
                 .p(px(self.padding))
                 .text_color(c.text)
                 .font_family(ty.ui_family)
@@ -817,7 +574,7 @@ impl RenderOnce for Popover {
                     )
                 });
 
-            let shadows = elevation::shadow(&self.theme);
+            let shadows = shadow::POPOVER.layers(1.0);
 
             if sheet {
                 let vp = window.viewport_size();
@@ -836,7 +593,7 @@ impl RenderOnce for Popover {
                     open: self.open,
                     trigger_bounds: rs.trigger_bounds.clone(),
                     scrim: c.scrim,
-                    bg: c.surface_2,
+                    bg: c.surface_1,
                     border_color: c.outline_soft,
                     shadows,
                     on_dismiss: self.on_dismiss,
@@ -845,22 +602,33 @@ impl RenderOnce for Popover {
                 .into_any_element()
             } else {
                 let (preferred_side, align) = self.placement.to_side_align();
-                deferred(MorphPanelElement {
+                deferred(AnchoredMorph {
                     inner: body.into_any_element(),
                     morph: rs.morph,
                     open: self.open,
                     preferred_side,
                     align,
+                    offset: px(GAP),
+                    margin: px(MARGIN),
+                    anchor: None,
                     trigger_bounds: rs.trigger_bounds.clone(),
                     panel_size: rs.panel_size.clone(),
-                    bg: c.surface_2,
-                    border_color: c.outline_soft,
-                    shadows,
+                    panel_bounds: Rc::new(Cell::new(Bounds::default())),
+                    resolved_side: Rc::new(Cell::new(preferred_side)),
+                    look: SurfaceLook {
+                        fill: c.surface_1,
+                        border: None,
+                        shadows,
+                        radius: RADIUS,
+                    },
+                    origin_radius: None,
+                    origin_color: None,
                     on_dismiss: self.on_dismiss,
                     #[cfg(test)]
-                    last_panel_rect: rs.last_panel_rect,
-                    #[cfg(test)]
-                    last_resolved: rs.last_resolved,
+                    probe: Some(MorphProbe {
+                        rect: rs.last_panel_rect,
+                        resolved: rs.last_resolved,
+                    }),
                 })
                 .with_priority(1)
                 .into_any_element()

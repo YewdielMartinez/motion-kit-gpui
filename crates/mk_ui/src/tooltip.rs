@@ -1,16 +1,18 @@
 //! Inverse-glass tooltip surface, directional arrow, and hover/focus wrapper.
 //!
-//! Web parity (`tooltip.css`, `docs/teoria-de-diseno.md` §6.2 & §12 #11, `docs/referencia-gpui-kit.md` §2.10):
-//! - Radius `8 px` (`Radius::XS`), padding `6 × 10 px`, `DM Sans` `12 px` (`ui_size_sm`) `MEDIUM`.
+//! Web parity (`tooltip.css`, `tooltip/engine.ts`, `docs/referencia-gpui-kit.md` §2.10):
+//! - Radius `8 px` (`Radius::XS`), padding `.4rem × .65rem`, `DM Sans` `13 px` (`.8125rem`)
+//!   `MEDIUM` at 1.35 line height, at most `288 px` (`18rem`) wide.
 //! - Inverse glass fill (`MkRoles::glass_inverse` at `GLASS_INVERSE_ALPHA` 0.86), `on_glass_inverse`
-//!   text, 1 px inner border (`bg` at 30 %), and `--mk-shadow` (`elevation::shadow`). GPUI has no
+//!   text, 1 px inner border (`bg` at 30 %), shadow `0 8 24 -10` at 45 %. GPUI has no
 //!   per-element `backdrop-filter: blur`, so the 86 % inverse tint + 30 % specular inner border
 //!   preserves contrast without blur.
 //! - `12 × 6 px` directional arrow drawn **outside** the bubble edge via `canvas` + `PathBuilder`
 //!   in the same `glass_inverse` colour so translucent fill never doubles at the seam.
-//! - [`TooltipTimer`] + [`TooltipWrap`] add controlled hover/focus timing (400 ms delay, 300 ms
-//!   grace window for instant reopen between triggers, epoch cancellation, `Esc` dismiss) and
-//!   automatic edge flipping via [`crate::positioner::Positioned`] (`offset: 8 px`, `margin: 8 px`).
+//! - [`TooltipTimer`] + [`TooltipWrap`] add the web timing: 400 ms hover delay, keyboard focus
+//!   shows it at once, 100 ms close delay, a 400 ms warm window for instant reopen between
+//!   triggers, epoch cancellation and `Esc` dismiss; edges flip via
+//!   [`crate::positioner::Positioned`] (`offset: 8 px`, `margin: 8 px`).
 //! - 150 ms soft fade-in on mount/open, `0` frames at rest (`motion::testing::assert_idle`), and
 //!   instant appearance under `reduced_motion()`.
 
@@ -29,13 +31,17 @@ use mk_theme::palette::GLASS_INVERSE_ALPHA;
 use mk_theme::{Radius, Rgba, Theme, rgb};
 
 use crate::focus::{self, FocusNext, FocusPrev};
-use crate::motion::{self, elevation};
+use crate::motion;
+use crate::overlay::shadow;
 use crate::positioner::{Align, Positioned, ResolvedPosition, Side};
 
 /// Longest hint shown on one line, in characters.
 const SINGLE_LINE_CHARS: usize = 60;
-/// Widest a wrapping hint grows by default, in px.
-const MAX_W: f32 = 360.0;
+/// Widest a wrapping hint grows by default (`max-width: 18rem`), in px.
+const MAX_W: f32 = 288.0;
+/// Text size (`.8125rem`) and line height (`1.35`).
+const TEXT_SIZE: f32 = 13.0;
+const LINE_HEIGHT: f32 = 13.0 * 1.35;
 /// Arrow width along the bubble edge, in px.
 const ARROW_W: f32 = 12.0;
 /// Arrow depth perpendicular to the bubble edge, in px.
@@ -121,17 +127,17 @@ fn bubble_box(theme: &Theme, text: &SharedString, max_width: Option<f32>, opacit
         .relative()
         .when(short, |d| d.whitespace_nowrap())
         .when(!short, |d| d.max_w(px(limit)))
-        .px(px(10.0))
-        .py(px(6.0))
+        .px(px(10.4))
+        .py(px(6.4))
         .rounded(px(Radius::XS))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .shadow(elevation::shadow(theme))
+        .shadow(shadow::TOOLTIP.layers(1.0))
         .text_color(fg)
         .font_family(ty.ui_family)
-        .text_size(px(ty.ui_size_sm))
-        .line_height(px(16.0))
+        .text_size(px(TEXT_SIZE))
+        .line_height(px(LINE_HEIGHT))
         .font_weight(FontWeight::MEDIUM)
         .when(opacity < 1.0, |d| d.opacity(opacity))
         .child(text.clone())
@@ -372,11 +378,19 @@ impl Render for Tooltip {
     }
 }
 
-/// Pure hover/focus timing state machine for tooltips (testable without a window).
+/// Pure hover/focus timing state machine for tooltips (testable without a window), after the web
+/// `tooltip/engine.ts`:
 ///
-/// Tracks hover and focus state, epoch-based cancellation of pending timers, and a shared grace
-/// window (`300 ms` by default) after any tooltip closes so moving across adjacent controls opens
-/// subsequent tooltips immediately.
+/// - hover opens after [`DEFAULT_DELAY`](Self::DEFAULT_DELAY) (400 ms); keyboard focus opens at
+///   once;
+/// - leaving hides after [`DEFAULT_CLOSE_DELAY`](Self::DEFAULT_CLOSE_DELAY) (100 ms), so the
+///   pointer can cross the gap to another trigger; coming back within it keeps it open;
+/// - a tooltip opened within the shared warm window ([`DEFAULT_GRACE`](Self::DEFAULT_GRACE)) after
+///   another one hid opens at once;
+/// - `Esc` dismisses it until both pointer and focus leave.
+///
+/// Every pending step is returned as `Some((epoch, wait))`: schedule [`fire`](Self::fire) after
+/// `wait` with that epoch (stale epochs are ignored).
 ///
 /// ```
 /// use std::time::{Duration, Instant};
@@ -396,32 +410,50 @@ impl Render for Tooltip {
 pub struct TooltipTimer {
     delay: Duration,
     grace: Duration,
+    close_delay: Duration,
     hovered: bool,
     focused: bool,
-    visible: bool,
-    dismissed: bool,
-    warm: bool,
+    phase: TipPhase,
     epoch: u64,
-    shown_at: Option<Instant>,
+}
+
+/// Where a tooltip is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TipPhase {
+    Hidden,
+    /// Waiting for the open delay.
+    Waiting,
+    /// On screen since `at`; `warm` when it skipped the delay.
+    Shown {
+        at: Instant,
+        warm: bool,
+    },
+    /// Still on screen, hiding when the close delay ends.
+    Hiding {
+        at: Instant,
+        warm: bool,
+    },
+    /// Hidden by `Esc` until pointer and focus leave.
+    Dismissed,
 }
 
 impl TooltipTimer {
-    /// Default hover/focus open delay (`400 ms`).
+    /// Default hover open delay (`400 ms`, web `delay`).
     pub const DEFAULT_DELAY: Duration = Duration::from_millis(400);
     /// Default warm window after closing during which the next tooltip opens at once (`< 400 ms`).
     pub const DEFAULT_GRACE: Duration = Duration::from_millis(400);
+    /// Default delay before hiding once pointer and focus left (`100 ms`, web `closeDelay`).
+    pub const DEFAULT_CLOSE_DELAY: Duration = Duration::from_millis(100);
 
     pub fn new() -> Self {
         Self {
             delay: Self::DEFAULT_DELAY,
             grace: Self::DEFAULT_GRACE,
+            close_delay: Self::DEFAULT_CLOSE_DELAY,
             hovered: false,
             focused: false,
-            visible: false,
-            dismissed: false,
-            warm: false,
+            phase: TipPhase::Hidden,
             epoch: 0,
-            shown_at: None,
         }
     }
 
@@ -432,6 +464,12 @@ impl TooltipTimer {
 
     pub fn with_grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
+        self
+    }
+
+    /// Delay before hiding (`Duration::ZERO` hides at once).
+    pub fn with_close_delay(mut self, close_delay: Duration) -> Self {
+        self.close_delay = close_delay;
         self
     }
 
@@ -451,8 +489,12 @@ impl TooltipTimer {
         self.grace
     }
 
+    pub fn close_delay(&self) -> Duration {
+        self.close_delay
+    }
+
     pub fn is_visible(&self) -> bool {
-        self.visible
+        matches!(self.phase, TipPhase::Shown { .. } | TipPhase::Hiding { .. })
     }
 
     pub fn is_active(&self) -> bool {
@@ -472,12 +514,18 @@ impl TooltipTimer {
     }
 
     pub fn shown_at(&self) -> Option<Instant> {
-        self.shown_at
+        match self.phase {
+            TipPhase::Shown { at, .. } | TipPhase::Hiding { at, .. } => Some(at),
+            _ => None,
+        }
     }
 
     /// Whether the tooltip opened within the warm window (`< grace` after another tooltip hid).
     pub fn is_warm(&self) -> bool {
-        self.warm
+        matches!(
+            self.phase,
+            TipPhase::Shown { warm: true, .. } | TipPhase::Hiding { warm: true, .. }
+        )
     }
 
     /// Timestamp when the most recent tooltip closed on this thread.
@@ -497,17 +545,18 @@ impl TooltipTimer {
             .is_some_and(|elapsed| elapsed < self.grace)
     }
 
-    /// Delay required to open at `now`: `Duration::ZERO` when another tooltip closed within `< grace`.
+    /// Delay required to open at `now`: `Duration::ZERO` with keyboard focus (web: focus shows it
+    /// at once) or when another tooltip closed within `< grace`.
     pub fn effective_delay(&self, now: Instant) -> Duration {
-        if self.delay.is_zero() || self.in_warm_window(now) {
+        if self.focused || self.delay.is_zero() || self.in_warm_window(now) {
             Duration::ZERO
         } else {
             self.delay
         }
     }
 
-    /// Updates pointer hover state. Returns `Some((epoch, delay))` if an async timer should be
-    /// scheduled; returns `None` when opened immediately (zero delay / grace) or deactivated.
+    /// Updates pointer hover state. Returns `Some((epoch, wait))` when [`fire`](Self::fire) must
+    /// be scheduled (an open delay or a close delay); `None` when nothing is pending.
     pub fn set_hovered(&mut self, hovered: bool, now: Instant) -> Option<(u64, Duration)> {
         if self.hovered == hovered {
             return None;
@@ -524,49 +573,90 @@ impl TooltipTimer {
         }
         let was_active = self.is_active();
         self.focused = focused;
+        if was_active && focused && self.phase == TipPhase::Waiting {
+            // Focus arriving while the hover delay runs shows it at once.
+            self.epoch = self.epoch.wrapping_add(1);
+            self.phase = TipPhase::Shown {
+                at: now,
+                warm: false,
+            };
+            return None;
+        }
         self.sync_active(was_active, now)
+    }
+
+    fn hide_now(&mut self, now: Instant) {
+        self.phase = TipPhase::Hidden;
+        LAST_HIDDEN_AT.with(|c| c.set(Some(now)));
     }
 
     fn sync_active(&mut self, was_active: bool, now: Instant) -> Option<(u64, Duration)> {
         let now_active = self.is_active();
         if !was_active && now_active {
-            if self.visible || self.dismissed {
-                return None;
-            }
-            let wait = self.effective_delay(now);
-            self.epoch = self.epoch.wrapping_add(1);
-            if wait.is_zero() {
-                self.visible = true;
-                self.warm = self.in_warm_window(now);
-                self.shown_at = Some(now);
-                None
-            } else {
-                Some((self.epoch, wait))
+            match self.phase {
+                TipPhase::Hiding { at, warm } => {
+                    // Back within the close delay: stays open.
+                    self.epoch = self.epoch.wrapping_add(1);
+                    self.phase = TipPhase::Shown { at, warm };
+                    None
+                }
+                TipPhase::Shown { .. } | TipPhase::Dismissed | TipPhase::Waiting => None,
+                TipPhase::Hidden => {
+                    let wait = self.effective_delay(now);
+                    self.epoch = self.epoch.wrapping_add(1);
+                    if wait.is_zero() {
+                        self.phase = TipPhase::Shown {
+                            at: now,
+                            warm: !self.focused && self.in_warm_window(now),
+                        };
+                        None
+                    } else {
+                        self.phase = TipPhase::Waiting;
+                        Some((self.epoch, wait))
+                    }
+                }
             }
         } else if was_active && !now_active {
-            self.dismissed = false;
             self.epoch = self.epoch.wrapping_add(1);
-            if self.visible {
-                self.visible = false;
-                self.warm = false;
-                self.shown_at = None;
-                LAST_HIDDEN_AT.with(|c| c.set(Some(now)));
+            match self.phase {
+                TipPhase::Shown { at, warm } if !self.close_delay.is_zero() => {
+                    self.phase = TipPhase::Hiding { at, warm };
+                    Some((self.epoch, self.close_delay))
+                }
+                TipPhase::Shown { .. } | TipPhase::Hiding { .. } => {
+                    self.hide_now(now);
+                    None
+                }
+                TipPhase::Waiting | TipPhase::Dismissed | TipPhase::Hidden => {
+                    self.phase = TipPhase::Hidden;
+                    None
+                }
             }
-            None
         } else {
             None
         }
     }
 
-    /// Completes a scheduled delay if `epoch` is still current and the trigger remains active.
+    /// Completes a scheduled step if `epoch` is still current: the open delay (shows it while the
+    /// trigger is still active) or the close delay (hides it). Returns `true` when visibility
+    /// changed.
     pub fn fire(&mut self, epoch: u64, now: Instant) -> bool {
-        if epoch == self.epoch && self.is_active() && !self.visible && !self.dismissed {
-            self.visible = true;
-            self.warm = false;
-            self.shown_at = Some(now);
-            true
-        } else {
-            false
+        if epoch != self.epoch {
+            return false;
+        }
+        match self.phase {
+            TipPhase::Waiting if self.is_active() => {
+                self.phase = TipPhase::Shown {
+                    at: now,
+                    warm: false,
+                };
+                true
+            }
+            TipPhase::Hiding { .. } if !self.is_active() => {
+                self.hide_now(now);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -574,26 +664,23 @@ impl TooltipTimer {
     /// Returns `true` if a visible tooltip was hidden.
     pub fn dismiss(&mut self, now: Instant) -> bool {
         self.epoch = self.epoch.wrapping_add(1);
-        self.dismissed = self.is_active();
-        if self.visible {
-            self.visible = false;
-            self.warm = false;
-            self.shown_at = None;
+        let was_visible = self.is_visible();
+        if was_visible {
             LAST_HIDDEN_AT.with(|c| c.set(Some(now)));
-            true
-        } else {
-            false
         }
+        self.phase = if self.is_active() {
+            TipPhase::Dismissed
+        } else {
+            TipPhase::Hidden
+        };
+        was_visible
     }
 
     /// Resets state (e.g. when disabled) without updating the global grace timestamp.
     pub fn reset(&mut self) {
         self.hovered = false;
         self.focused = false;
-        self.visible = false;
-        self.dismissed = false;
-        self.warm = false;
-        self.shown_at = None;
+        self.phase = TipPhase::Hidden;
         self.epoch = self.epoch.wrapping_add(1);
     }
 }
@@ -665,8 +752,11 @@ impl TooltipWrapState {
             self.scheduled_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |s, cx| {
-                    if s.timer.fire(epoch, motion::now()) {
-                        s.closing_at = None;
+                    let now = motion::now();
+                    if s.timer.fire(epoch, now) {
+                        // The open delay ended (shown) or the close delay did (hidden).
+                        s.closing_at =
+                            (!s.timer.is_visible() && !motion::reduced_motion()).then_some(now);
                         s.sync_esc(cx);
                         cx.notify();
                     }
@@ -864,12 +954,7 @@ impl Element for TooltipBubbleElement {
         bg.a *= alpha;
         border.a *= alpha;
         let radii = Corners::all(px(Radius::XS)).clamp_radii_for_quad_size(rect.size);
-        let mut shadows = elevation::shadow(&self.theme);
-        if alpha < 1.0 {
-            for s in &mut shadows {
-                s.color.a *= alpha;
-            }
-        }
+        let shadows = shadow::TOOLTIP.layers(alpha);
         window.paint_shadows(rect, radii, &shadows);
         window.paint_quad(quad(
             rect,
@@ -1155,7 +1240,7 @@ impl RenderOnce for TooltipWrap {
                 if p >= 1.0 {
                     (0.0, EXIT_END_SCALE, 0.0, false)
                 } else {
-                    let e = p.clamp(0.0, 1.0).powi(3);
+                    let e = crate::motion::gsap::POWER2_IN.solve(p);
                     (
                         (1.0 - e).clamp(0.0, 1.0),
                         1.0 - (1.0 - EXIT_END_SCALE) * e,
@@ -1292,9 +1377,14 @@ mod tests {
         assert!(timer.is_visible());
         assert_eq!(timer.shown_at(), Some(t0 + delay));
 
-        assert!(timer.set_hovered(false, t0 + ms(600)).is_none());
+        // Leaving starts the 100 ms close delay (web `closeDelay`); it hides when it fires.
+        let (close_epoch, close_wait) =
+            timer.set_hovered(false, t0 + ms(600)).expect("close delay");
+        assert_eq!(close_wait, TooltipTimer::DEFAULT_CLOSE_DELAY);
+        assert!(timer.is_visible());
+        assert!(timer.fire(close_epoch, t0 + ms(700)));
         assert!(!timer.is_visible());
-        assert_eq!(TooltipTimer::last_hidden_at(), Some(t0 + ms(600)));
+        assert_eq!(TooltipTimer::last_hidden_at(), Some(t0 + ms(700)));
     }
 
     #[test]
@@ -1326,10 +1416,12 @@ mod tests {
     fn timer_grace_period_opens_next_tooltip_immediately_and_restores_delay_after_expiry() {
         TooltipTimer::clear_last_hidden();
         let t0 = Instant::now();
-        let mut a = TooltipTimer::new();
-        let mut b = TooltipTimer::new();
+        let a = TooltipTimer::new();
+        let b = TooltipTimer::new();
         let mut c = TooltipTimer::new();
 
+        let mut a = a.with_close_delay(Duration::ZERO);
+        let mut b = b.with_close_delay(Duration::ZERO);
         let (ep, _) = a.set_hovered(true, t0).expect("initial delay");
         assert!(a.fire(ep, t0 + ms(400)));
         a.set_hovered(false, t0 + ms(1000));
@@ -1354,8 +1446,8 @@ mod tests {
         let t0 = Instant::now();
         let mut timer = TooltipTimer::new();
 
-        let (ep, _) = timer.set_focused(true, t0).expect("focus schedules");
-        assert!(timer.fire(ep, t0 + ms(400)));
+        // Keyboard focus shows it at once (web: focus opens without the delay).
+        assert!(timer.set_focused(true, t0).is_none());
         assert!(timer.is_visible());
 
         // Hover enters and focus leaves while still hovered -> remains visible.
@@ -1433,9 +1525,18 @@ mod tests {
         settle(vcx);
         assert_idle(vcx);
 
-        // Moving off triggers the 120 ms exit fade and settles to 0 frames at rest.
-        let exit_probe = FrameProbe::start();
+        // Moving off waits the 100 ms close delay, then the 120 ms exit fade settles to 0 frames.
         vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::none());
+        render_frame(vcx);
+        assert!(
+            crate::render_log::visible("wrap-bubble"),
+            "still open during the close delay"
+        );
+        let exit_probe = FrameProbe::start();
+        advance(TooltipTimer::DEFAULT_CLOSE_DELAY);
+        vcx.executor()
+            .advance_clock(TooltipTimer::DEFAULT_CLOSE_DELAY);
+        vcx.run_until_parked();
         render_frame(vcx);
         assert!(
             exit_probe.requested() > 0,

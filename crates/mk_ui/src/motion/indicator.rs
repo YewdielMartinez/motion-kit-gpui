@@ -1,5 +1,5 @@
 //! Lote 1d: [`SlideIndicator`], the sliding highlight behind a row of items (web `slideIndicator`:
-//! `SWATCH` over 450 ms, or the `DOCK_PILL` spring).
+//! `SIGNATURE` over 450 ms, or the `DOCK_PILL` spring).
 //!
 //! The web measures `offsetLeft / offsetWidth` of the selected option and tweens the pill's box to
 //! it. Here every item measures itself in **prepaint** ([`SlideIndicator::item`]), and the highlight
@@ -35,8 +35,8 @@ use super::{SpringValue, Tween, duration, ease, now, request_frame, spring};
 /// How a [`SlideIndicator`] travels between items.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IndicatorMotion {
-    /// An eased tween (the web `slideIndicator`): [`duration::BASE`] with [`ease::SWATCH`] by
-    /// default, so the pill overshoots a little and settles.
+    /// An eased tween (the web `slideIndicator`): [`duration::BASE`] with [`ease::SIGNATURE`] by
+    /// default (a strong deceleration, no overshoot).
     Tween {
         duration: std::time::Duration,
         ease: Ease,
@@ -47,7 +47,12 @@ pub enum IndicatorMotion {
 }
 
 impl IndicatorMotion {
-    /// `SWATCH` over 450 ms (tabs, segmented controls).
+    /// `SIGNATURE` over 450 ms: the web `slideIndicator` (tabs, segmented controls). The default.
+    pub const SIGNATURE: Self = Self::Tween {
+        duration: duration::BASE,
+        ease: ease::SIGNATURE,
+    };
+    /// `SWATCH` over 450 ms: a slight overshoot (the web pagination uses `SWATCH`).
     pub const SWATCH: Self = Self::Tween {
         duration: duration::BASE,
         ease: ease::SWATCH,
@@ -58,7 +63,7 @@ impl IndicatorMotion {
 
 impl Default for IndicatorMotion {
     fn default() -> Self {
-        Self::SWATCH
+        Self::SIGNATURE
     }
 }
 
@@ -232,7 +237,7 @@ impl std::fmt::Debug for SlideIndicator {
 }
 
 impl SlideIndicator {
-    /// `SWATCH` over 450 ms ([`IndicatorMotion::SWATCH`]).
+    /// `SIGNATURE` over 450 ms ([`IndicatorMotion::SIGNATURE`]).
     pub fn new() -> Self {
         Self::with_motion(IndicatorMotion::default())
     }
@@ -467,10 +472,29 @@ mod tests {
     }
 
     #[test]
-    fn swatch_overshoots_the_target_a_little() {
+    fn default_signature_lands_without_overshoot() {
         let _r = reduced_motion_override(false);
         let t0 = now();
         let pill = SlideIndicator::new();
+        row(&pill);
+        pill.select(Some(0));
+        pill.sync_at(ORIGIN, t0);
+        pill.select(Some(2));
+        pill.sync_at(ORIGIN, t0);
+        let max = (0..=45)
+            .map(|i| x_of(pill.sync_at(ORIGIN, t0 + MS(i * 10)).unwrap()))
+            .fold(f32::MIN, f32::max);
+        assert!(
+            max <= 148.0 + 1e-3,
+            "SIGNATURE never passes the target: {max}"
+        );
+    }
+
+    #[test]
+    fn swatch_overshoots_the_target_a_little() {
+        let _r = reduced_motion_override(false);
+        let t0 = now();
+        let pill = SlideIndicator::with_motion(IndicatorMotion::SWATCH);
         row(&pill);
         pill.select(Some(0));
         pill.sync_at(ORIGIN, t0);

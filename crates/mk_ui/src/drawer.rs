@@ -2,13 +2,17 @@
 //! motion, backdrop scrim, Esc dismissal, focus restoration, and keyboard focus trapping.
 //!
 //! Parity notes vs web (`drawer.css` / `dialog/engine.ts`):
-//! - Web builds `mk-drawer` on `<dialog>` with `inset: 8px` floating panels and `border-radius`
-//!   24 px (`Radius::LG`), squaring outer edges on narrow viewports (`< 680 px`) and bottom corners
-//!   on `Bottom` drawers (`480 / 640 / 800 px` max width by size). GPUI anchors the overlay to
+//! - Web builds `mk-drawer` on `<dialog>` with `inset: 8px` floating panels and the dialog's
+//!   40 px corners (`--mk-radius-dialog`, `Radius::R2XL`), `surface_2`, no border and the dialog
+//!   shadow `0 24 64 -16 / .35`; outer edges square on narrow viewports (`< 680 px`) and bottom
+//!   corners on `Bottom` drawers (`480 / 640 / 800 px` wide by size). GPUI anchors the overlay to
 //!   `(0, 0)` in window space and reproduces the same geometry, clamping extents to the viewport.
-//! - Open uses `560 ms` with `ease::SHEET`; side panels close in `448 ms` (`0.8×`) with cubic
-//!   ease-in (`power3.in`), and `Bottom` closes in `560 ms` with `ease::SHEET`. Drag-to-dismiss on
-//!   `Bottom` drawers is omitted.
+//! - Motion (`motion/sheet.ts`, `TIMING.sheet`): opens in `720 ms` on `EASE.sheet` (side panels
+//!   from 104 % of their width); side panels close in `576 ms` (`0.8×`) on GSAP `power3.in`,
+//!   `Bottom` closes in `720 ms` on `EASE.sheet`. The backdrop tints in 500 ms on the signature
+//!   curve and fades with the close on `cubic-bezier(.55, .055, .675, .19)`.
+//! - Not ported: drag-to-dismiss of `Bottom` drawers and `pushUnderlay` (the page behind sinking
+//!   to .98 / .4): a component cannot transform the app's own view.
 //!
 //! ```ignore
 //! Drawer::new("filters", &theme)
@@ -21,21 +25,24 @@
 //!     .child("Filter controls...")
 //! ```
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Corner, ElementId, FocusHandle, IntoElement, Modifiers, MouseButton,
-    ParentElement, RenderOnce, ScrollHandle, SharedString, Subscription, Window, actions, anchored,
-    deferred, div, point, prelude::*, px, relative,
+    AnyElement, App, Corner, ElementId, FocusHandle, IntoElement, MouseButton, ParentElement,
+    RenderOnce, ScrollHandle, SharedString, Subscription, Window, actions, anchored, deferred, div,
+    point, prelude::*, px, relative,
 };
 use mk_icons::Icon;
 use mk_theme::{Radius, Rgba, Theme, tokens};
 
 use crate::button::IconButton;
 use crate::focus::{FocusNext, FocusPrev};
-use crate::motion::{self, CubicBezier, Ease, Tween, elevation};
+use crate::motion::{self, CubicBezier, Ease, Tween, gsap};
+use crate::overlay::esc_watch::watch_escape;
+use crate::overlay::focus_trap::{pull_focus_back, trap_focus};
+use crate::overlay::shadow;
 
 actions!(
     mk_drawer,
@@ -107,11 +114,19 @@ impl DrawerSize {
 
 type CloseFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
-const OPEN_DURATION: Duration = Duration::from_millis(560);
-const SIDE_CLOSE_DURATION: Duration = Duration::from_millis(448);
-const BOTTOM_CLOSE_DURATION: Duration = Duration::from_millis(560);
-const SIDE_CLOSE_EASE: Ease = Ease::Cubic(CubicBezier::new(0.55, 0.055, 0.675, 0.19));
-const MAX_FOCUS_STEPS: usize = 512;
+/// `TIMING.sheet.open`.
+const OPEN_DURATION: Duration = Duration::from_millis(720);
+/// Side panels close in `TIMING.sheet.close * 0.8` on `power3.in` (`slideClose`).
+const SIDE_CLOSE_DURATION: Duration = Duration::from_millis(576);
+const SIDE_CLOSE_EASE: Ease = gsap::POWER3_IN;
+/// The bottom sheet drops in `TIMING.sheet.close` on `EASE.sheet` (`sheetClose`).
+const BOTTOM_CLOSE_DURATION: Duration = Duration::from_millis(720);
+/// Backdrop: tints in `TIMING.dialog.backdrop` on the signature curve, fades on the close's
+/// `cubic-bezier(.55, .055, .675, .19)` (`dialog/engine.ts`).
+const BACKDROP_OPEN: Duration = Duration::from_millis(500);
+const BACKDROP_CLOSE_EASE: Ease = Ease::Cubic(CubicBezier::new(0.55, 0.055, 0.675, 0.19));
+/// Corner radius (`--mk-radius-dialog`).
+const RADIUS: f32 = Radius::R2XL;
 
 /// An edge-docked sheet overlay (`Left`, `Right`, or `Bottom`) with `SHEET` / `CLOSE` slide
 /// motion, backdrop scrim, and trapped focus.
@@ -262,17 +277,13 @@ impl DrawerState {
         let open_flag = Rc::new(Cell::new(false));
         let last_tab_forward = Rc::new(Cell::new(true));
 
-        let open_ref = open_flag.clone();
-        let dir_ref = last_tab_forward.clone();
-        let trap_handle = focus.clone();
-        let focus_out = window.on_focus_out(&focus, cx, move |_, window, cx| {
-            if open_ref.get()
-                && window.focused(cx).is_some()
-                && !trap_handle.contains_focused(window, cx)
-            {
-                trap_focus(&trap_handle, dir_ref.get(), window, cx);
-            }
-        });
+        let focus_out = pull_focus_back(
+            &focus,
+            open_flag.clone(),
+            last_tab_forward.clone(),
+            window,
+            cx,
+        );
 
         Self {
             tween: Tween::new(0.0),
@@ -307,7 +318,7 @@ impl DrawerState {
             self.tween
                 .to_at(1.0, OPEN_DURATION, motion::ease::SHEET, at);
             self.backdrop
-                .to_at(1.0, OPEN_DURATION, motion::ease::SIGNATURE, at);
+                .to_at(1.0, BACKDROP_OPEN, motion::ease::SIGNATURE, at);
         } else if !open && self.was_open {
             self.closing = true;
             if let Some(prev) = self.prev_focus.take() {
@@ -320,7 +331,7 @@ impl DrawerState {
                 DrawerSide::Bottom => (BOTTOM_CLOSE_DURATION, motion::ease::SHEET),
             };
             self.tween.to_at(0.0, close_dur, close_ease, at);
-            self.backdrop.to_at(0.0, close_dur, SIDE_CLOSE_EASE, at);
+            self.backdrop.to_at(0.0, close_dur, BACKDROP_CLOSE_EASE, at);
         }
         if !open && !self.tween.is_running_at(at) && !self.backdrop.is_running_at(at) {
             self.closing = false;
@@ -328,57 +339,6 @@ impl DrawerState {
         self.was_open = open;
         (self.tween.tick(window), self.backdrop.tick(window))
     }
-}
-
-struct EscWatch {
-    on_close: Rc<RefCell<Option<CloseFn>>>,
-    last_tab_forward: Rc<Cell<bool>>,
-    _sub: Subscription,
-}
-
-impl EscWatch {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let on_close: Rc<RefCell<Option<CloseFn>>> = Rc::new(RefCell::new(None));
-        let last_tab_forward = Rc::new(Cell::new(true));
-        let close_ref = on_close.clone();
-        let dir_ref = last_tab_forward.clone();
-        let sub = cx.intercept_keystrokes(move |ev, window, cx| {
-            let k = &ev.keystroke;
-            if k.key == "tab" && !(k.modifiers.control || k.modifiers.alt || k.modifiers.platform) {
-                dir_ref.set(!k.modifiers.shift);
-            }
-            if k.key == "escape" && k.modifiers == Modifiers::default() {
-                let f = close_ref.borrow().clone();
-                if let Some(f) = f {
-                    f(window, cx);
-                    cx.stop_propagation();
-                }
-            }
-        });
-        Self {
-            on_close,
-            last_tab_forward,
-            _sub: sub,
-        }
-    }
-}
-
-fn trap_focus(drawer_focus: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) {
-    let start = window.focused(cx);
-    for _ in 0..MAX_FOCUS_STEPS {
-        if forward {
-            window.focus_next();
-        } else {
-            window.focus_prev();
-        }
-        if drawer_focus.contains_focused(window, cx) {
-            return;
-        }
-        if window.focused(cx) == start {
-            break;
-        }
-    }
-    window.focus(drawer_focus);
 }
 
 impl RenderOnce for Drawer {
@@ -419,21 +379,18 @@ impl RenderOnce for Drawer {
         }
 
         if self.open {
-            let watch = window.use_keyed_state(
-                SharedString::from(format!("{}-esc", self.id)),
-                cx,
-                |_, cx| EscWatch::new(cx),
-            );
             let esc_cb = if self.close_on_esc {
                 self.on_close.clone()
             } else {
                 None
             };
-            watch.update(cx, |w, _| {
-                *w.on_close.borrow_mut() = esc_cb;
-                last_tab_forward.set(w.last_tab_forward.get());
-                w.last_tab_forward = last_tab_forward.clone();
-            });
+            let watch = watch_escape(
+                ElementId::Name(SharedString::from(format!("{}-esc", self.id))),
+                esc_cb,
+                window,
+                cx,
+            );
+            last_tab_forward.set(watch.read(cx).tab_forward().get());
         }
 
         let c = self.theme.colors;
@@ -445,12 +402,7 @@ impl RenderOnce for Drawer {
         let inset = if narrow { 0.0 } else { self.inset.max(0.0) };
         let progress = progress_raw.clamp(0.0, 1.0);
         let backdrop_progress = backdrop_raw.clamp(0.0, 1.0);
-        let mut shadows = elevation::shadow(&self.theme);
-        if progress < 1.0 {
-            for s in &mut shadows {
-                s.color.a *= progress;
-            }
-        }
+        let shadows = shadow::DIALOG.layers(progress);
 
         let (panel_x, panel_y, panel_w, panel_h, (r_tl, r_tr, r_br, r_bl)) = match self.side {
             DrawerSide::Left => {
@@ -461,8 +413,8 @@ impl RenderOnce for Drawer {
                 let h = (vp_h - 2.0 * inset).max(0.0);
                 let x_closed = -(w * 1.04) - inset;
                 let x = x_closed + (inset - x_closed) * progress;
-                let inner_r = Radius::LG;
-                let outer_r = if inset == 0.0 { 0.0 } else { Radius::LG };
+                let inner_r = RADIUS;
+                let outer_r = if inset == 0.0 { 0.0 } else { RADIUS };
                 (x, inset, w, h, (outer_r, inner_r, inner_r, outer_r))
             }
             DrawerSide::Right => {
@@ -474,8 +426,8 @@ impl RenderOnce for Drawer {
                 let x_closed = vp_w + (w * 0.04);
                 let x_open = vp_w - inset - w;
                 let x = x_closed + (x_open - x_closed) * progress;
-                let inner_r = Radius::LG;
-                let outer_r = if inset == 0.0 { 0.0 } else { Radius::LG };
+                let inner_r = RADIUS;
+                let outer_r = if inset == 0.0 { 0.0 } else { RADIUS };
                 (x, inset, w, h, (inner_r, outer_r, outer_r, inner_r))
             }
             DrawerSide::Bottom => {
@@ -487,7 +439,7 @@ impl RenderOnce for Drawer {
                 let w = avail_w.clamp(0.0, self.size.bottom_width());
                 let x = ((vp_w - w) * 0.5).max(0.0);
                 let y = (vp_h - h) + h * (1.0 - progress);
-                (x, y, w, h, (Radius::LG, Radius::LG, 0.0, 0.0))
+                (x, y, w, h, (RADIUS, RADIUS, 0.0, 0.0))
             }
         };
 
@@ -642,8 +594,6 @@ impl RenderOnce for Drawer {
             .rounded_br(px(r_br))
             .rounded_bl(px(r_bl))
             .bg(c.surface_2)
-            .border_1()
-            .border_color(c.outline_soft)
             .shadow(shadows)
             .overflow_hidden()
             .flex()
@@ -1049,13 +999,13 @@ mod tests {
             assert_idle(vcx);
             let b_open = testing::bounds_of(vcx, "drw").unwrap();
 
-            // Midpoint of side close (224 ms / 448 ms): power3.in moves < 25% of total travel.
+            // Midpoint of side close (288 ms / 576 ms): power3.in moves < 25% of total travel.
             view.update(vcx, |h, cx| {
                 h.open = false;
                 cx.notify();
             });
             vcx.run_until_parked();
-            advance(Duration::from_millis(224));
+            advance(Duration::from_millis(288));
             render_frame(vcx);
             let b_close_mid = testing::bounds_of(vcx, "drw").unwrap();
             let traveled = (f32::from(b_close_mid.origin.x) - f32::from(b_open.origin.x)).abs();
@@ -1094,7 +1044,7 @@ mod tests {
             cx.notify();
         });
         vcx.run_until_parked();
-        advance(Duration::from_millis(280));
+        advance(Duration::from_millis(360));
         render_frame(vcx);
         let b_close_mid = testing::bounds_of(vcx, "drw").unwrap();
         let traveled = f32::from(b_close_mid.origin.y) - f32::from(b_open.origin.y);

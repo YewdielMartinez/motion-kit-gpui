@@ -342,8 +342,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Contenedor multipanel con divisores arrastrables, navegación por teclado (flechas, Home, End, Enter/Espacio) y colapso animado sobre ease::SHEET (320 ms). Cero frames en reposo y salto inmediato con movimiento reducido.",
-            "Multi-pane container with draggable handles, full keyboard splitter navigation (arrows, Home, End, Enter/Space), and animated collapse on ease::SHEET (320 ms). Zero frames at rest and instant under reduced motion.",
+            "Contenedor multipanel con divisores arrastrables, navegación por teclado (flechas, Home, End, Enter/Espacio) y colapso animado sobre ease::SWATCH (300 ms). Cero frames en reposo y salto inmediato con movimiento reducido.",
+            "Multi-pane container with draggable handles, full keyboard splitter navigation (arrows, Home, End, Enter/Space), and animated collapse on ease::SWATCH (300 ms). Zero frames at rest and instant under reduced motion.",
         ),
         vec![
             p.example(

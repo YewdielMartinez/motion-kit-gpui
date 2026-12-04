@@ -113,8 +113,8 @@ pub fn render(
         ));
 
     let parity = p.caption(p.tr(
-        "Paridad web: sustituye el <input> y la máscara CSS de rotación por una cápsula surface_2 con borde 1 px outline_soft, botones circulares − / + con press_squash y capas de estado Material, dígitos con RollingText vertical y ancho tabular mínimo para evitar saltos horizontales (0 frames en reposo y cambio instantáneo bajo movimiento reducido).",
-        "Web parity: adapts the web <input> and CSS bite rotation into a surface_2 capsule with 1 px outline_soft border, circular − / + buttons with press_squash and Material state layers, vertically rolling RollingText digits with tabular minimum width to prevent horizontal jumps (0 frames at rest and instant updates under reduced motion).",
+        "Paridad web: botones − (secondary_soft) y + (accent_soft) que al pasar giran 15° con un «mordisco» en la esquina (0.4 s, cubic-bezier(.28,.71,0,.98); GPUI no tiene máscaras, el mordisco se pinta con el color de la cápsula), dígitos con RollingText vertical y ancho tabular mínimo (0 frames en reposo; bajo movimiento reducido no gira).",
+        "Web parity: − (secondary_soft) and + (accent_soft) buttons that turn 15° with a corner \"bite\" on hover (0.4 s, cubic-bezier(.28,.71,0,.98); GPUI has no masks, so the bite is painted in the capsule colour), vertically rolling RollingText digits with a tabular minimum width (0 frames at rest; no turn under reduced motion).",
     ));
 
     p.section_page(

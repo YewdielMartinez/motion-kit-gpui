@@ -171,7 +171,10 @@ pub fn render(
         .items_center()
         .child(
             p.cell(
-                p.tr("Barra (1400 ms)", "Bar (1400 ms)"),
+                p.tr(
+                    "Barra (1,4 s) / anillo (1,1 s)",
+                    "Bar (1.4 s) / ring (1.1 s)",
+                ),
                 div()
                     .w(px(220.0))
                     .max_w_full()
@@ -179,7 +182,7 @@ pub fn render(
             ),
         )
         .child(p.cell(
-            p.tr("Anillo (32 px)", "Ring (32 px)"),
+            p.tr("Anillo (72 px)", "Ring (72 px)"),
             Progress::indeterminate(t).kind(ProgressKind::Ring),
         ))
         .child(
@@ -261,8 +264,8 @@ pub fn render(
             p.example(
                 p.tr("Indeterminados", "Indeterminate"),
                 Some(p.tr(
-                    "Ciclo de 1400 ms mientras está pintado; bajo movimiento reducido queda fijo sin pedir frames.",
-                    "1400 ms cycle while painted; under reduced motion it shows a still indicator with zero frame requests.",
+                    "La barra barre un 38 % en 1,4 s y el anillo gira un cuarto de arco en 1,1 s lineal mientras están pintados; bajo movimiento reducido queda fijo sin pedir frames.",
+                    "The bar sweeps a 38 % segment in 1.4 s and the ring spins a quarter arc in 1.1 s linear while painted; under reduced motion it shows a still indicator with zero frame requests.",
                 )),
                 indeterminate,
                 None,

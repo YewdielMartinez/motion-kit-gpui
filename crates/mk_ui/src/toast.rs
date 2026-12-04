@@ -1,19 +1,47 @@
-//! `Toaster` & `Toast`: notification overlay stack powered by [`ToastManager`].
+//! `Toaster` & `Toast`: the web kit's toast deck (`components/toast`).
 //!
-//! Renders floating toast notifications in a deferred top-level layer (`with_priority(20)`) with
-//! 250 ms `POP` scale/fade entrances, 250 ms `Exit::Left` horizontal exits, hover timer pausing,
-//! horizontal drag-to-dismiss (`±80 px` threshold, 150 ms snap-back), and zero animation frames
-//! requested while resting in [`ToastPhase::Present`] or when empty.
+//! Mount one [`Toaster`] entity near the root of a window and [`push`](Toaster::push) toasts into
+//! it; it renders them in a deferred layer above dialogs (`with_priority(20)`, dialogs and
+//! drawers use 10).
 //!
-//! # Parity notes vs web (`@yewdiel21/motion-kit` `toast`)
+//! # Behaviour (web parity, `components/toast/{engine,store}.ts`, `toast.css`)
 //!
-//! - Uses [`ToastManager`] (`Starting` -> `Present` -> `Ending`) with an async one-shot deadline
-//!   timer (`cx.spawn`) instead of a polling loop.
-//! - Uses 4 desktop viewport placements ([`ToastPlacement`]) and a clean vertical stack (`8 px`
-//!   gap) rather than the web's collapsed overlapping deck.
-//! - Uses horizontal mouse drag (`±80 px`) to dismiss instead of touch vertical swipe / wheel.
-//! - Adds [`ToastTone::Warning`] (`Icon::Attention`), optional [`Toast::description`], and
-//!   [`Toast::card`] for static previews.
+//! - **Where**: top centre, 16 px from the top ([`ToastPlacement::TopCenter`], the default). The
+//!   other placements are desktop extras; at the bottom the deck mirrors (it grows upward and is
+//!   swiped down).
+//! - **Deck**: the newest toast on top; older ones peek 16 px below it, 5 % smaller each
+//!   (`transform-origin: 50% 0`), three drawn; at most 5 live (a sixth closes the oldest).
+//! - **Open deck**: hovering a toast spreads the deck (spring ratio .55, 0.55 s, 60 ms between
+//!   cards) and pauses every timer; leaving folds it back 150 ms later and the timers resume with
+//!   what was left. Relayouts (a toast arrives or leaves) take 0.6 s `easeOutCubic`.
+//! - **Enter**: with an [`origin`](Toast::origin) (the rect of the control that launched it) the
+//!   toast grows out of that control: the shell travels on a 144 / 14 spring kicked at 2400 px/s
+//!   towards the middle of the window, its size follows `cubic(.8, .3, .5, .8)` in 0.32 s, its
+//!   radius goes to 20 px in 0.7 s, the opener's colour hands over to the toast's in 0.4 s after
+//!   0.15 s and the shadow in 0.6 s after 0.05 s. Without an origin it drops 12 px in 0.5 s
+//!   (spring ratio .58).
+//! - **Letters**: the message's letters rise one by one (40 % of the line, 0.4 s `easeOutCubic`,
+//!   20 ms apart, after 0.225 s); messages longer than 64 characters just appear.
+//! - **Exit**: 24 px up in 0.3 s (`easeInCubic`). Dismissed by its close button, its action
+//!   (which runs and then closes), its timer (4 s by default, `Duration::ZERO` keeps it), a swipe
+//!   up of 48 px, or the wheel (80 px). A shorter swipe or wheel springs back in 0.25 s.
+//! - **Tones**: `Success` (default, accent check), `Error`, `Info` (muted), `Neutral` (no icon),
+//!   plus the desktop `Warning`. [`Toast::show_icon`] hides the tone's icon.
+//!
+//! GPUI has no blur: where the web fades out of a blur (enter 6 px, content 8 px, letters 4 px,
+//! exit 4 px) the opacity follows `e²` instead of `e`. It cannot scale text either: the content's
+//! `scale 2 → 1` while morphing is carried by its opacity, and older cards of the deck shrink as a
+//! box (their content is hidden under the newer card anyway). The web hides the opener while its
+//! toast leaves it; a GPUI component cannot reach into the opener, so it stays.
+//!
+//! Under reduced motion toasts appear and leave without animating; the deck snaps.
+//!
+//! ```ignore
+//! let toaster = cx.new(|cx| Toaster::new(theme, cx));
+//! toaster.update(cx, |t, cx| {
+//!     t.push(Toast::new("Enlace copiado").origin(button_bounds), cx);
+//! });
+//! ```
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -21,79 +49,132 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, Corner, DispatchPhase, ElementId, FontWeight, IntoElement,
-    MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, RenderOnce, Rgba, ScrollWheelEvent, SharedString, Size, Styled, TouchPhase, Window,
-    anchored, canvas, deferred, div, point, prelude::*, px, relative,
+    AnyElement, App, Bounds, Context, Corner, DispatchPhase, ElementId, FontWeight, IntoElement,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderOnce,
+    Rgba, ScrollWheelEvent, SharedString, Size, Styled, Window, anchored, canvas, deferred, div,
+    point, prelude::*, px, relative, size,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::{Theme, tokens};
 
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
-use crate::motion::{
-    self, EXIT_DURATION, Ease, Enter, Exit, Interaction, Pose, Tween, ease, elevation, enter_pose,
-    exit_pose, state_layer,
-};
-use crate::toast_manager::{ToastConfig, ToastEntry, ToastManager, ToastPhase};
+use crate::motion::{self, CubicBezier, Ease, Tween, ease, gsap};
+use crate::overlay::shadow;
+use crate::tooltip::Tooltip;
 
-const TOAST_RADIUS: f32 = 20.0;
-const TOAST_MIN_W: f32 = 280.0;
-const TOAST_MAX_W: f32 = 420.0;
-const TOAST_MIN_H: f32 = 48.0;
-const TOAST_STACK_GAP: f32 = 8.0;
-const TOAST_EDGE_MARGIN: f32 = 16.0;
-const STACK_PEEK: f32 = 16.0;
-const STACK_SCALE_STEP: f32 = 0.05;
-const STACK_MIN_SCALE: f32 = 0.70;
-const STACK_MAX_VISIBLE: usize = 3;
-const EXPAND_DURATION: Duration = Duration::from_millis(550);
+// ---------------------------------------------------------------------------------------------
+// Web values (`components/toast/engine.ts` STACK / DISTANCE / GESTURE, `core/timing.ts`
+// TIMING.toast, `store.ts`, `toast.css`)
+
+/// At most this many live toasts (`TOAST_LIMIT`).
+const LIMIT: usize = 5;
+/// Older toasts peek this far below the newer one (`STACK.peek`).
+const PEEK: f32 = 16.0;
+/// Each older toast is this much smaller (`STACK.scaleStep`), down to `STACK.minScale`.
+const SCALE_STEP: f32 = 0.05;
+const MIN_SCALE: f32 = 0.7;
+/// Toasts drawn in the folded deck (`STACK.maxVisible`).
+const MAX_VISIBLE: usize = 3;
+/// Space between toasts of the open deck (`STACK.gap`).
+const GAP: f32 = 8.0;
+/// `DISTANCE.enter`, `.exit`, `.fade`.
+const ENTER_DISTANCE: f32 = 12.0;
+const EXIT_DISTANCE: f32 = 24.0;
+const FADE_DISTANCE: f32 = 120.0;
+/// `GESTURE.swipe`, `.wheel`, `.wheelEndMs`.
+const SWIPE_DISMISS: f32 = 48.0;
+const WHEEL_DISMISS: f32 = 80.0;
+const WHEEL_END: Duration = Duration::from_millis(140);
+/// A swipe that falls short springs back in 0.25 s `easeOutCubic`.
+const CANCEL_DURATION: Duration = Duration::from_millis(250);
+/// `store.ts` default duration.
+const DEFAULT_DURATION: Duration = Duration::from_millis(4000);
+/// `TIMING.toast`.
+const RELAYOUT: Duration = Duration::from_millis(600);
+const EXPAND: Duration = Duration::from_millis(550);
 const EXPAND_STAGGER: Duration = Duration::from_millis(60);
-const RELAYOUT_DURATION: Duration = Duration::from_millis(450);
-const ENTER_SLIDE: f32 = 12.0;
-const EXIT_SLIDE: f32 = 24.0;
-const DRAG_DISMISS_THRESHOLD: f32 = 80.0;
-const DRAG_SWIPE_THRESHOLD: f32 = 48.0;
-const DRAG_RESISTANCE: f32 = 0.15;
-const WHEEL_DISMISS_THRESHOLD: f32 = 80.0;
-const WHEEL_END_MS: u64 = 140;
-const DRAG_SNAP_BACK_MS: u64 = 150;
+const EXPAND_RATIO: f32 = 0.55;
+const ENTER: Duration = Duration::from_millis(500);
+const ENTER_RATIO: f32 = 0.58;
+const ENTER_VELOCITY: f32 = -3.5;
+const EXIT: Duration = Duration::from_millis(300);
+const COLLAPSE_DELAY: Duration = Duration::from_millis(150);
+const MORPH_SIZE: Duration = Duration::from_millis(320);
+const MORPH_RADIUS: Duration = Duration::from_millis(700);
+const MORPH_CONTENT: Duration = Duration::from_millis(320);
+const MORPH_COLOR: Duration = Duration::from_millis(400);
+const MORPH_COLOR_DELAY: Duration = Duration::from_millis(150);
+const MORPH_SHADOW: Duration = Duration::from_millis(600);
+const MORPH_SHADOW_DELAY: Duration = Duration::from_millis(50);
+const MORPH_SAFETY: Duration = Duration::from_millis(1100);
+const CHARS: Duration = Duration::from_millis(400);
+const CHARS_DELAY: Duration = Duration::from_millis(225);
+const CHARS_STAGGER: Duration = Duration::from_millis(20);
+const CHARS_MAX: usize = 64;
+/// Letters start 40 % of their line below their place (`yPercent: 40`).
+const CHARS_RISE: f32 = 0.4;
+/// The origin travel spring (`spring(144, 14, { velocity: 2400 })`).
+const TRAVEL_STIFFNESS: f32 = 144.0;
+const TRAVEL_DAMPING: f32 = 14.0;
+const TRAVEL_KICK: f32 = 2400.0;
+/// `toast.css`.
+const RADIUS: f32 = 20.0;
+const MAX_WIDTH: f32 = 420.0;
+const MIN_HEIGHT: f32 = 48.0;
+const EDGE: f32 = 16.0;
+const ICON_SIZE: f32 = 18.0;
+/// CSS `ease-out`: the colour, content and shadow transitions of the morph.
+const CSS_EASE_OUT: Ease = Ease::Cubic(CubicBezier::new(0.0, 0.0, 0.58, 1.0));
+/// `easeOut` of `core/channels.ts` (quadratic): radius and content of the morph.
+const EASE_OUT: Ease = gsap::POWER1_OUT;
+/// `easeOutCubic` / `easeInCubic` of `core/channels.ts`.
+const EASE_OUT_CUBIC: Ease = gsap::POWER2_OUT;
+const EASE_IN_CUBIC: Ease = gsap::POWER2_IN;
 
-/// Semantic tone of a [`Toast`].
+// ---------------------------------------------------------------------------------------------
+// Payload
+
+/// Semantic tone of a [`Toast`] (web `ToastTone`, plus the desktop `Warning`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ToastTone {
+    /// Accent check (the web default).
     #[default]
-    Default,
     Success,
-    Warning,
+    /// Error colour, alert icon.
     Error,
+    /// Muted info icon.
     Info,
+    /// No icon.
+    Neutral,
+    /// Warning colour, attention icon (desktop extra).
+    Warning,
 }
 
 impl ToastTone {
-    fn default_icon(self) -> Option<Icon> {
+    fn icon(self) -> Option<Icon> {
         match self {
-            ToastTone::Default => None,
             ToastTone::Success => Some(Icon::Check),
-            ToastTone::Warning => Some(Icon::Attention),
             ToastTone::Error => Some(Icon::Alert),
             ToastTone::Info => Some(Icon::Info),
+            ToastTone::Warning => Some(Icon::Attention),
+            ToastTone::Neutral => None,
         }
     }
 
+    /// `toast.css`: accent by default, `--mk-error` for errors, `--mk-muted` for info.
     fn icon_color(self, theme: &Theme) -> Rgba {
         let c = theme.colors;
         match self {
-            ToastTone::Default => c.accent,
-            ToastTone::Success => c.success,
-            ToastTone::Warning => c.warning,
+            ToastTone::Success | ToastTone::Neutral => c.accent,
             ToastTone::Error => c.error,
-            ToastTone::Info => c.info,
+            ToastTone::Info => c.muted,
+            ToastTone::Warning => c.warning,
         }
     }
 }
 
-/// Viewport corner/edge where [`Toaster`] anchors its notification stack.
+/// Where [`Toaster`] keeps its deck. The web's is the top centre; the others are desktop extras.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ToastPlacement {
     #[default]
@@ -107,24 +188,42 @@ impl ToastPlacement {
     fn is_top(self) -> bool {
         matches!(self, ToastPlacement::TopCenter | ToastPlacement::TopRight)
     }
+
+    fn is_right(self) -> bool {
+        matches!(self, ToastPlacement::TopRight | ToastPlacement::BottomRight)
+    }
+
+    /// `1` when offsets grow downward (top placements), `-1` when they grow upward.
+    fn dir(self) -> f32 {
+        if self.is_top() { 1.0 } else { -1.0 }
+    }
 }
 
 /// Callback of a [`ToastAction`].
 pub type ToastActionFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
-/// Action button shown inside a [`Toast`].
+/// Action button shown inside a [`Toast`]; pressing it runs `on_click` and closes the toast.
 #[derive(Clone)]
 pub struct ToastAction {
     pub label: SharedString,
     pub on_click: ToastActionFn,
 }
 
-/// A notification payload pushed to [`Toaster`] or rendered statically with [`Toast::card`].
+/// The control a toast grows out of (see [`Toast::origin`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Origin {
+    bounds: Bounds<Pixels>,
+    color: Option<Rgba>,
+    radius: Option<f32>,
+}
+
+/// A toast: what [`Toaster::push`] shows (or [`Toast::card`] previews).
 ///
 /// ```ignore
-/// let toast = Toast::success("Archivo guardado")
-///     .description("Se sincronizó con el workspace.")
-///     .action("Deshacer", |_, _| {});
+/// Toast::new("Archivo guardado")
+///     .origin(save_button_bounds)
+///     .action("Deshacer", |_, _| {})
+///     .duration(Duration::from_secs(6));
 /// ```
 #[derive(Clone)]
 pub struct Toast {
@@ -132,75 +231,88 @@ pub struct Toast {
     message: SharedString,
     description: Option<SharedString>,
     tone: ToastTone,
+    show_icon: bool,
     icon: Option<Icon>,
     action: Option<ToastAction>,
     dismissible: bool,
     duration: Option<Duration>,
-    persistent: bool,
+    origin: Option<Origin>,
 }
 
 impl Toast {
-    /// Creates a toast with [`ToastTone::Default`], `dismissible: true`, and the toaster's
-    /// default auto-dismiss duration.
+    /// A [`ToastTone::Success`] toast with the toaster's default duration (4 s).
     pub fn new(message: impl Into<SharedString>) -> Self {
         Self {
             id: None,
             message: message.into(),
             description: None,
-            tone: ToastTone::Default,
+            tone: ToastTone::Success,
+            show_icon: true,
             icon: None,
             action: None,
             dismissible: true,
             duration: None,
-            persistent: false,
+            origin: None,
         }
     }
 
-    /// Creates a [`ToastTone::Success`] toast.
+    /// A [`ToastTone::Success`] toast (same as [`Toast::new`]).
     pub fn success(message: impl Into<SharedString>) -> Self {
-        Self::new(message).tone(ToastTone::Success)
+        Self::new(message)
     }
 
-    /// Creates a [`ToastTone::Warning`] toast.
-    pub fn warning(message: impl Into<SharedString>) -> Self {
-        Self::new(message).tone(ToastTone::Warning)
-    }
-
-    /// Creates a [`ToastTone::Error`] toast.
+    /// A [`ToastTone::Error`] toast.
     pub fn error(message: impl Into<SharedString>) -> Self {
         Self::new(message).tone(ToastTone::Error)
     }
 
-    /// Creates a [`ToastTone::Info`] toast.
+    /// A [`ToastTone::Info`] toast.
     pub fn info(message: impl Into<SharedString>) -> Self {
         Self::new(message).tone(ToastTone::Info)
     }
 
-    /// Explicit identifier; pushing a toast with an existing id replaces it.
+    /// A [`ToastTone::Neutral`] toast (no icon).
+    pub fn neutral(message: impl Into<SharedString>) -> Self {
+        Self::new(message).tone(ToastTone::Neutral)
+    }
+
+    /// A [`ToastTone::Warning`] toast.
+    pub fn warning(message: impl Into<SharedString>) -> Self {
+        Self::new(message).tone(ToastTone::Warning)
+    }
+
+    /// Explicit id; pushing a toast with the id of a live one replaces it.
     pub fn id(mut self, id: impl Into<SharedString>) -> Self {
         self.id = Some(id.into());
         self
     }
 
-    /// Secondary description text displayed under the main message.
+    /// Second line under the message (desktop extra; the web toast is one line).
     pub fn description(mut self, description: impl Into<SharedString>) -> Self {
         self.description = Some(description.into());
         self
     }
 
-    /// Sets the semantic [`ToastTone`].
+    /// The [`ToastTone`].
     pub fn tone(mut self, tone: ToastTone) -> Self {
         self.tone = tone;
         self
     }
 
-    /// Overrides the leading icon (`Default` has none unless explicitly set).
-    pub fn icon(mut self, icon: Icon) -> Self {
-        self.icon = Some(icon);
+    /// Shows the tone's icon (default `true`, web option `icon`).
+    pub fn show_icon(mut self, show: bool) -> Self {
+        self.show_icon = show;
         self
     }
 
-    /// Adds an inline action button (also dismisses the toast when clicked inside [`Toaster`]).
+    /// Replaces the tone's icon with `icon`.
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self.show_icon = true;
+        self
+    }
+
+    /// An action button: pressing it runs `on_click`, then closes the toast.
     pub fn action(
         mut self,
         label: impl Into<SharedString>,
@@ -213,27 +325,52 @@ impl Toast {
         self
     }
 
-    /// Controls whether the circular close button is shown (default `true`).
+    /// Shows the close button (default `true`).
     pub fn dismissible(mut self, dismissible: bool) -> Self {
         self.dismissible = dismissible;
         self
     }
 
-    /// Custom auto-dismiss duration (clears [`Toast::persistent`]).
+    /// Time on screen; `Duration::ZERO` keeps it until dismissed (web `duration: 0`).
     pub fn duration(mut self, duration: Duration) -> Self {
         self.duration = Some(duration);
-        self.persistent = false;
         self
     }
 
-    /// Keeps the toast open until explicitly dismissed by the user or caller.
-    pub fn persistent(mut self) -> Self {
-        self.persistent = true;
-        self.duration = None;
+    /// Keeps the toast until dismissed (`duration(Duration::ZERO)`).
+    pub fn persistent(self) -> Self {
+        self.duration(Duration::ZERO)
+    }
+
+    /// The control the toast grows out of, in window coordinates (web `origin`). Measure it when
+    /// the control is pressed (`canvas` / `bounds_of`).
+    pub fn origin(mut self, bounds: Bounds<Pixels>) -> Self {
+        self.origin = Some(Origin {
+            bounds,
+            color: None,
+            radius: None,
+        });
         self
     }
 
-    /// Static preview card for docs, galleries, and layout audits.
+    /// The origin control's fill and corner radius: the toast starts with them and hands over to
+    /// its own (web reads them from the control's computed style). Call after [`Toast::origin`].
+    pub fn origin_style(mut self, color: Rgba, radius: f32) -> Self {
+        if let Some(o) = &mut self.origin {
+            o.color = Some(color);
+            o.radius = Some(radius);
+        }
+        self
+    }
+
+    fn leading_icon(&self) -> Option<Icon> {
+        if !self.show_icon {
+            return None;
+        }
+        self.icon.or_else(|| self.tone.icon())
+    }
+
+    /// A static card (docs, galleries, layout audits): the toast at rest, not interactive.
     pub fn card(theme: &Theme, toast: &Toast) -> AnyElement {
         let base_id = toast.id.clone().unwrap_or_else(|| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -242,131 +379,564 @@ impl Toast {
             toast.description.as_ref().map(|d| d.as_ref()).hash(&mut h);
             SharedString::from(format!("card-{:x}", h.finish()))
         });
-        ToastCard {
-            id: base_id,
-            theme: *theme,
-            toast: toast.clone(),
-            interactive: false,
-            on_dismiss: None,
-            on_action_after: None,
-            on_press: None,
-            on_wheel: None,
-        }
-        .into_any_element()
+        div()
+            .rounded(px(RADIUS))
+            .bg(theme.colors.surface_4)
+            .shadow(shadow::TOAST.layers(1.0))
+            .child(ToastBody {
+                id: base_id,
+                theme: *theme,
+                toast: toast.clone(),
+                letters: None,
+                dismiss_label: SharedString::new_static("Cerrar"),
+                on_dismiss: None,
+                on_action_after: None,
+            })
+            .into_any_element()
     }
 }
 
-type VoidFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
-type PressFn = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App) + 'static>;
-type WheelFn = Rc<dyn Fn(&ScrollWheelEvent, &mut Window, &mut App) + 'static>;
+// ---------------------------------------------------------------------------------------------
+// Pure motion pieces
 
+/// The web `springEase(ratio, velocity)` (`core/channels.ts`): a damped spring normalised to
+/// progress `0..=1`, starting with `velocity`.
+fn spring_ease(ratio: f32, velocity: f32, t: f32) -> f32 {
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let damping = ratio.clamp(0.05, 0.999);
+    let stiffness = 5.6_f32;
+    let frequency = (stiffness / damping) * (1.0 - damping * damping).sqrt();
+    let phase = (velocity - stiffness) / frequency;
+    1.0 + (-stiffness * t).exp() * (-(frequency * t).cos() + phase * (frequency * t).sin())
+}
+
+/// Offset of the origin travel `t` seconds in: a 144 / 14 spring (mass 1) from `x0` with initial
+/// velocity `v0`, towards 0 (closed form of the web's integrated spring).
+fn travel_at(x0: f32, v0: f32, t: f32) -> f32 {
+    let w0 = TRAVEL_STIFFNESS.sqrt();
+    let zeta = TRAVEL_DAMPING / (2.0 * w0);
+    let wd = w0 * (1.0 - zeta * zeta).sqrt();
+    let decay = (-zeta * w0 * t).exp();
+    decay * (x0 * (wd * t).cos() + (v0 + zeta * w0 * x0) / wd * (wd * t).sin())
+}
+
+/// Whether the travel from `x0` / `v0` has settled (under half a pixel) `t` seconds in.
+fn travel_settled(x0: f32, v0: f32, t: f32) -> bool {
+    let w0 = TRAVEL_STIFFNESS.sqrt();
+    let zeta = TRAVEL_DAMPING / (2.0 * w0);
+    let wd = w0 * (1.0 - zeta * zeta).sqrt();
+    let envelope = (x0.abs() + (v0.abs() + zeta * w0 * x0.abs()) / wd) * (-zeta * w0 * t).exp();
+    envelope < 0.5
+}
+
+/// Progress of a tween of `dur` starting `delay` into `elapsed`, eased (`1.0` past its end).
+fn eased(elapsed: Duration, delay: Duration, dur: Duration, curve: Ease) -> f32 {
+    let t = elapsed.saturating_sub(delay).as_secs_f32() / dur.as_secs_f32();
+    if t >= 1.0 {
+        1.0
+    } else {
+        curve.solve(t.max(0.0))
+    }
+}
+
+/// Where a live toast rests: index 0 is the newest, on top (web `layout`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Slot {
+    y: f32,
+    scale: f32,
+    opacity: f32,
+    visible: bool,
+}
+
+fn layout(count: usize, expanded: bool, heights: &[f32]) -> Vec<Slot> {
+    let mut offset = 0.0;
+    (0..count)
+        .map(|index| {
+            if expanded {
+                let slot = Slot {
+                    y: offset,
+                    scale: 1.0,
+                    opacity: 1.0,
+                    visible: true,
+                };
+                offset += heights.get(index).copied().unwrap_or(MIN_HEIGHT) + GAP;
+                return slot;
+            }
+            let visible = index < MAX_VISIBLE;
+            Slot {
+                y: index as f32 * PEEK,
+                scale: (1.0 - index as f32 * SCALE_STEP).max(MIN_SCALE),
+                opacity: if visible { 1.0 } else { 0.0 },
+                visible,
+            }
+        })
+        .collect()
+}
+
+/// One frame of the origin morph, relative to the toast's resting rect (its top-left is `0, 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MorphPose {
+    rect: Bounds<Pixels>,
+    radius: f32,
+    /// How far the colour handed over from the opener's to the toast's (`0..=1`).
+    color: f32,
+    content_opacity: f32,
+    shadow: f32,
+    running: bool,
+}
+
+fn morph_pose(
+    origin: &Origin,
+    rest: Bounds<Pixels>,
+    center: Point<Pixels>,
+    el: Duration,
+) -> MorphPose {
+    let start = origin.bounds;
+    let x0 = f32::from(start.origin.x - rest.origin.x);
+    let y0 = f32::from(start.origin.y - rest.origin.y);
+    // Kicked towards the middle of the window (`towardX` / `towardY`).
+    let toward_x = if start.center().x < center.x {
+        1.0
+    } else {
+        -1.0
+    };
+    let toward_y = if start.center().y < center.y {
+        1.0
+    } else {
+        -1.0
+    };
+    let (vx, vy) = (TRAVEL_KICK * toward_x, TRAVEL_KICK * toward_y);
+    let t = el.as_secs_f32();
+    let s = eased(el, Duration::ZERO, MORPH_SIZE, ease::LIQUID_SIZE);
+    let w = motion::lerp(f32::from(start.size.width), f32::from(rest.size.width), s);
+    let h = motion::lerp(f32::from(start.size.height), f32::from(rest.size.height), s);
+    let start_radius = origin
+        .radius
+        .unwrap_or(0.0)
+        .min(f32::from(start.size.height) * 0.5);
+    let r = eased(el, Duration::ZERO, MORPH_RADIUS, EASE_OUT);
+    let content = eased(el, Duration::ZERO, MORPH_CONTENT, EASE_OUT);
+    let color = eased(el, MORPH_COLOR_DELAY, MORPH_COLOR, CSS_EASE_OUT);
+    let settled = el >= MORPH_SAFETY
+        || (el >= MORPH_COLOR_DELAY + MORPH_COLOR.max(MORPH_RADIUS)
+            && travel_settled(x0, vx, t)
+            && travel_settled(y0, vy, t));
+    if settled {
+        return MorphPose {
+            rect: Bounds::new(point(px(0.0), px(0.0)), rest.size),
+            radius: RADIUS,
+            color: 1.0,
+            content_opacity: 1.0,
+            shadow: 1.0,
+            running: false,
+        };
+    }
+    MorphPose {
+        rect: Bounds::new(
+            point(px(travel_at(x0, vx, t)), px(travel_at(y0, vy, t))),
+            size(px(w), px(h)),
+        ),
+        radius: motion::lerp(start_radius, RADIUS, r),
+        color,
+        // The content fades in with the colour and out of its 8 px blur (`e²`).
+        content_opacity: color * content * content,
+        shadow: eased(el, MORPH_SHADOW_DELAY, MORPH_SHADOW, CSS_EASE_OUT),
+        running: true,
+    }
+}
+
+/// Rise (`0..=1` of the line, `1` = fully below) and opacity of letter `i`, `el` after the toast
+/// entered.
+fn letter_pose(i: usize, el: Duration) -> (f32, f32) {
+    let delay = CHARS_DELAY + CHARS_STAGGER.saturating_mul(u32::try_from(i).unwrap_or(u32::MAX));
+    let e = eased(el, delay, CHARS, EASE_OUT_CUBIC).clamp(0.0, 1.0);
+    (CHARS_RISE * (1.0 - e), e * e)
+}
+
+/// How long the letter reveal of `letters` letters lasts.
+fn letters_total(letters: usize) -> Duration {
+    CHARS_DELAY
+        + CHARS_STAGGER.saturating_mul(u32::try_from(letters.saturating_sub(1)).unwrap_or(0))
+        + CHARS
+}
+
+// ---------------------------------------------------------------------------------------------
+// The deck: toasts, timers and the open / folded state (pure, `store.ts` + the deck of
+// `engine.ts`)
+
+/// A toast's timer (web `toastTimers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timer {
+    /// `duration: 0`: stays until dismissed.
+    Persistent,
+    Running {
+        deadline: Instant,
+    },
+    Paused {
+        remaining: Duration,
+    },
+}
+
+impl Timer {
+    fn pause(&mut self, now: Instant) {
+        if let Timer::Running { deadline } = *self {
+            *self = Timer::Paused {
+                remaining: deadline.saturating_duration_since(now),
+            };
+        }
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if let Timer::Paused { remaining } = *self {
+            *self = Timer::Running {
+                deadline: now + remaining,
+            };
+        }
+    }
+}
+
+/// Whether the deck is folded, spread, or spread with a fold scheduled (150 ms after leaving).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeckState {
+    Folded,
+    Open,
+    Folding { at: Instant },
+}
+
+struct Item {
+    id: SharedString,
+    toast: Toast,
+    pushed_at: Instant,
+    /// When its exit started (`closing` in the store).
+    closing_at: Option<Instant>,
+    timer: Timer,
+}
+
+struct Deck {
+    /// Oldest first (the store's order).
+    items: Vec<Item>,
+    state: DeckState,
+    /// Set when the deck opened or folded: the next relayout springs with the cascade.
+    toggled: bool,
+}
+
+impl Deck {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            state: DeckState::Folded,
+            toggled: false,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        !matches!(self.state, DeckState::Folded)
+    }
+
+    /// Live toasts, newest first.
+    fn live(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().rev().filter(|i| i.closing_at.is_none())
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut Item> {
+        self.items.iter_mut().find(|i| i.id.as_ref() == id)
+    }
+
+    /// Adds a toast (replacing a live one with the same id); closes the oldest live toasts beyond
+    /// [`LIMIT`]. Under `reduced` closed toasts leave at once.
+    fn push(
+        &mut self,
+        id: SharedString,
+        toast: Toast,
+        duration: Duration,
+        now: Instant,
+        reduced: bool,
+    ) {
+        self.items.retain(|i| i.id != id);
+        let live: Vec<SharedString> = self
+            .items
+            .iter()
+            .filter(|i| i.closing_at.is_none())
+            .map(|i| i.id.clone())
+            .collect();
+        let extra = (live.len() + 1).saturating_sub(LIMIT);
+        for old in live.iter().take(extra) {
+            self.dismiss(old, now, reduced);
+        }
+        let timer = if duration.is_zero() {
+            Timer::Persistent
+        } else if self.is_open() {
+            Timer::Paused {
+                remaining: duration,
+            }
+        } else {
+            Timer::Running {
+                deadline: now + duration,
+            }
+        };
+        self.items.push(Item {
+            id,
+            toast,
+            pushed_at: now,
+            closing_at: None,
+            timer,
+        });
+    }
+
+    /// Starts the exit of `id`. `false` when it is not live.
+    fn dismiss(&mut self, id: &str, now: Instant, reduced: bool) -> bool {
+        let Some(ix) = self
+            .items
+            .iter()
+            .position(|i| i.id.as_ref() == id && i.closing_at.is_none())
+        else {
+            return false;
+        };
+        if reduced {
+            self.items.remove(ix);
+        } else {
+            self.items[ix].closing_at = Some(now);
+        }
+        if self.live().next().is_none() {
+            self.state = DeckState::Folded;
+        }
+        true
+    }
+
+    /// Pointer over a toast: spread the deck and pause every timer.
+    fn open(&mut self, now: Instant) {
+        match self.state {
+            DeckState::Open => {}
+            DeckState::Folding { .. } => self.state = DeckState::Open,
+            DeckState::Folded => {
+                self.state = DeckState::Open;
+                self.toggled = true;
+                for item in &mut self.items {
+                    item.timer.pause(now);
+                }
+            }
+        }
+    }
+
+    /// Pointer left: fold 150 ms later.
+    fn leave(&mut self, now: Instant) {
+        if self.state == DeckState::Open {
+            self.state = DeckState::Folding {
+                at: now + COLLAPSE_DELAY,
+            };
+        }
+    }
+
+    /// A gesture holds this toast's timer.
+    fn hold(&mut self, id: &str, now: Instant) {
+        if let Some(item) = self.get_mut(id) {
+            item.timer.pause(now);
+        }
+    }
+
+    /// The gesture ended without dismissing: the timer runs again unless the deck is open.
+    fn release(&mut self, id: &str, now: Instant) {
+        if self.is_open() {
+            return;
+        }
+        if let Some(item) = self.get_mut(id) {
+            item.timer.resume(now);
+        }
+    }
+
+    /// Folds a due deck, closes expired toasts and drops finished exits. `true` when the list
+    /// or the deck changed.
+    fn advance(&mut self, now: Instant, reduced: bool) -> bool {
+        let mut changed = false;
+        if let DeckState::Folding { at } = self.state
+            && at <= now
+        {
+            self.state = DeckState::Folded;
+            self.toggled = true;
+            for item in &mut self.items {
+                item.timer.resume(at);
+            }
+            changed = true;
+        }
+        let expired: Vec<(SharedString, Instant)> = self
+            .items
+            .iter()
+            .filter(|i| i.closing_at.is_none())
+            .filter_map(|i| match i.timer {
+                Timer::Running { deadline } if deadline <= now => Some((i.id.clone(), deadline)),
+                _ => None,
+            })
+            .collect();
+        for (id, deadline) in expired {
+            changed |= self.dismiss(&id, deadline, reduced);
+        }
+        let before = self.items.len();
+        self.items
+            .retain(|i| i.closing_at.is_none_or(|at| at + EXIT > now && !reduced));
+        changed || self.items.len() != before
+    }
+
+    /// The next instant something changes by itself (a timer, the fold, an exit ending).
+    fn next_deadline(&self) -> Option<Instant> {
+        let fold = match self.state {
+            DeckState::Folding { at } => Some(at),
+            _ => None,
+        };
+        self.items
+            .iter()
+            .filter_map(|i| match (i.closing_at, i.timer) {
+                (Some(at), _) => Some(at + EXIT),
+                (None, Timer::Running { deadline }) => Some(deadline),
+                _ => None,
+            })
+            .chain(fold)
+            .min()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Card body
+
+type VoidFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
+
+/// The row inside the shell: icon, message, action, close (`.mk-toast__body`).
 #[derive(IntoElement)]
-struct ToastCard {
+struct ToastBody {
     id: SharedString,
     theme: Theme,
     toast: Toast,
-    interactive: bool,
+    /// Letter reveal: `Some(elapsed since the toast entered)` while it runs.
+    letters: Option<Duration>,
+    dismiss_label: SharedString,
     on_dismiss: Option<VoidFn>,
     on_action_after: Option<VoidFn>,
-    on_press: Option<PressFn>,
-    on_wheel: Option<WheelFn>,
 }
 
-impl RenderOnce for ToastCard {
+impl ToastBody {
+    fn message(&self) -> AnyElement {
+        let label = tokens::type_scale::LABEL_LARGE;
+        let line = label.size * label.relative_line_height();
+        let Some(el) = self.letters else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(self.toast.message.clone())
+                .into_any_element();
+        };
+        // One box per letter; words stay together, spaces are gaps (letters only are counted,
+        // as the web splits only the letters into spans).
+        let mut row = div()
+            .flex_1()
+            .flex()
+            .flex_row()
+            .items_end()
+            .whitespace_nowrap();
+        let mut ix = 0;
+        for (w, word) in self.toast.message.split(' ').enumerate() {
+            if w > 0 {
+                row = row.child(div().flex_none().w(px(label.size * 0.27)));
+            }
+            for ch in word.chars() {
+                let (rise, opacity) = letter_pose(ix, el);
+                ix += 1;
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .relative()
+                        .top(px(rise * line))
+                        .opacity(opacity)
+                        .child(SharedString::from(ch.to_string())),
+                );
+            }
+        }
+        row.into_any_element()
+    }
+}
+
+impl RenderOnce for ToastBody {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = self.theme.colors;
         let ty = self.theme.typography;
-        let leading_icon = self.toast.icon.or_else(|| self.toast.tone.default_icon());
-        let icon_color = self.toast.tone.icon_color(&self.theme);
-        let ring_color = self.theme.focus_ring();
-
-        let label_style = tokens::type_scale::LABEL_LARGE;
+        let label = tokens::type_scale::LABEL_LARGE;
         let desc_style = tokens::type_scale::BODY_SMALL;
+        let ring = self.theme.focus_ring();
+        let interactive = self.on_dismiss.is_some();
 
-        let mut text_col = div()
+        let text = div()
             .flex_1()
-            .min_w(px(0.0))
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child(
-                div()
-                    .text_size(px(label_style.size))
-                    .font_weight(label_style.font_weight())
-                    .line_height(relative(label_style.relative_line_height()))
-                    .text_color(c.text)
-                    .child(self.toast.message.clone()),
-            );
+            .child(self.message())
+            .when_some(self.toast.description.clone(), |d, desc| {
+                d.child(
+                    div()
+                        .text_size(px(desc_style.size))
+                        .font_weight(desc_style.font_weight())
+                        .line_height(relative(desc_style.relative_line_height()))
+                        .text_color(c.muted)
+                        .child(desc),
+                )
+            });
 
-        if let Some(desc) = &self.toast.description {
-            text_col = text_col.child(
-                div()
-                    .text_size(px(desc_style.size))
-                    .font_weight(desc_style.font_weight())
-                    .line_height(relative(desc_style.relative_line_height()))
-                    .text_color(c.muted)
-                    .child(desc.clone()),
-            );
-        }
-
-        let action_btn = self.toast.action.as_ref().map(|action| {
+        let action = self.toast.action.as_ref().map(|action| {
             let action_id =
                 ElementId::from(SharedString::from(format!("toast-{}-action", self.id)));
-            let hover_bg = state_layer(ring_color, c.surface_3, Interaction::Hover);
-            let press_bg = state_layer(ring_color, c.surface_3, Interaction::Press);
-            let focus = self
-                .interactive
-                .then(|| focus::handle(window, cx, &action_id));
+            let hover = Rgba {
+                a: 0.10,
+                ..c.accent
+            };
+            let press = Rgba {
+                a: 0.16,
+                ..c.accent
+            };
+            let focus = interactive.then(|| focus::handle(window, cx, &action_id));
             let on_click = action.on_click.clone();
             let after = self.on_action_after.clone();
-            let mut btn = div()
+            let btn = div()
                 .id(action_id.clone())
-                .occlude()
                 .flex_none()
                 .h(px(32.0))
                 .px(px(12.0))
                 .rounded_full()
                 .flex()
-                .flex_row()
                 .items_center()
-                .justify_center()
-                .text_color(ring_color)
-                .text_size(px(label_style.size))
-                .font_weight(FontWeight::MEDIUM)
-                .line_height(relative(label_style.relative_line_height()))
+                .text_color(c.accent)
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(press_bg))
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(press))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
                 })
+                .when(interactive, |d| {
+                    d.on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_click(window, cx);
+                        if let Some(after) = &after {
+                            after(window, cx);
+                        }
+                    })
+                })
                 .child(action.label.clone());
-
-            if self.interactive {
-                btn = btn.on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_click(window, cx);
-                    if let Some(after) = &after {
-                        after(window, cx);
-                    }
-                });
-            }
-            focus::wire(btn, focus, &action_id, 16.0, ring_color)
+            focus::wire(btn, focus, &action_id, 16.0, ring)
         });
 
-        let dismiss_btn = self.toast.dismissible.then(|| {
+        let dismiss = self.toast.dismissible.then(|| {
             let dismiss_id =
                 ElementId::from(SharedString::from(format!("toast-{}-dismiss", self.id)));
-            let hover_bg = state_layer(c.text, c.surface_3, Interaction::Hover);
-            let press_bg = state_layer(c.text, c.surface_3, Interaction::Press);
-            let focus = (self.interactive && self.on_dismiss.is_some())
-                .then(|| focus::handle(window, cx, &dismiss_id));
+            let hover = Rgba { a: 0.12, ..c.text };
+            let focus = interactive.then(|| focus::handle(window, cx, &dismiss_id));
             let on_dismiss = self.on_dismiss.clone();
-            let mut btn = div()
+            let btn = div()
                 .id(dismiss_id.clone())
-                .occlude()
                 .size(px(28.0))
                 .flex_none()
                 .rounded_full()
@@ -374,88 +944,55 @@ impl RenderOnce for ToastCard {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(press_bg))
+                .hover(move |s| s.bg(hover))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
                 })
+                .when_some(on_dismiss, |d, cb| {
+                    d.on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        cb(window, cx);
+                    })
+                    .tooltip(Tooltip::text(&self.theme, self.dismiss_label.clone()))
+                })
                 .child(icon(Icon::Close, 14.0, c.muted));
-
-            if let Some(cb) = on_dismiss {
-                btn = btn.on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    cb(window, cx);
-                });
-            }
-            focus::wire(btn, focus, &dismiss_id, 14.0, ring_color)
+            focus::wire(btn, focus, &dismiss_id, 14.0, ring)
         });
 
-        let pad_v = if self.toast.description.is_some() {
-            10.0
-        } else {
-            8.0
-        };
-        let pad_r = if self.toast.dismissible || self.toast.action.is_some() {
-            8.0
-        } else {
-            16.0
-        };
-
-        let card_id = ElementId::from(SharedString::from(format!("toast-{}", self.id)));
-        let card_sel = card_id.to_string();
-        // The card occludes what is behind it, which also hides it from its ancestors' hover and
-        // mouse-down hit tests: so the drag starts here, on the card itself (buttons inside stop
-        // the press before it gets here).
-        let on_press = self.on_press.clone();
-        let on_wheel = self.on_wheel.clone();
-        let el = div()
-            .id(card_id)
-            .debug_selector(move || card_sel)
-            .occlude()
-            .when_some(on_press, |d, f| {
-                d.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                    f(ev.position, window, cx);
-                })
-            })
-            .when_some(on_wheel, |d, f| {
-                d.on_scroll_wheel(move |ev, window, cx| {
-                    f(ev, window, cx);
-                })
-            })
-            .min_w(px(TOAST_MIN_W))
-            .max_w(px(TOAST_MAX_W))
-            .min_h(px(TOAST_MIN_H))
+        let body = div()
+            .min_h(px(MIN_HEIGHT))
             .pl(px(16.0))
-            .pr(px(pad_r))
-            .py(px(pad_v))
-            .rounded(px(TOAST_RADIUS))
-            .bg(c.surface_3)
-            .border_1()
-            .border_color(c.outline_soft)
-            .shadow(elevation::shadow(&self.theme))
-            .text_color(c.text)
-            .font_family(ty.ui_family)
+            .pr(px(if dismiss.is_some() || action.is_some() {
+                8.0
+            } else {
+                16.0
+            }))
+            .py(px(8.0))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .when_some(leading_icon, |d, ic| {
+            .font_family(ty.ui_family)
+            .text_size(px(label.size))
+            .font_weight(FontWeight::MEDIUM)
+            .line_height(relative(label.relative_line_height()))
+            .text_color(c.text)
+            .when_some(self.toast.leading_icon(), |d, ic| {
                 d.child(
                     div()
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(ic, 16.0, icon_color)),
+                        .child(icon(ic, ICON_SIZE, self.toast.tone.icon_color(&self.theme))),
                 )
             })
-            .child(text_col)
-            .when_some(action_btn, |d, btn| d.child(btn))
-            .when_some(dismiss_btn, |d, btn| d.child(btn));
-
+            .child(text)
+            .children(action)
+            .children(dismiss);
         mark(
-            el,
+            body,
             BoxKind::Widget,
             format!("toast:{}", self.toast.message),
             false,
@@ -463,91 +1000,100 @@ impl RenderOnce for ToastCard {
     }
 }
 
-struct DragState {
-    id: SharedString,
-    start_x: f32,
-    start_y: f32,
-    offset_x: f32,
-    offset_y: f32,
-}
+// ---------------------------------------------------------------------------------------------
+// Toaster
 
-struct WheelState {
-    id: SharedString,
-    offset_y: f32,
-    last_at: Instant,
+/// What a card is doing besides resting in its slot.
+#[derive(Clone, Copy, Debug)]
+enum Gesture {
+    /// Pointer pressed on the card: `offset` is the swipe (toward the deck's edge is negative).
+    Drag { start_y: f32, offset: f32 },
+    /// Wheel turning over the card.
+    Wheel { offset: f32, last_at: Instant },
 }
 
 #[derive(Clone, Copy)]
-struct DeckCardAnim {
+struct CardState {
     y: Tween<f32>,
     scale: Tween<f32>,
     opacity: Tween<f32>,
+    /// A swipe springing back to its slot.
+    back: Tween<f32>,
+    size: Option<Size<Pixels>>,
+    /// The origin morph started (once the card was measured).
+    morph_at: Option<Instant>,
+    /// Where the card was when its exit started.
+    exit_from: Option<f32>,
 }
 
-/// Entity-backed notification stack powered by [`ToastManager`].
-///
-/// Mount `toaster.clone()` once near the root of a view; [`Toaster::render`] places visible toasts
-/// in a deferred overlay layer (`with_priority(20)`).
+impl CardState {
+    fn new(slot: Slot) -> Self {
+        Self {
+            y: Tween::new(slot.y),
+            scale: Tween::new(slot.scale),
+            opacity: Tween::new(slot.opacity),
+            back: Tween::new(0.0),
+            size: None,
+            morph_at: None,
+            exit_from: None,
+        }
+    }
+}
+
+/// The toast deck. Mount the entity once per window (it renders a deferred layer above dialogs)
+/// and [`push`](Self::push) toasts into it.
 ///
 /// ```ignore
-/// let toaster = cx.new(|cx| Toaster::new(theme, cx).with_placement(ToastPlacement::TopRight));
+/// let toaster = cx.new(|cx| Toaster::new(theme, cx));
 /// toaster.update(cx, |t, cx| {
-///     t.push(Toast::success("Cambios guardados"), cx);
+///     t.push(Toast::new("Cambios guardados"), cx);
 /// });
 /// ```
 pub struct Toaster {
     theme: Theme,
-    config: ToastConfig,
     placement: ToastPlacement,
-    manager: ToastManager<SharedString, Toast>,
-    paused: bool,
-    expanded: bool,
-    timer_gen: u64,
-    scheduled_deadline: Option<std::time::Instant>,
+    default_duration: Duration,
+    dismiss_label: SharedString,
+    deck: Deck,
     next_id: u64,
-    drag: Option<DragState>,
-    wheel: Option<WheelState>,
-    snap_x: HashMap<SharedString, Tween<f32>>,
-    snap_y: HashMap<SharedString, Tween<f32>>,
-    measured_sizes: HashMap<SharedString, Size<Pixels>>,
-    exit_origins: HashMap<SharedString, (f32, f32, f32, f32)>,
-    deck_anims: HashMap<SharedString, DeckCardAnim>,
+    cards: HashMap<SharedString, CardState>,
+    gesture: Option<(SharedString, Gesture)>,
+    timer_gen: u64,
+    scheduled: Option<Instant>,
 }
 
 impl Toaster {
-    /// Creates a new [`Toaster`] with [`ToastConfig::default`] and [`ToastPlacement::TopCenter`].
+    /// An empty deck at [`ToastPlacement::TopCenter`], 4 s per toast, close label "Cerrar".
     pub fn new(theme: Theme, _cx: &mut Context<Self>) -> Self {
-        let config = ToastConfig::default();
         Self {
             theme,
-            config,
             placement: ToastPlacement::default(),
-            manager: ToastManager::new(Self::effective_config(config)),
-            paused: false,
-            expanded: false,
-            timer_gen: 0,
-            scheduled_deadline: None,
+            default_duration: DEFAULT_DURATION,
+            dismiss_label: SharedString::new_static("Cerrar"),
+            deck: Deck::new(),
             next_id: 0,
-            drag: None,
-            wheel: None,
-            snap_x: HashMap::new(),
-            snap_y: HashMap::new(),
-            measured_sizes: HashMap::new(),
-            exit_origins: HashMap::new(),
-            deck_anims: HashMap::new(),
+            cards: HashMap::new(),
+            gesture: None,
+            timer_gen: 0,
+            scheduled: None,
         }
     }
 
-    /// Replaces the timing and capacity [`ToastConfig`].
-    pub fn with_config(mut self, config: ToastConfig) -> Self {
-        self.config = config;
-        self.manager = ToastManager::new(Self::effective_config(config));
+    /// Starting [`ToastPlacement`].
+    pub fn with_placement(mut self, placement: ToastPlacement) -> Self {
+        self.placement = placement;
         self
     }
 
-    /// Sets the initial [`ToastPlacement`].
-    pub fn with_placement(mut self, placement: ToastPlacement) -> Self {
-        self.placement = placement;
+    /// Time on screen of toasts without their own [`Toast::duration`] (default 4 s).
+    pub fn with_default_duration(mut self, duration: Duration) -> Self {
+        self.default_duration = duration;
+        self
+    }
+
+    /// Name of the close button, shown as its tooltip (web `labels.dismiss`, default "Cerrar").
+    pub fn with_dismiss_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.dismiss_label = label.into();
         self
     }
 
@@ -556,7 +1102,7 @@ impl Toaster {
         self.placement
     }
 
-    /// Updates [`ToastPlacement`] and re-renders.
+    /// Moves the deck.
     pub fn set_placement(&mut self, placement: ToastPlacement, cx: &mut Context<Self>) {
         if self.placement != placement {
             self.placement = placement;
@@ -564,7 +1110,7 @@ impl Toaster {
         }
     }
 
-    /// Updates the [`Theme`] for all active and future toasts.
+    /// Changes the theme of every toast.
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         if self.theme != theme {
             self.theme = theme;
@@ -572,755 +1118,627 @@ impl Toaster {
         }
     }
 
-    fn effective_config(config: ToastConfig) -> ToastConfig {
-        if motion::reduced_motion() {
-            ToastConfig {
-                enter_duration: Duration::ZERO,
-                exit_duration: Duration::ZERO,
-                ..config
-            }
-        } else {
-            config
-        }
+    /// Changes the close button's label.
+    pub fn set_dismiss_label(&mut self, label: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.dismiss_label = label.into();
+        cx.notify();
     }
 
-    /// Pushes a [`Toast`] onto the stack, returning its resolved id.
-    ///
-    /// If `toast.id(...)` was not called, an automatic id is generated. Pushing a toast with the
-    /// same id as an existing entry replaces it.
+    /// Shows `toast` and returns its id (its own [`Toast::id`] or a generated one). A sixth live
+    /// toast closes the oldest.
     pub fn push(&mut self, toast: Toast, cx: &mut Context<Self>) -> SharedString {
         let now = motion::now();
-        self.manager.advance(now, self.paused);
-        if self.manager.is_empty() {
-            // Re-sync effective durations when starting from empty so dynamic reduced-motion
-            // changes take effect cleanly without perturbing existing timers.
-            self.manager = ToastManager::new(Self::effective_config(self.config));
-            self.paused = false;
+        let reduced = motion::reduced_motion();
+        self.deck.advance(now, reduced);
+        let id = toast.id.clone().unwrap_or_else(|| {
+            self.next_id = self.next_id.wrapping_add(1);
+            SharedString::from(format!("auto-{}", self.next_id))
+        });
+        self.cards.remove(&id);
+        if self.gesture.as_ref().is_some_and(|(g, _)| *g == id) {
+            self.gesture = None;
         }
-
-        let id = match toast.id.clone() {
-            Some(id) => id,
-            None => {
-                self.next_id = self.next_id.wrapping_add(1);
-                SharedString::from(format!("auto-{}", self.next_id))
-            }
-        };
-
-        self.snap_x.remove(&id);
-        self.snap_y.remove(&id);
-        self.exit_origins.remove(&id);
-        self.deck_anims.remove(&id);
-        if let Some(d) = &self.drag
-            && d.id == id
-        {
-            self.drag = None;
-        }
-        if let Some(w) = &self.wheel
-            && w.id == id
-        {
-            self.wheel = None;
-        }
-
-        let persistent = toast.persistent;
-        let duration = toast.duration;
-        if persistent {
-            self.manager.push_persistent(id.clone(), toast, now);
-        } else {
-            self.manager.push(id.clone(), toast, duration, now);
-        }
-
-        self.prune_ephemeral_state();
+        let duration = toast.duration.unwrap_or(self.default_duration);
+        self.deck.push(id.clone(), toast, duration, now, reduced);
         self.sync_timer(cx);
         cx.notify();
         id
     }
 
-    /// Starts dismissing the toast with `id`, returning `true` if an active toast was found.
+    /// Starts closing `id`; `false` when it is not on screen.
     pub fn dismiss(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let now = motion::now();
-        self.manager.advance(now, self.paused);
-        let key = SharedString::from(id.to_string());
-        let dismissed = self.manager.dismiss(&key, now);
-        if dismissed {
-            if motion::reduced_motion()
-                && !self.manager.config().exit_duration.is_zero()
-                && self.manager.len() == 1
-            {
-                self.manager.clear();
-            }
-            self.snap_x.remove(&key);
-            self.snap_y.remove(&key);
-            if let Some(d) = &self.drag
-                && d.id == key
-            {
-                self.drag = None;
-            }
-            if let Some(w) = &self.wheel
-                && w.id == key
-            {
-                self.wheel = None;
-            }
-            self.prune_ephemeral_state();
-            if self.manager.is_empty() {
-                self.paused = false;
-                self.expanded = false;
+        let done = self.deck.dismiss(id, now, motion::reduced_motion());
+        if done {
+            if self.gesture.as_ref().is_some_and(|(g, _)| g.as_ref() == id) {
+                self.gesture = None;
             }
             self.sync_timer(cx);
             cx.notify();
         }
-        dismissed
+        done
     }
 
-    /// Dismisses every active toast.
+    /// Closes every toast with its exit animation.
     pub fn dismiss_all(&mut self, cx: &mut Context<Self>) {
-        if self.manager.is_empty() {
-            return;
-        }
         let now = motion::now();
-        self.manager.advance(now, self.paused);
-        if motion::reduced_motion() {
-            self.manager.clear();
-        } else {
-            self.manager.dismiss_all(now);
+        let reduced = motion::reduced_motion();
+        let ids: Vec<SharedString> = self.deck.live().map(|i| i.id.clone()).collect();
+        for id in ids {
+            self.deck.dismiss(&id, now, reduced);
         }
-        self.drag = None;
-        self.wheel = None;
-        self.snap_x.clear();
-        self.snap_y.clear();
-        self.prune_ephemeral_state();
-        if self.manager.is_empty() {
-            self.paused = false;
-            self.expanded = false;
-        }
+        self.gesture = None;
         self.sync_timer(cx);
         cx.notify();
     }
 
-    /// Total number of tracked toasts (including queued or exiting entries).
+    /// Removes every toast at once, without animation (web `toast.clear()`).
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.deck = Deck::new();
+        self.cards.clear();
+        self.gesture = None;
+        self.sync_timer(cx);
+        cx.notify();
+    }
+
+    /// Toasts on screen, including those still leaving.
     pub fn len(&self) -> usize {
-        self.manager.len()
+        self.deck.items.len()
     }
 
-    /// Returns `true` when there are no tracked toasts.
+    /// No toast on screen.
     pub fn is_empty(&self) -> bool {
-        self.manager.is_empty()
+        self.deck.items.is_empty()
     }
 
-    /// Ids of the currently visible toasts in manager order.
+    /// Ids of the live (not leaving) toasts, oldest first.
     pub fn visible_ids(&self) -> Vec<SharedString> {
-        self.manager
-            .visible()
-            .into_iter()
-            .map(|e| e.id.clone())
+        self.deck
+            .items
+            .iter()
+            .filter(|i| i.closing_at.is_none())
+            .map(|i| i.id.clone())
             .collect()
     }
 
-    fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
-        if self.paused == paused && self.expanded == paused {
-            return;
-        }
+    /// Whether the deck is spread (pointer over it, or folding in 150 ms).
+    pub fn is_expanded(&self) -> bool {
+        self.deck.is_open()
+    }
+
+    fn hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
         let now = motion::now();
-        self.manager.advance(now, self.paused);
-        self.paused = paused;
-        self.expanded = paused;
-        self.sync_deck_layout(true, now);
+        if hovered {
+            self.deck.open(now);
+        } else {
+            self.deck.leave(now);
+        }
         self.sync_timer(cx);
         cx.notify();
     }
 
-    fn begin_drag(&mut self, id: &SharedString, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        self.snap_x.remove(id);
-        self.snap_y.remove(id);
-        self.wheel = None;
-        self.drag = Some(DragState {
-            id: id.clone(),
-            start_x: f32::from(pos.x),
-            start_y: f32::from(pos.y),
-            offset_x: 0.0,
-            offset_y: 0.0,
-        });
+    fn begin_drag(&mut self, id: &SharedString, y: f32, cx: &mut Context<Self>) {
+        self.deck.hold(id, motion::now());
+        if let Some(card) = self.cards.get_mut(id) {
+            card.back = Tween::new(0.0);
+        }
+        self.gesture = Some((
+            id.clone(),
+            Gesture::Drag {
+                start_y: y,
+                offset: 0.0,
+            },
+        ));
+        self.sync_timer(cx);
         cx.notify();
     }
 
-    fn update_drag(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(drag) = &mut self.drag else {
-            return;
-        };
-        let dx = f32::from(pos.x) - drag.start_x;
-        let dy = f32::from(pos.y) - drag.start_y;
-        let (next_x, next_y) = if dx.abs() >= dy.abs() {
-            (dx, 0.0)
-        } else {
-            let y = if self.placement.is_top() {
-                if dy < 0.0 { dy } else { dy * DRAG_RESISTANCE }
-            } else if dy > 0.0 {
-                dy
-            } else {
-                dy * DRAG_RESISTANCE
-            };
-            (0.0, y)
-        };
-        if (next_x - drag.offset_x).abs() > 0.1 || (next_y - drag.offset_y).abs() > 0.1 {
-            drag.offset_x = next_x;
-            drag.offset_y = next_y;
-            cx.notify();
+    fn update_drag(&mut self, y: f32, cx: &mut Context<Self>) {
+        let dir = self.placement.dir();
+        if let Some((_, Gesture::Drag { start_y, offset })) = &mut self.gesture {
+            // Toward the deck's edge it follows the pointer; away from it a mouse does not move
+            // it (the web's resistance is for touch).
+            let next = ((y - *start_y) * dir).min(0.0);
+            if (next - *offset).abs() > 0.1 {
+                *offset = next;
+                cx.notify();
+            }
         }
     }
 
-    fn end_drag(&mut self, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag.take() else {
+    fn end_gesture(&mut self, cx: &mut Context<Self>) {
+        let Some((id, gesture)) = self.gesture.take() else {
             return;
         };
-        let is_top = self.placement.is_top();
-        let vertical_dismiss = (is_top && drag.offset_y <= -DRAG_SWIPE_THRESHOLD)
-            || (!is_top && drag.offset_y >= DRAG_SWIPE_THRESHOLD);
-        if drag.offset_x.abs() >= DRAG_DISMISS_THRESHOLD {
-            let dir_x = if drag.offset_x >= 0.0 { 1.0 } else { -1.0 };
-            self.exit_origins
-                .insert(drag.id.clone(), (drag.offset_x, 0.0, dir_x, 0.0));
-            if !self.dismiss(drag.id.as_ref(), cx) {
-                self.exit_origins.remove(&drag.id);
-                cx.notify();
-            }
-            return;
-        }
-        if vertical_dismiss {
-            let dir_y = if is_top { -1.0 } else { 1.0 };
-            self.exit_origins
-                .insert(drag.id.clone(), (0.0, drag.offset_y, 0.0, dir_y));
-            if !self.dismiss(drag.id.as_ref(), cx) {
-                self.exit_origins.remove(&drag.id);
-                cx.notify();
-            }
-            return;
-        }
-        if drag.offset_x.abs() > 0.5 && !motion::reduced_motion() {
-            let mut tw = Tween::new(drag.offset_x);
-            tw.to(0.0, Duration::from_millis(DRAG_SNAP_BACK_MS), ease::POP);
-            self.snap_x.insert(drag.id.clone(), tw);
-        }
-        if drag.offset_y.abs() > 0.5 && !motion::reduced_motion() {
-            let mut tw = Tween::new(drag.offset_y);
-            tw.to(0.0, Duration::from_millis(DRAG_SNAP_BACK_MS), ease::POP);
-            self.snap_y.insert(drag.id, tw);
-        }
-        cx.notify();
-    }
-
-    fn handle_wheel(&mut self, id: &SharedString, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let (offset, threshold) = match gesture {
+            Gesture::Drag { offset, .. } => (offset, SWIPE_DISMISS),
+            Gesture::Wheel { offset, .. } => (offset, WHEEL_DISMISS),
+        };
         let now = motion::now();
-        let dy = f32::from(ev.delta.pixel_delta(px(16.0)).y);
-        let is_top = self.placement.is_top();
-        let mut state = match self.wheel.take() {
-            Some(w) if w.id == *id => w,
+        if offset < -threshold {
+            if let Some(card) = self.cards.get_mut(&id) {
+                card.back = Tween::new(offset);
+            }
+            self.deck.dismiss(&id, now, motion::reduced_motion());
+        } else {
+            if let Some(card) = self.cards.get_mut(&id) {
+                card.back = Tween::new(offset);
+                if motion::reduced_motion() {
+                    card.back.set(0.0);
+                } else {
+                    card.back.to_at(0.0, CANCEL_DURATION, EASE_OUT_CUBIC, now);
+                }
+            }
+            self.deck.release(&id, now);
+        }
+        self.sync_timer(cx);
+        cx.notify();
+    }
+
+    fn wheel(&mut self, id: &SharedString, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let now = motion::now();
+        let dy = f32::from(ev.delta.pixel_delta(px(16.0)).y) * self.placement.dir();
+        let offset = match &self.gesture {
+            Some((g, Gesture::Wheel { offset, .. })) if g == id => *offset,
             _ => {
-                self.snap_y.remove(id);
-                WheelState {
-                    id: id.clone(),
-                    offset_y: 0.0,
-                    last_at: now,
-                }
+                self.deck.hold(id, now);
+                0.0
             }
         };
-        state.offset_y = if is_top {
-            (state.offset_y + dy).min(0.0)
-        } else {
-            (state.offset_y + dy).max(0.0)
-        };
-        state.last_at = now;
-        if matches!(ev.touch_phase, TouchPhase::Ended) {
-            self.finish_wheel(state, cx);
-        } else {
-            self.wheel = Some(state);
-            cx.notify();
-        }
-    }
-
-    fn finish_wheel(&mut self, wheel: WheelState, cx: &mut Context<Self>) {
-        let is_top = self.placement.is_top();
-        if wheel.offset_y.abs() >= WHEEL_DISMISS_THRESHOLD {
-            let dir_y = if is_top { -1.0 } else { 1.0 };
-            self.exit_origins
-                .insert(wheel.id.clone(), (0.0, wheel.offset_y, 0.0, dir_y));
-            if !self.dismiss(wheel.id.as_ref(), cx) {
-                self.exit_origins.remove(&wheel.id);
-                cx.notify();
-            }
-            return;
-        }
-        if wheel.offset_y.abs() > 0.5 && !motion::reduced_motion() {
-            let mut tw = Tween::new(wheel.offset_y);
-            tw.to(0.0, Duration::from_millis(DRAG_SNAP_BACK_MS), ease::POP);
-            self.snap_y.insert(wheel.id, tw);
-        }
+        let offset = (offset + dy).min(0.0);
+        self.gesture = Some((
+            id.clone(),
+            Gesture::Wheel {
+                offset,
+                last_at: now,
+            },
+        ));
+        self.sync_timer(cx);
         cx.notify();
     }
 
-    fn sync_deck_layout(&mut self, expand_changed: bool, now: Instant) {
-        let visible = self.manager.visible();
-        let live: Vec<&ToastEntry<SharedString, Toast>> = visible
-            .iter()
-            .copied()
-            .filter(|e| e.phase != ToastPhase::Ending)
-            .rev()
-            .collect();
-        let h0 = live
-            .first()
-            .and_then(|e| self.measured_sizes.get(&e.id))
-            .map_or(TOAST_MIN_H, |s| f32::from(s.height));
-        let mut expanded_y = 0.0_f32;
-        for (ix, entry) in live.iter().enumerate() {
-            let h = self
-                .measured_sizes
-                .get(&entry.id)
-                .map_or(TOAST_MIN_H, |s| f32::from(s.height));
-            let target_scale = if self.expanded {
-                1.0
-            } else {
-                (1.0 - ix as f32 * STACK_SCALE_STEP).max(STACK_MIN_SCALE)
-            };
-            let target_y = if self.expanded {
-                expanded_y
-            } else if ix == 0 {
-                0.0
-            } else {
-                ((h0 + ix as f32 * STACK_PEEK) - (h * target_scale).round())
-                    .max(ix as f32 * STACK_PEEK)
-            };
-            expanded_y += h + TOAST_STACK_GAP;
-            let target_opacity = if self.expanded || ix < STACK_MAX_VISIBLE {
-                1.0
-            } else {
-                0.0
-            };
+    /// The next instant the toaster must wake up by itself.
+    fn next_deadline(&self) -> Option<Instant> {
+        let wheel_end = match &self.gesture {
+            Some((_, Gesture::Wheel { last_at, .. })) => Some(*last_at + WHEEL_END),
+            _ => None,
+        };
+        self.deck.next_deadline().into_iter().chain(wheel_end).min()
+    }
 
-            let (dur, curve, delay) = if expand_changed {
-                (
-                    EXPAND_DURATION,
-                    Ease::Ratio(0.55),
-                    EXPAND_STAGGER.saturating_mul(ix as u32),
-                )
-            } else {
-                (RELAYOUT_DURATION, ease::SHEET, Duration::ZERO)
-            };
-
-            match self.deck_anims.get_mut(&entry.id) {
-                Some(anim) => {
-                    let start_y = if anim.y.is_running_at(now) {
-                        now
-                    } else {
-                        now + delay
-                    };
-                    let start_s = if anim.scale.is_running_at(now) {
-                        now
-                    } else {
-                        now + delay
-                    };
-                    let start_o = if anim.opacity.is_running_at(now) {
-                        now
-                    } else {
-                        now + delay
-                    };
-                    anim.y.to_at(target_y, dur, curve, start_y);
-                    anim.scale.to_at(target_scale, dur, curve, start_s);
-                    anim.opacity
-                        .to_at(target_opacity, RELAYOUT_DURATION, ease::FLOW, start_o);
-                }
-                None => {
-                    self.deck_anims.insert(
-                        entry.id.clone(),
-                        DeckCardAnim {
-                            y: Tween::new(target_y),
-                            scale: Tween::new(target_scale),
-                            opacity: Tween::new(target_opacity),
-                        },
-                    );
-                }
-            }
+    /// Folds due state: wheel gestures that went quiet, the deck. `true` when something changed.
+    fn advance(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
+        if let Some((_, Gesture::Wheel { last_at, .. })) = &self.gesture
+            && *last_at + WHEEL_END <= now
+        {
+            self.end_gesture(cx);
         }
+        let changed = self.deck.advance(now, motion::reduced_motion());
+        let ids: Vec<SharedString> = self.deck.items.iter().map(|i| i.id.clone()).collect();
+        self.cards.retain(|id, _| ids.contains(id));
+        changed
     }
 
-    fn prune_ephemeral_state(&mut self) {
-        self.measured_sizes
-            .retain(|id, _| self.manager.get(id).is_some());
-        self.snap_x
-            .retain(|id, tw| tw.is_running() && self.manager.get(id).is_some());
-        self.snap_y
-            .retain(|id, tw| tw.is_running() && self.manager.get(id).is_some());
-        self.exit_origins
-            .retain(|id, _| self.manager.get(id).is_some());
-        self.deck_anims
-            .retain(|id, _| self.manager.get(id).is_some());
-    }
-
+    /// One one-shot timer for the next deadline (no polling, nothing at rest).
     fn sync_timer(&mut self, cx: &mut Context<Self>) {
-        let now = motion::now();
-        let deadline = self.manager.next_deadline(now, self.paused);
-        if deadline == self.scheduled_deadline {
+        let deadline = self.next_deadline();
+        if deadline == self.scheduled {
             return;
         }
         self.timer_gen = self.timer_gen.wrapping_add(1);
-        self.scheduled_deadline = deadline;
+        self.scheduled = deadline;
         let Some(deadline) = deadline else {
             return;
         };
-        let gen_id = self.timer_gen;
-        let wait = deadline.saturating_duration_since(now);
+        let generation = self.timer_gen;
+        let wait = deadline.saturating_duration_since(motion::now());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |toaster, cx| {
-                if toaster.timer_gen != gen_id {
+                if toaster.timer_gen != generation {
                     return;
                 }
-                toaster.scheduled_deadline = None;
-                let now = motion::now();
-                let changed = toaster.manager.advance(now, toaster.paused);
-                toaster.prune_ephemeral_state();
-                if toaster.manager.is_empty() {
-                    toaster.paused = false;
-                }
-                toaster.sync_timer(cx);
-                if changed {
+                toaster.scheduled = None;
+                if toaster.advance(motion::now(), cx) {
                     cx.notify();
                 }
+                toaster.sync_timer(cx);
             });
         })
         .detach();
     }
 
-    fn render_entry(
-        &self,
-        entry: &ToastEntry<SharedString, Toast>,
+    /// Retargets the slots of the live cards; a deck that just opened or folded springs with the
+    /// 60 ms cascade, other changes take the 0.6 s relayout.
+    fn relayout(&mut self, now: Instant) {
+        let reduced = motion::reduced_motion();
+        let live: Vec<SharedString> = self.deck.live().map(|i| i.id.clone()).collect();
+        let heights: Vec<f32> = live
+            .iter()
+            .map(|id| {
+                self.cards
+                    .get(id)
+                    .and_then(|c| c.size)
+                    .map_or(MIN_HEIGHT, |s| f32::from(s.height))
+            })
+            .collect();
+        let slots = layout(live.len(), self.deck.is_open(), &heights);
+        let toggled = std::mem::take(&mut self.deck.toggled);
+        for (index, (id, slot)) in live.iter().zip(slots).enumerate() {
+            let card = self
+                .cards
+                .entry(id.clone())
+                .or_insert_with(|| CardState::new(slot));
+            let (dur, curve, at) = if toggled {
+                (
+                    EXPAND,
+                    Ease::Ratio(EXPAND_RATIO),
+                    now + EXPAND_STAGGER.saturating_mul(u32::try_from(index).unwrap_or(0)),
+                )
+            } else {
+                (RELAYOUT, EASE_OUT_CUBIC, now)
+            };
+            let retarget = |tw: &mut Tween<f32>, target: f32| {
+                if (tw.target() - target).abs() > 0.01 {
+                    if reduced {
+                        tw.set(target);
+                    } else {
+                        tw.to_at(target, dur, curve, at);
+                    }
+                }
+            };
+            retarget(&mut card.y, slot.y);
+            retarget(&mut card.scale, slot.scale);
+            retarget(&mut card.opacity, slot.opacity);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one card: slot, enter, morph, gesture, exit"
+    )]
+    fn render_card(
+        &mut self,
+        id: &SharedString,
+        index: Option<usize>,
+        vp: Size<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let now = motion::now();
-        let config = self.manager.config();
         let reduced = motion::reduced_motion();
-        let id = entry.id.clone();
+        let item = self.deck.items.iter().find(|i| &i.id == id)?;
+        let toast = item.toast.clone();
+        let pushed_at = item.pushed_at;
+        let closing_at = item.closing_at;
+        let gesture = self
+            .gesture
+            .as_ref()
+            .filter(|(g, _)| g == id)
+            .map(|(_, g)| *g);
+        let card = self.cards.get_mut(id)?;
+        let mut running = false;
 
-        let is_top = self.placement.is_top();
-        let (pose, animating) = match entry.phase {
-            ToastPhase::Starting => {
-                if reduced {
-                    (Pose::REST, false)
-                } else {
-                    let p = entry.phase_progress(config, now);
-                    let scaled = Enter::Pop.duration().mul_f32(p);
-                    let mut pose = enter_pose(Enter::Pop, 0, Enter::Pop.timing(), scaled);
-                    let e = ease::POP.solve(p);
-                    let slide_dir = if is_top { -1.0 } else { 1.0 };
-                    pose.y = slide_dir * ENTER_SLIDE * (1.0 - e);
-                    (pose, p < 1.0)
-                }
-            }
-            ToastPhase::Present => (Pose::REST, false),
-            ToastPhase::Ending => {
-                if reduced {
-                    return None;
-                }
-                let p = entry.phase_progress(config, now);
-                let scaled = EXIT_DURATION.mul_f32(p);
-                let (start_x, start_y, dir_x, dir_y) = self
-                    .exit_origins
-                    .get(&id)
-                    .copied()
-                    .unwrap_or((0.0, 0.0, 0.0, if is_top { -1.0 } else { 1.0 }));
-                let base = if dir_x.abs() > 0.0 {
-                    exit_pose(Exit::Left, scaled)
-                } else {
-                    exit_pose(Exit::Up, scaled)
-                };
-                let travel_x = (-base.x) * dir_x;
-                let travel_y = if dir_y.abs() > 0.0 {
-                    let e = 1.0 - (1.0 - p.clamp(0.0, 1.0)).powi(3);
-                    EXIT_SLIDE * e * dir_y
-                } else {
-                    0.0
-                };
-                (
-                    Pose {
-                        x: start_x + travel_x,
-                        y: start_y + travel_y,
-                        ..base
-                    },
-                    p < 1.0,
-                )
-            }
+        // Slot in the deck.
+        let mut y = card.y.tick(window);
+        let deck_scale = card.scale.tick(window);
+        let mut opacity = card.opacity.tick(window);
+        let visible = index.is_some_and(|ix| self.deck.is_open() || ix < MAX_VISIBLE);
+
+        // Swipe / wheel offset (negative toward the edge), or its return.
+        let offset = match gesture {
+            Some(Gesture::Drag { offset, .. } | Gesture::Wheel { offset, .. }) => offset,
+            None => card.back.tick(window),
         };
+        opacity *= (1.0 + offset.min(0.0) / FADE_DISTANCE).max(0.0);
+        // The swipe moves the shell inside its hit box, which stays in the slot (the pointer
+        // keeps acting on the card while it slides away from under it).
+        let shift = px((offset * self.placement.dir()).round());
 
-        if animating {
+        // Origin morph: starts once the card has been measured.
+        let origin = toast.origin.filter(|_| !reduced && closing_at.is_none());
+        if origin.is_some() && card.morph_at.is_none() && card.size.is_some() {
+            card.morph_at = Some(now);
+        }
+        let waiting_for_size = origin.is_some() && card.morph_at.is_none();
+
+        // Enter without origin: 12 px drop on spring .58 out of a 6 px blur.
+        if origin.is_none() && closing_at.is_none() && !reduced {
+            let el = now.saturating_duration_since(pushed_at);
+            if el < ENTER {
+                let e = spring_ease(
+                    ENTER_RATIO,
+                    ENTER_VELOCITY,
+                    el.as_secs_f32() / ENTER.as_secs_f32(),
+                );
+                y -= ENTER_DISTANCE * (1.0 - e);
+                opacity *= e.clamp(0.0, 1.0).powi(2);
+                running = true;
+            }
+        }
+
+        // Exit: 24 px toward the edge into a 4 px blur.
+        if let Some(at) = closing_at {
+            let from = *card.exit_from.get_or_insert(y);
+            let e = eased(
+                now.saturating_duration_since(at),
+                Duration::ZERO,
+                EXIT,
+                EASE_IN_CUBIC,
+            );
+            y = from - EXIT_DISTANCE * e;
+            opacity *= (1.0 - e).powi(2);
+            running |= e < 1.0;
+        }
+
+        // Letters.
+        let letter_count = toast.message.chars().filter(|c| *c != ' ').count();
+        let since = now.saturating_duration_since(pushed_at);
+        let letters = (!reduced
+            && closing_at.is_none()
+            && letter_count <= CHARS_MAX
+            && since < letters_total(letter_count))
+        .then_some(since);
+        running |= letters.is_some();
+
+        let size_now = card.size;
+        let morph_at = card.morph_at;
+        if running || waiting_for_size {
             motion::request_frame(window);
         }
 
-        let deck = self.deck_anims.get(&id).copied();
-        let (deck_y, deck_scale, deck_opacity) = match deck {
-            Some(anim) => (
-                anim.y.tick(window),
-                anim.scale.tick(window),
-                anim.opacity.tick(window),
-            ),
-            None => (0.0, 1.0, 1.0),
-        };
-
-        let (drag_x, drag_y) = if let Some(d) = &self.drag
-            && d.id == id
-        {
-            (d.offset_x, d.offset_y)
-        } else if let Some(w) = &self.wheel
-            && w.id == id
-        {
-            (0.0, w.offset_y)
-        } else {
-            let sx = self.snap_x.get(&id).map_or(0.0, |tw| tw.tick(window));
-            let sy = self.snap_y.get(&id).map_or(0.0, |tw| tw.tick(window));
-            (sx, sy)
-        };
-
-        let drag_opacity = if drag_x.abs() > 0.1 || drag_y.abs() > 0.1 {
-            let fade_dist = (drag_x.abs() / 160.0).max(drag_y.abs() / 120.0);
-            (1.0 - fade_dist).clamp(0.25, 1.0)
-        } else {
-            1.0
-        };
-
-        let this_dismiss = cx.entity();
-        let id_dismiss = id.clone();
-        let dismiss_cb: VoidFn = Rc::new(move |_, cx| {
-            this_dismiss.update(cx, |t, cx| {
-                t.dismiss(id_dismiss.as_ref(), cx);
+        let this = cx.entity();
+        let dismiss_id = id.clone();
+        let dismiss: VoidFn = Rc::new(move |_, cx| {
+            this.update(cx, |t, cx| {
+                t.dismiss(&dismiss_id, cx);
             });
         });
-
-        let card = ToastCard {
+        let interactive = closing_at.is_none() && visible;
+        let body = ToastBody {
             id: id.clone(),
             theme: self.theme,
-            toast: entry.payload.clone(),
-            interactive: entry.phase != ToastPhase::Ending,
-            on_dismiss: Some(dismiss_cb.clone()),
-            on_action_after: Some(dismiss_cb),
-            on_press: (entry.phase != ToastPhase::Ending).then(|| {
-                let this_drag = cx.entity();
-                let id_drag = id.clone();
-                Rc::new(move |pos: Point<Pixels>, _: &mut Window, cx: &mut App| {
-                    this_drag.update(cx, |t, cx| t.begin_drag(&id_drag, pos, cx));
-                }) as PressFn
-            }),
-            on_wheel: (entry.phase != ToastPhase::Ending).then(|| {
-                let this_wheel = cx.entity();
-                let id_wheel = id.clone();
-                Rc::new(move |ev: &ScrollWheelEvent, _: &mut Window, cx: &mut App| {
-                    this_wheel.update(cx, |t, cx| t.handle_wheel(&id_wheel, ev, cx));
-                }) as WheelFn
-            }),
+            toast,
+            letters,
+            dismiss_label: self.dismiss_label.clone(),
+            on_dismiss: interactive.then(|| dismiss.clone()),
+            on_action_after: interactive.then_some(dismiss),
         };
+        // The body is laid out at its own size and measured.
+        let measure_entity = cx.entity();
+        let measure_id = id.clone();
+        let measured = div().relative().flex_none().child(body).child(
+            canvas(
+                move |bounds, window, cx| {
+                    measure_entity.update(cx, |t, _| {
+                        if let Some(card) = t.cards.get_mut(&measure_id)
+                            && card.size != Some(bounds.size)
+                        {
+                            card.size = Some(bounds.size);
+                            window.refresh();
+                        }
+                    });
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
 
-        let measured = self.measured_sizes.get(&id).copied();
-        let this_measure = cx.entity();
-        let id_measure = id.clone();
-        let should_measure = entry.phase != ToastPhase::Ending
-            && !(entry.phase == ToastPhase::Starting
-                && !reduced
-                && (pose.scale - 1.0).abs() > f32::EPSILON
-                && measured.is_some());
-
-        let mut card_wrap = div().relative().child(card);
-        if should_measure {
-            card_wrap = card_wrap.child(
-                canvas(
-                    move |bounds, _, cx| {
-                        this_measure.update(cx, |t, _| {
-                            if t.measured_sizes.get(&id_measure).copied() != Some(bounds.size) {
-                                t.measured_sizes.insert(id_measure.clone(), bounds.size);
-                            }
-                        });
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            );
-        }
-
-        let total_scale = (pose.scale * deck_scale).clamp(0.1, 1.25);
         let c = self.theme.colors;
-        let frame_sel = format!("toast-frame-{id}");
-        let body: AnyElement = if (total_scale - 1.0).abs() > f32::EPSILON
-            && let Some(sz) = measured
-        {
-            if entry.phase == ToastPhase::Starting && !reduced {
-                let dx = sz.width * ((1.0 - total_scale) / 2.0);
-                let dy = sz.height * ((1.0 - total_scale) / 2.0);
+        let bg = c.surface_4;
+        let max_w = (f32::from(vp.width) - 2.0 * EDGE).clamp(0.0, MAX_WIDTH);
+        let frame_id = ElementId::from(SharedString::from(format!("toast-{id}")));
+        // Tests and audits find the visible shell by `toast-<id>`.
+        let frame_sel = format!("toast-{id}");
+
+        let shell: AnyElement = match (origin, morph_at, size_now) {
+            (Some(origin), Some(at), Some(sz)) => {
+                // Resting rect in window coordinates (for the travel and the kick direction).
+                let rest_x = if self.placement.is_right() {
+                    vp.width - px(EDGE) - sz.width
+                } else {
+                    (vp.width - sz.width) * 0.5
+                };
+                let rest_y = if self.placement.is_top() {
+                    px(EDGE + y)
+                } else {
+                    vp.height - px(EDGE + y) - sz.height
+                };
+                let rest = Bounds::new(point(rest_x, rest_y), sz);
+                let center = point(vp.width * 0.5, vp.height * 0.5);
+                let pose = morph_pose(&origin, rest, center, now.saturating_duration_since(at));
+                if pose.running {
+                    motion::request_frame(window);
+                }
+                let from = origin.color.unwrap_or(bg);
+                let fill = motion::lerp(from, bg, pose.color);
+                let r = pose.rect;
                 div()
-                    .debug_selector(move || frame_sel)
                     .relative()
                     .flex_none()
                     .w(sz.width)
                     .h(sz.height)
                     .child(
                         div()
+                            .id(frame_id)
+                            .debug_selector(move || frame_sel)
                             .absolute()
-                            .left(dx)
-                            .right(dx)
-                            .top(dy)
-                            .bottom(dy)
-                            .rounded(px(TOAST_RADIUS))
+                            .left(r.origin.x)
+                            .top(r.origin.y)
+                            .w(r.size.width)
+                            .h(r.size.height)
+                            .rounded(px(pose.radius))
+                            .bg(fill)
+                            .shadow(shadow::TOAST.layers(pose.shadow))
                             .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().w(sz.width).h(sz.height).flex_none().child(card_wrap)),
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left((r.size.width - sz.width) * 0.5)
+                                    .top((r.size.height - sz.height) * 0.5)
+                                    .opacity(pose.content_opacity)
+                                    .child(measured),
+                            ),
                     )
                     .into_any_element()
-            } else {
-                let sw = (sz.width * total_scale).round();
-                let sh = (sz.height * total_scale).round();
-                div()
-                    .debug_selector(move || frame_sel)
-                    .relative()
-                    .flex_none()
-                    .w(sw)
-                    .h(sh)
-                    .rounded(px(TOAST_RADIUS))
-                    .bg(c.surface_3)
-                    .border_1()
-                    .border_color(c.outline_soft)
-                    .shadow(elevation::shadow(&self.theme))
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().w(sz.width).h(sz.height).flex_none().child(card_wrap))
-                    .into_any_element()
             }
-        } else {
-            card_wrap
-                .debug_selector(move || frame_sel)
-                .into_any_element()
+            _ => {
+                let scaled = size_now.filter(|_| (deck_scale - 1.0).abs() > 0.001);
+                match scaled {
+                    // An older card of the folded deck: the box shrinks around its top centre,
+                    // the content (under the newer card) stays its size, clipped.
+                    Some(sz) => {
+                        let w = (sz.width * deck_scale).round();
+                        let h = (sz.height * deck_scale).round();
+                        div()
+                            .id(frame_id)
+                            .debug_selector(move || frame_sel)
+                            .relative()
+                            .flex_none()
+                            .w(w)
+                            .h(h)
+                            .rounded(px(RADIUS * deck_scale))
+                            .bg(bg)
+                            .shadow(shadow::TOAST.layers(1.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left((w - sz.width) * 0.5)
+                                    .top(px(0.0))
+                                    .child(measured),
+                            )
+                            .into_any_element()
+                    }
+                    None => div()
+                        .id(frame_id)
+                        .debug_selector(move || frame_sel)
+                        .flex_none()
+                        .max_w(px(max_w))
+                        .rounded(px(RADIUS))
+                        .bg(bg)
+                        .shadow(shadow::TOAST.layers(1.0))
+                        .overflow_hidden()
+                        .when(waiting_for_size, |d| d.opacity(0.0))
+                        .child(measured)
+                        .into_any_element(),
+                }
+            }
         };
 
-        let slot_opacity = (pose.opacity * drag_opacity * deck_opacity).clamp(0.0, 1.0);
-        let right_aligned = matches!(
-            self.placement,
-            ToastPlacement::TopRight | ToastPlacement::BottomRight
-        );
+        // Hover, press and wheel live on a box around the shell, which occludes what is behind it
+        // (nothing inside occludes it, so it stays hovered over the buttons too; the buttons stop
+        // the press themselves).
         let mut slot = div()
             .id(ElementId::from(SharedString::from(format!(
                 "toast-slot-{id}"
             ))))
             .absolute()
-            .opacity(slot_opacity);
-        if is_top {
-            slot = slot.top(px((deck_y + pose.y + drag_y).round()));
+            .opacity(opacity.clamp(0.0, 1.0))
+            .flex()
+            .flex_row();
+        let pos = px((EDGE + y).round());
+        slot = if self.placement.is_top() {
+            slot.top(pos)
         } else {
-            slot = slot.bottom(px((deck_y - (pose.y + drag_y)).round()));
-        }
-        if right_aligned {
-            slot = slot.right(px(-(pose.x + drag_x).round()));
+            slot.bottom(pos)
+        };
+        slot = if self.placement.is_right() {
+            slot.right(px(EDGE))
         } else {
-            slot = slot
-                .left(px((pose.x + drag_x).round()))
-                .w_full()
-                .flex()
-                .flex_row()
-                .justify_center();
-        }
-        Some(slot.child(body).into_any_element())
+            slot.left_0().w(vp.width).justify_center()
+        };
+        let slot = if interactive {
+            let hover = cx.entity();
+            let press = cx.entity();
+            let wheel = cx.entity();
+            let (press_id, wheel_id) = (id.clone(), id.clone());
+            slot.child(
+                div()
+                    .id(ElementId::from(SharedString::from(format!(
+                        "toast-hit-{id}"
+                    ))))
+                    .occlude()
+                    .flex_none()
+                    .on_hover(move |hovered, _, cx| {
+                        hover.update(cx, |t, cx| t.hover(*hovered, cx));
+                    })
+                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                        press.update(cx, |t, cx| {
+                            t.begin_drag(&press_id, f32::from(ev.position.y), cx)
+                        });
+                    })
+                    .on_scroll_wheel(move |ev, _, cx| {
+                        wheel.update(cx, |t, cx| t.wheel(&wheel_id, ev, cx));
+                    })
+                    .child(div().relative().top(shift).child(shell)),
+            )
+        } else {
+            slot.child(div().relative().top(shift).child(shell))
+        };
+        Some(slot.into_any_element())
     }
 }
 
 impl Render for Toaster {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = motion::now();
-        if let Some(wheel) = &self.wheel
-            && now.saturating_duration_since(wheel.last_at) >= Duration::from_millis(WHEEL_END_MS)
-            && let Some(w) = self.wheel.take()
-        {
-            self.finish_wheel(w, cx);
-        }
-        if self.wheel.is_some() {
-            motion::request_frame(window);
-        }
-        let changed = self.manager.advance(now, self.paused);
-        self.prune_ephemeral_state();
-        if self.manager.is_empty() {
-            self.paused = false;
-            self.expanded = false;
-        }
-        if changed {
+        if self.advance(now, cx) {
             self.sync_timer(cx);
         }
-        self.sync_deck_layout(false, now);
-
-        let visible = self.manager.visible();
-        if visible.is_empty() {
+        self.relayout(now);
+        if self.deck.items.is_empty() {
             return div().into_any_element();
         }
 
-        // Paint oldest first so the newest toast (`stack_ix == 0`) sits visually on top.
-        let mut items: Vec<AnyElement> = Vec::with_capacity(visible.len());
-        for entry in &visible {
-            if let Some(el) = self.render_entry(entry, window, cx) {
-                items.push(el);
-            }
-        }
-
-        if items.is_empty() {
-            return div().into_any_element();
-        }
-
-        let live_entries: Vec<&ToastEntry<SharedString, Toast>> = visible
+        // Paint order: oldest live first, the newest on top, leaving cards above everything.
+        let live: Vec<SharedString> = self.deck.live().map(|i| i.id.clone()).collect();
+        let leaving: Vec<SharedString> = self
+            .deck
+            .items
             .iter()
-            .copied()
-            .filter(|e| e.phase != ToastPhase::Ending)
-            .rev()
+            .filter(|i| i.closing_at.is_some())
+            .map(|i| i.id.clone())
             .collect();
-        let deck_w = visible
-            .iter()
-            .filter_map(|e| self.measured_sizes.get(&e.id))
-            .map(|s| f32::from(s.width))
-            .fold(TOAST_MIN_W, f32::max)
-            .clamp(TOAST_MIN_W, TOAST_MAX_W);
-        let deck_h = if live_entries.is_empty() {
-            TOAST_MIN_H
-        } else if self.expanded {
-            live_entries
-                .iter()
-                .map(|e| {
-                    self.measured_sizes
-                        .get(&e.id)
-                        .map_or(TOAST_MIN_H, |s| f32::from(s.height))
-                })
-                .sum::<f32>()
-                + (live_entries.len().saturating_sub(1) as f32) * TOAST_STACK_GAP
-        } else {
-            let h0 = self
-                .measured_sizes
-                .get(&live_entries[0].id)
-                .map_or(TOAST_MIN_H, |s| f32::from(s.height));
-            let shown = live_entries.len().min(STACK_MAX_VISIBLE);
-            h0 + (shown.saturating_sub(1) as f32) * STACK_PEEK
-        };
+        let vp = window.viewport_size();
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(self.deck.items.len());
+        for (index, id) in live.iter().enumerate().rev() {
+            cards.extend(self.render_card(id, Some(index), vp, window, cx));
+        }
+        for id in &leaving {
+            // A card closed before it was ever laid out has no state: it simply goes.
+            if !self.cards.contains_key(id) {
+                self.cards.insert(
+                    id.clone(),
+                    CardState::new(Slot {
+                        y: 0.0,
+                        scale: 1.0,
+                        opacity: 1.0,
+                        visible: true,
+                    }),
+                );
+            }
+            cards.extend(self.render_card(id, None, vp, window, cx));
+        }
 
-        let drag_listener = self.drag.is_some().then(|| {
+        let drag_listener = matches!(self.gesture, Some((_, Gesture::Drag { .. }))).then(|| {
             let entity = cx.entity();
             canvas(
                 |_, _, _| {},
                 move |_, (), window, _| {
-                    let e_move = entity.clone();
+                    let moved = entity.clone();
                     window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture {
-                            e_move.update(cx, |t, cx| {
-                                t.update_drag(ev.position, cx);
-                            });
+                            moved.update(cx, |t, cx| t.update_drag(f32::from(ev.position.y), cx));
                         }
                     });
-                    let e_up = entity;
+                    let up = entity;
                     window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
-                            e_up.update(cx, |t, cx| t.end_drag(cx));
+                            up.update(cx, |t, cx| t.end_gesture(cx));
                         }
                     });
                 },
@@ -1329,481 +1747,436 @@ impl Render for Toaster {
             .size_0()
         });
 
-        // Hover (pausing the timers) is the pointer over the stack's bounds, decided in the capture
-        // phase: every card occludes its ancestors' hitboxes, so `on_hover` on the stack would
-        // not hold while the pointer is over a toast.
-        let hover_entity = cx.entity();
-        let hover_probe = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                let moved = hover_entity.clone();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Capture {
-                        let inside = bounds.contains(&ev.position);
-                        moved.update(cx, |t, cx| t.set_paused(inside, cx));
-                    }
-                });
-                let exited = hover_entity;
-                window.on_mouse_event(move |_: &MouseExitEvent, _, _, cx| {
-                    exited.update(cx, |t, cx| t.set_paused(false, cx));
-                });
-            },
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
-
-        let vp = window.viewport_size();
-        let stack = div()
-            .id("mk-toaster-stack")
+        let layer = div()
+            .id("mk-toaster")
             .relative()
-            .w(px(deck_w))
-            .h(px(deck_h))
-            .child(hover_probe)
+            .w(vp.width)
+            .h(vp.height)
             .children(drag_listener)
-            .children(items);
-
-        let anchored_layer = match self.placement {
-            ToastPlacement::TopCenter => anchored()
-                .position(point(px(0.0), px(TOAST_EDGE_MARGIN)))
+            .children(cards);
+        deferred(
+            anchored()
+                .position(point(px(0.0), px(0.0)))
                 .anchor(Corner::TopLeft)
-                .child(
-                    div()
-                        .w(vp.width)
-                        .px(px(TOAST_EDGE_MARGIN))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .child(stack),
-                ),
-            ToastPlacement::TopRight => anchored()
-                .position(point(
-                    (vp.width - px(TOAST_EDGE_MARGIN)).max(px(0.0)),
-                    px(TOAST_EDGE_MARGIN),
-                ))
-                .anchor(Corner::TopRight)
-                .child(stack),
-            ToastPlacement::BottomCenter => anchored()
-                .position(point(
-                    px(0.0),
-                    (vp.height - px(TOAST_EDGE_MARGIN)).max(px(0.0)),
-                ))
-                .anchor(Corner::BottomLeft)
-                .child(
-                    div()
-                        .w(vp.width)
-                        .px(px(TOAST_EDGE_MARGIN))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .child(stack),
-                ),
-            ToastPlacement::BottomRight => anchored()
-                .position(point(
-                    (vp.width - px(TOAST_EDGE_MARGIN)).max(px(0.0)),
-                    (vp.height - px(TOAST_EDGE_MARGIN)).max(px(0.0)),
-                ))
-                .anchor(Corner::BottomRight)
-                .child(stack),
-        };
-
-        deferred(anchored_layer)
-            .with_priority(20)
-            .into_any_element()
+                .child(layer),
+        )
+        .with_priority(20)
+        .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::rc::Rc;
+    use std::cell::{Cell, RefCell};
 
-    use gpui::{Entity, Modifiers, ScrollDelta, TestAppContext};
+    use gpui::{Entity, Modifiers, ScrollDelta, TestAppContext, TouchPhase, VisualTestContext};
 
     use super::*;
     use crate::layout_audit::{audit_scene, check_texts, measure};
     use crate::motion::testing::{
-        FrameProbe, assert_idle, freeze_clock, reduced_motion_override, render_frame, settle,
+        FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
+        settle,
     };
     use crate::testing::{bounds_of, click_id, open_window};
 
-    struct ToastHost {
+    fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
+
+    // ---- pure deck -------------------------------------------------------------------------
+
+    #[test]
+    fn folded_deck_peeks_16_px_and_shrinks_5_percent_three_visible() {
+        let slots = layout(5, false, &[48.0; 5]);
+        assert_eq!(slots[0].y, 0.0);
+        assert_eq!(slots[1].y, 16.0);
+        assert!((slots[2].scale - 0.90).abs() < 1e-6);
+        assert!(slots[2].visible && !slots[3].visible);
+        assert_eq!(slots[3].opacity, 0.0);
+        let open = layout(3, true, &[48.0, 60.0, 48.0]);
+        assert_eq!(open[1].y, 56.0);
+        assert_eq!(open[2].y, 124.0);
+        assert!(open.iter().all(|s| s.scale == 1.0 && s.visible));
+    }
+
+    #[test]
+    fn at_most_five_live_toasts_the_oldest_leaves() {
+        let now = Instant::now();
+        let mut deck = Deck::new();
+        for i in 0..6 {
+            deck.push(
+                format!("t{i}").into(),
+                Toast::new("x"),
+                DEFAULT_DURATION,
+                now,
+                false,
+            );
+        }
+        let live: Vec<_> = deck.live().map(|i| i.id.to_string()).collect();
+        assert_eq!(live, ["t5", "t4", "t3", "t2", "t1"]);
+        assert!(deck.items[0].closing_at.is_some(), "t0 is leaving");
+        assert!(deck.advance(now + EXIT, false));
+        assert_eq!(deck.items.len(), 5);
+    }
+
+    #[test]
+    fn hover_pauses_timers_and_the_deck_folds_150_ms_after_leaving() {
+        let t0 = Instant::now();
+        let mut deck = Deck::new();
+        deck.push("a".into(), Toast::new("a"), ms(1000), t0, false);
+        deck.open(t0 + ms(400));
+        assert!(deck.is_open());
+        // Paused: nothing expires however long the pointer stays.
+        assert!(!deck.advance(t0 + ms(5000), false));
+        assert_eq!(deck.live().count(), 1);
+        deck.leave(t0 + ms(5000));
+        assert!(deck.is_open(), "still open during the 150 ms grace");
+        assert_eq!(deck.next_deadline(), Some(t0 + ms(5150)));
+        // Back over it inside the grace: stays open.
+        deck.open(t0 + ms(5100));
+        assert_eq!(deck.state, DeckState::Open);
+        deck.leave(t0 + ms(5200));
+        assert!(deck.advance(t0 + ms(5350), false));
+        assert!(!deck.is_open());
+        // 600 ms were left: it expires 600 ms after the fold.
+        assert!(!deck.advance(t0 + ms(5949), false));
+        assert!(deck.advance(t0 + ms(5950), false));
+        assert_eq!(deck.live().count(), 0);
+    }
+
+    #[test]
+    fn zero_duration_is_persistent_and_reduced_dismiss_removes_at_once() {
+        let t0 = Instant::now();
+        let mut deck = Deck::new();
+        deck.push("p".into(), Toast::new("p"), Duration::ZERO, t0, false);
+        assert_eq!(deck.next_deadline(), None);
+        assert!(!deck.advance(t0 + Duration::from_secs(60), false));
+        assert!(deck.dismiss("p", t0, true));
+        assert!(deck.items.is_empty());
+    }
+
+    #[test]
+    fn gesture_holds_the_timer_and_release_resumes_it() {
+        let t0 = Instant::now();
+        let mut deck = Deck::new();
+        deck.push("g".into(), Toast::new("g"), ms(1000), t0, false);
+        deck.hold("g", t0 + ms(200));
+        assert!(!deck.advance(t0 + ms(3000), false));
+        deck.release("g", t0 + ms(3000));
+        assert_eq!(deck.next_deadline(), Some(t0 + ms(3800)));
+    }
+
+    #[test]
+    fn letters_rise_one_by_one_after_the_delay() {
+        let (rise, op) = letter_pose(0, ms(100));
+        assert!((rise - CHARS_RISE).abs() < 1e-6 && op == 0.0);
+        let (a, _) = letter_pose(0, ms(425));
+        let (b, _) = letter_pose(5, ms(425));
+        assert!(a < b, "earlier letters are higher");
+        assert_eq!(letter_pose(3, letters_total(4)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn origin_travel_starts_at_the_origin_and_settles() {
+        let origin = Origin {
+            bounds: Bounds::new(point(px(40.0), px(400.0)), size(px(100.0), px(36.0))),
+            color: None,
+            radius: Some(18.0),
+        };
+        let rest = Bounds::new(point(px(300.0), px(16.0)), size(px(240.0), px(48.0)));
+        let center = point(px(400.0), px(300.0));
+        let p0 = morph_pose(&origin, rest, center, Duration::ZERO);
+        assert_eq!(p0.rect.origin, point(px(-260.0), px(384.0)));
+        assert_eq!(p0.rect.size, origin.bounds.size);
+        assert!((p0.radius - 18.0).abs() < 1e-4);
+        assert_eq!(p0.content_opacity, 0.0);
+        let end = morph_pose(&origin, rest, center, MORPH_SAFETY);
+        assert!(!end.running);
+        assert_eq!(end.rect.size, rest.size);
+        assert_eq!(end.rect.origin, point(px(0.0), px(0.0)));
+    }
+
+    // ---- views -----------------------------------------------------------------------------
+
+    struct Host {
         toaster: Entity<Toaster>,
     }
 
-    impl Render for ToastHost {
+    impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().child(self.toaster.clone())
         }
     }
 
-    fn open_toaster(
-        cx: &mut TestAppContext,
-        config: ToastConfig,
-    ) -> (Entity<Toaster>, &mut gpui::VisualTestContext) {
-        let toaster_holder: Rc<std::cell::RefCell<Option<Entity<Toaster>>>> =
-            Rc::new(std::cell::RefCell::new(None));
-        let holder = toaster_holder.clone();
+    fn open_toaster(cx: &mut TestAppContext) -> (Entity<Toaster>, &mut VisualTestContext) {
+        let holder: Rc<RefCell<Option<Entity<Toaster>>>> = Rc::new(RefCell::new(None));
+        let h = holder.clone();
         let (_host, vcx) = open_window(cx, move |_, cx| {
-            let t = cx.new(|cx| Toaster::new(Theme::dark(), cx).with_config(config));
-            *holder.borrow_mut() = Some(t.clone());
-            ToastHost { toaster: t }
+            let t = cx.new(|cx| Toaster::new(Theme::dark(), cx));
+            *h.borrow_mut() = Some(t.clone());
+            Host { toaster: t }
         });
-        let toaster = toaster_holder.borrow().clone().unwrap();
+        let toaster = holder.borrow().clone().expect("toaster");
         (toaster, vcx)
     }
 
     #[gpui::test]
-    fn push_enters_and_settles_into_present_with_zero_idle_frames(cx: &mut TestAppContext) {
+    fn push_enters_from_the_top_centre_and_settles_idle(cx: &mut TestAppContext) {
         let _r = reduced_motion_override(false);
         let _clock = freeze_clock();
-        let (toaster, vcx) = open_toaster(cx, ToastConfig::default());
+        let (toaster, vcx) = open_toaster(cx);
         assert_idle(vcx);
-
-        let id = toaster.update(vcx, |t, cx| t.push(Toast::success("Saved").id("save"), cx));
-        assert_eq!(id, "save");
-
-        let probe = FrameProbe::start();
-        render_frame(vcx);
-        assert!(probe.requested() > 0, "Starting phase should animate");
-
-        // Settle through the 250 ms Starting phase into Present (4000 ms duration).
-        settle(vcx);
-        let visible = toaster.read_with(vcx, |t, _| t.visible_ids());
-        assert_eq!(visible, vec![SharedString::from("save")]);
-        assert_idle(vcx);
-    }
-
-    #[gpui::test]
-    fn dismiss_and_dismiss_all_animate_exit_and_settle_empty(cx: &mut TestAppContext) {
-        let _r = reduced_motion_override(false);
-        let _clock = freeze_clock();
-        let (toaster, vcx) = open_toaster(cx, ToastConfig::default());
-
         toaster.update(vcx, |t, cx| {
-            t.push(Toast::info("One").id("t1").persistent(), cx);
-            t.push(Toast::warning("Two").id("t2").persistent(), cx);
+            t.push(Toast::new("Guardado").id("s").persistent(), cx)
         });
-        settle(vcx);
-        assert_idle(vcx);
-        assert_eq!(toaster.read_with(vcx, |t, _| t.len()), 2);
-
-        let dismissed = toaster.update(vcx, |t, cx| t.dismiss("t1", cx));
-        assert!(dismissed);
-
         let probe = FrameProbe::start();
         render_frame(vcx);
-        assert!(probe.requested() > 0, "Ending phase should animate");
-
+        assert!(probe.requested() > 0, "the entrance animates");
         settle(vcx);
-        assert_eq!(
-            toaster.read_with(vcx, |t, _| t.visible_ids()),
-            vec![SharedString::from("t2")]
+        assert_idle(vcx);
+        let b = bounds_of(vcx, "toast-s").expect("toast");
+        let vp = vcx.update(|w, _| w.viewport_size());
+        assert!(
+            (f32::from(b.top()) - EDGE).abs() <= 1.0,
+            "16 px from the top: {b:?}"
         );
-        assert_idle(vcx);
+        let mid = f32::from(b.center().x) - f32::from(vp.width) / 2.0;
+        assert!(mid.abs() <= 1.0, "centred: {b:?}");
+    }
 
-        toaster.update(vcx, |t, cx| t.dismiss_all(cx));
+    #[gpui::test]
+    fn swipe_up_48_px_dismisses_and_a_short_one_springs_back(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (toaster, vcx) = open_toaster(cx);
+        toaster.update(vcx, |t, cx| {
+            t.push(Toast::new("Desliza").id("d").persistent(), cx)
+        });
+        settle(vcx);
+        let b = bounds_of(vcx, "toast-d").expect("toast");
+        let start = point(b.left() + px(20.0), b.center().y);
+        // Short: 30 px up, back in place.
+        vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            start - point(px(0.0), px(30.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            start - point(px(0.0), px(30.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        settle(vcx);
+        assert_eq!(toaster.read_with(vcx, |t, _| t.visible_ids().len()), 1);
+        // Horizontal drags do nothing.
+        vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            start + point(px(120.0), px(0.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            start + point(px(120.0), px(0.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        settle(vcx);
+        assert_eq!(toaster.read_with(vcx, |t, _| t.visible_ids().len()), 1);
+        // Long: 60 px up, gone.
+        vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            start - point(px(0.0), px(60.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            start - point(px(0.0), px(60.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
         settle(vcx);
         assert!(toaster.read_with(vcx, |t, _| t.is_empty()));
         assert_idle(vcx);
     }
 
     #[gpui::test]
-    fn reduced_motion_settles_immediately_with_zero_frames(cx: &mut TestAppContext) {
-        let _r = reduced_motion_override(true);
+    fn wheel_80_px_dismisses(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
         let _clock = freeze_clock();
-        let (toaster, vcx) = open_toaster(cx, ToastConfig::default());
-
-        let probe = FrameProbe::start();
+        let (toaster, vcx) = open_toaster(cx);
         toaster.update(vcx, |t, cx| {
-            t.push(Toast::error("Failed").id("err").persistent(), cx);
+            t.push(Toast::new("Rueda").id("w").persistent(), cx)
         });
+        settle(vcx);
+        let b = bounds_of(vcx, "toast-w").expect("toast");
+        vcx.simulate_mouse_move(b.center(), None, Modifiers::none());
+        for _ in 0..3 {
+            vcx.simulate_event(ScrollWheelEvent {
+                position: b.center(),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-30.0))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+            });
+        }
+        // The wheel ends after 140 ms of quiet.
+        advance(WHEEL_END);
         render_frame(vcx);
-        probe.assert_none("reduced_motion push");
-        assert_eq!(toaster.read_with(vcx, |t, _| t.len()), 1);
-        assert_idle(vcx);
-
-        let probe = FrameProbe::start();
-        toaster.update(vcx, |t, cx| t.dismiss("err", cx));
-        render_frame(vcx);
-        probe.assert_none("reduced_motion dismiss");
+        settle(vcx);
         assert!(toaster.read_with(vcx, |t, _| t.is_empty()));
         assert_idle(vcx);
     }
 
     #[gpui::test]
-    fn action_and_dismiss_buttons_work_and_drag_dismisses(cx: &mut TestAppContext) {
+    fn hovering_spreads_the_deck_and_leaving_folds_it_after_150_ms(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (toaster, vcx) = open_toaster(cx);
+        toaster.update(vcx, |t, cx| {
+            t.push(Toast::info("Vieja").id("old"), cx);
+            t.push(Toast::new("Nueva").id("new"), cx);
+        });
+        settle(vcx);
+        let b_new = bounds_of(vcx, "toast-new").expect("new");
+        let b_old = bounds_of(vcx, "toast-old").expect("old");
+        assert!(b_old.size.width < b_new.size.width, "older is 5 % smaller");
+        assert!(
+            (f32::from(b_old.bottom()) - f32::from(b_new.bottom()) - 16.0
+                + f32::from(b_new.size.height) * 0.0)
+                .abs()
+                <= 4.0,
+            "older peeks about 16 px below: {b_new:?} {b_old:?}"
+        );
+        vcx.simulate_mouse_move(b_new.center(), None, Modifiers::none());
+        render_frame(vcx);
+        assert!(toaster.read_with(vcx, |t, _| t.is_expanded()));
+        settle(vcx);
+        let b_old_open = bounds_of(vcx, "toast-old").expect("old open");
+        assert!(b_old_open.top() >= b_new.bottom() + px(GAP) - px(1.0));
+        // Timers paused: 10 s later both are still there.
+        advance(Duration::from_secs(10));
+        render_frame(vcx);
+        assert_eq!(toaster.read_with(vcx, |t, _| t.visible_ids().len()), 2);
+        vcx.simulate_mouse_move(point(px(2.0), px(590.0)), None, Modifiers::none());
+        render_frame(vcx);
+        assert!(
+            toaster.read_with(vcx, |t, _| t.is_expanded()),
+            "150 ms grace"
+        );
+        advance(COLLAPSE_DELAY);
+        render_frame(vcx);
+        assert!(!toaster.read_with(vcx, |t, _| t.is_expanded()));
+        settle(vcx);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn action_runs_then_closes_and_close_button_dismisses(cx: &mut TestAppContext) {
         let _r = reduced_motion_override(true);
         let _clock = freeze_clock();
-        let (toaster, vcx) = open_toaster(cx, ToastConfig::default());
-
+        let (toaster, vcx) = open_toaster(cx);
         let hits = Rc::new(Cell::new(0));
-        let hits_cb = hits.clone();
+        let h = hits.clone();
         toaster.update(vcx, |t, cx| {
             t.push(
-                Toast::success("Archived")
-                    .id("act")
+                Toast::new("Archivado")
+                    .id("a")
                     .persistent()
-                    .action("Undo", move |_, _| hits_cb.set(hits_cb.get() + 1)),
+                    .action("Deshacer", move |_, _| h.set(h.get() + 1)),
                 cx,
             );
         });
         render_frame(vcx);
-
-        click_id(vcx, "toast-act-action");
+        click_id(vcx, "toast-a-action");
         assert_eq!(hits.get(), 1);
         assert!(toaster.read_with(vcx, |t, _| t.is_empty()));
-
         toaster.update(vcx, |t, cx| {
-            t.push(Toast::new("Swipe me").id("drag").persistent(), cx);
+            t.push(Toast::neutral("Cierra").id("c").persistent(), cx)
         });
         render_frame(vcx);
-        let b = bounds_of(vcx, "toast-drag").expect("toast bounds");
-        let start = b.center();
-        vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-        vcx.run_until_parked();
-        vcx.simulate_mouse_move(
-            point(start.x + px(95.0), start.y),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        vcx.run_until_parked();
-        vcx.simulate_mouse_up(
-            point(start.x + px(95.0), start.y),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        vcx.run_until_parked();
+        click_id(vcx, "toast-c-dismiss");
         assert!(toaster.read_with(vcx, |t, _| t.is_empty()));
+        assert_idle(vcx);
     }
 
     #[gpui::test]
-    fn small_drag_snaps_back_and_dismiss_button_closes(cx: &mut TestAppContext) {
+    fn origin_toast_grows_out_of_its_control_and_settles(cx: &mut TestAppContext) {
         let _r = reduced_motion_override(false);
         let _clock = freeze_clock();
-        let (toaster, vcx) = open_toaster(cx, ToastConfig::default());
-
-        toaster.update(vcx, |t, cx| {
-            t.push(Toast::info("Keep me").id("keep").persistent(), cx);
-        });
-        settle(vcx);
-        assert_idle(vcx);
-
-        let b = bounds_of(vcx, "toast-keep").expect("toast bounds");
-        let start = b.center();
-        vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-        vcx.run_until_parked();
-        vcx.simulate_mouse_move(
-            point(start.x + px(30.0), start.y),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        vcx.run_until_parked();
-        vcx.simulate_mouse_up(
-            point(start.x + px(30.0), start.y),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        vcx.run_until_parked();
-
-        // Short drag (< 80 px) must NOT dismiss; it tweens back over 150 ms and settles idle.
-        assert_eq!(toaster.read_with(vcx, |t, _| t.len()), 1);
-        settle(vcx);
-        assert_eq!(toaster.read_with(vcx, |t, _| t.len()), 1);
-        assert_idle(vcx);
-
-        // Clicking the circular close button dismisses and settles empty.
-        click_id(vcx, "toast-keep-dismiss");
-        settle(vcx);
-        assert!(toaster.read_with(vcx, |t, _| t.is_empty()));
-        assert_idle(vcx);
-    }
-
-    #[gpui::test]
-    fn hovering_the_stack_pauses_the_timers_and_leaving_resumes_them(cx: &mut TestAppContext) {
-        use crate::motion::testing::advance;
-
-        let _r = reduced_motion_override(true);
-        let _clock = freeze_clock();
-        let (toaster, vcx) = open_toaster(cx, ToastConfig::default());
+        let (toaster, vcx) = open_toaster(cx);
+        let origin = Bounds::new(point(px(40.0), px(400.0)), size(px(120.0), px(36.0)));
         toaster.update(vcx, |t, cx| {
             t.push(
-                Toast::info("Timed")
-                    .id("timed")
-                    .duration(Duration::from_millis(1000)),
+                Toast::new("Copiado").id("o").persistent().origin(origin),
                 cx,
             );
         });
         render_frame(vcx);
-        let b = bounds_of(vcx, "toast-timed").expect("toast bounds");
-
-        // The pointer rests on the toast: five seconds later it is still there.
-        vcx.simulate_mouse_move(b.center(), None, Modifiers::none());
         render_frame(vcx);
-        advance(Duration::from_millis(5000));
-        vcx.executor().advance_clock(Duration::from_millis(5000));
-        vcx.run_until_parked();
+        advance(ms(16));
         render_frame(vcx);
-        assert_eq!(
-            toaster.read_with(vcx, |t, _| t.len()),
-            1,
-            "hover pauses the timer"
+        let b = bounds_of(vcx, "toast-o").expect("shell");
+        assert!(b.top() > px(200.0), "starts near its control: {b:?}");
+        settle(vcx);
+        assert_idle(vcx);
+        let b = bounds_of(vcx, "toast-o").expect("shell");
+        assert!(
+            (f32::from(b.top()) - EDGE).abs() <= 1.0,
+            "lands in the deck: {b:?}"
         );
-
-        // Leaving resumes it with the time that was left, so it goes away after that.
-        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::none());
-        render_frame(vcx);
-        advance(Duration::from_millis(1500));
-        vcx.executor().advance_clock(Duration::from_millis(1500));
-        vcx.run_until_parked();
-        render_frame(vcx);
-        assert!(toaster.read_with(vcx, |t, _| t.is_empty()), "timer resumed");
     }
 
     #[gpui::test]
-    fn the_stack_keeps_the_newest_toasts_and_dismiss_all_empties_it(cx: &mut TestAppContext) {
+    fn reduced_motion_appears_and_leaves_without_frames(cx: &mut TestAppContext) {
         let _r = reduced_motion_override(true);
         let _clock = freeze_clock();
-        let (toaster, vcx) = open_toaster(cx, ToastConfig::default());
+        let (toaster, vcx) = open_toaster(cx);
+        let probe = FrameProbe::start();
         toaster.update(vcx, |t, cx| {
-            for i in 0..6 {
-                t.push(
-                    Toast::info(format!("n{i}"))
-                        .id(format!("n{i}"))
-                        .persistent(),
-                    cx,
-                );
-            }
+            t.push(Toast::error("Falló").id("e").persistent(), cx)
         });
         render_frame(vcx);
-        let visible = toaster.read_with(vcx, |t, _| t.visible_ids());
-        assert!(visible.len() <= ToastConfig::default().max_visible);
-        assert!(
-            visible.iter().any(|id| id.as_ref() == "n5"),
-            "the newest toast is visible: {visible:?}"
-        );
-        toaster.update(vcx, |t, cx| t.dismiss_all(cx));
+        render_frame(vcx);
+        probe.assert_none("reduced push");
+        toaster.update(vcx, |t, cx| t.dismiss("e", cx));
         render_frame(vcx);
         assert!(toaster.read_with(vcx, |t, _| t.is_empty()));
+        assert_idle(vcx);
     }
 
-    struct StaticCardsHost;
+    struct StaticCards;
 
-    impl Render for StaticCardsHost {
+    impl Render for StaticCards {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let t = Theme::dark();
             let root = div()
-                .w(px(520.0))
-                .p(px(16.0))
                 .flex()
                 .flex_col()
+                .items_start()
                 .gap(px(12.0))
-                .child(Toast::card(&t, &Toast::new("Plain notification")))
+                .p(px(16.0))
+                .child(Toast::card(&t, &Toast::new("Enlace copiado")))
+                .child(Toast::card(&t, &Toast::neutral("Sin icono")))
                 .child(Toast::card(
                     &t,
-                    &Toast::success("Build succeeded")
-                        .description("All 42 workspace tests passed cleanly.")
-                        .action("View", |_, _| {}),
+                    &Toast::error("No se pudo publicar").action("Reintentar", |_, _| {}),
                 ))
                 .child(Toast::card(
                     &t,
-                    &Toast::warning("Disk space running low on workspace volume"),
-                ))
-                .child(Toast::card(
-                    &t,
-                    &Toast::error(
-                        "Connection to remote runner timed out while uploading build artifacts",
-                    )
-                    .description("Check your network configuration or retry the deployment step.")
-                    .action("Retry", |_, _| {}),
-                ))
-                .child(Toast::card(
-                    &t,
-                    &Toast::info("Update ready to install").dismissible(false),
+                    &Toast::info("Actualización").description("Se instalará al reiniciar."),
                 ));
             mark(root, BoxKind::Region, "root", false)
         }
     }
 
     #[gpui::test]
-    fn static_toast_cards_pass_layout_audit(cx: &mut TestAppContext) {
-        let (_h, vcx) = open_window(cx, |_, _| StaticCardsHost);
+    fn static_cards_pass_layout_audit(cx: &mut TestAppContext) {
+        let (_h, vcx) = open_window(cx, |_, _| StaticCards);
         let frame = measure(vcx, 600.0, 560.0);
         let mut bad = Vec::new();
         let at = |what: &str| what.to_string();
         check_texts(&at, &frame.texts, true, &mut bad);
         audit_scene(&at, &frame, "root", &["root"], &mut bad);
         assert!(bad.is_empty(), "{bad:?}");
-    }
-
-    #[gpui::test]
-    fn compact_deck_peeks_and_expands_on_hover_then_settles_idle(cx: &mut TestAppContext) {
-        let _r = reduced_motion_override(false);
-        let _clock = freeze_clock();
-        let (toaster, vcx) = open_toaster(cx, ToastConfig::default());
-
-        toaster.update(vcx, |t, cx| {
-            t.push(Toast::info("Older").id("old").persistent(), cx);
-            t.push(Toast::success("Newest").id("new").persistent(), cx);
-        });
-        settle(vcx);
-        assert_idle(vcx);
-
-        let b_new = bounds_of(vcx, "toast-frame-new").expect("newest bounds");
-        let b_old = bounds_of(vcx, "toast-frame-old").expect("older bounds");
-        // Compact deck: older peeks 16 px below newest and scales -5 %.
-        assert!(
-            (f32::from(b_old.bottom()) - (f32::from(b_new.bottom()) + STACK_PEEK)).abs() <= 2.0,
-            "older peeks 16 px: new={b_new:?} old={b_old:?}"
-        );
-        assert!(
-            b_old.size.width < b_new.size.width,
-            "older scales -5 %: new={b_new:?} old={b_old:?}"
-        );
-
-        // Hover expands the deck smoothly and settles to 0 frames.
-        vcx.simulate_mouse_move(b_new.center(), None, Modifiers::none());
-        let probe = FrameProbe::start();
-        render_frame(vcx);
-        assert!(probe.requested() > 0, "hover expand should animate");
-        settle(vcx);
-        assert_idle(vcx);
-
-        let b_old_exp = bounds_of(vcx, "toast-old").expect("expanded older bounds");
-        assert!(
-            b_old_exp.top() >= b_new.bottom() + px(TOAST_STACK_GAP) - px(1.0),
-            "expanded older sits below newest with gap: new={b_new:?} old={b_old_exp:?}"
-        );
-
-        // Leave restores compact deck and settles idle.
-        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::none());
-        settle(vcx);
-        assert_idle(vcx);
-    }
-
-    #[gpui::test]
-    fn wheel_dismisses_toast_and_settles_idle(cx: &mut TestAppContext) {
-        let _r = reduced_motion_override(false);
-        let _clock = freeze_clock();
-        let (toaster, vcx) = open_toaster(cx, ToastConfig::default());
-
-        toaster.update(vcx, |t, cx| {
-            t.push(Toast::info("Wheel me").id("wheel").persistent(), cx);
-        });
-        settle(vcx);
-        assert_idle(vcx);
-
-        let b = bounds_of(vcx, "toast-wheel").expect("toast bounds");
-        vcx.simulate_event(ScrollWheelEvent {
-            position: b.center(),
-            delta: ScrollDelta::Pixels(point(px(0.0), px(-90.0))),
-            modifiers: Modifiers::none(),
-            touch_phase: TouchPhase::Ended,
-        });
-        vcx.run_until_parked();
-        settle(vcx);
-        assert!(toaster.read_with(vcx, |t, _| t.is_empty()));
-        assert_idle(vcx);
     }
 }

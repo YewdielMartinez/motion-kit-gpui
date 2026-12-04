@@ -1,9 +1,12 @@
-//! Bounded integer stepper with capsule surface, "bite" increment/decrement buttons
-//! (`press_squash` + Material state layers), vertically rolling [`RollingText`] digits, and
-//! self-contained keyboard navigation (`ArrowUp`/`ArrowRight`, `ArrowDown`/`ArrowLeft`, `Home`,
-//! `End`).
+//! Bounded integer stepper (the web `quantity`, `components/quantity/quantity.css`): a capsule
+//! with `−` (`secondary-soft`) and `+` (`accent-soft`) buttons that turn 15° with a "bite" out of
+//! their corner on hover (0.4 s `cubic-bezier(.28,.71,0,.98)`), vertically rolling [`RollingText`]
+//! digits, and self-contained keyboard navigation (`ArrowUp`/`ArrowRight`, `ArrowDown`/`ArrowLeft`,
+//! `Home`, `End`). The web masks the bite out of the button; GPUI has no masks, so the bite is
+//! painted in the stepper's surface colour.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, IntoElement, KeyDownEvent, ParentElement,
@@ -11,12 +14,13 @@ use gpui::{
     radians,
 };
 use mk_icons::{Icon, icon};
-use mk_theme::Theme;
+use mk_theme::motion::{CubicBezier, Ease};
+use mk_theme::{Theme, rgb};
 
-use crate::button::{ButtonSize, finalize_button, is_squashing, press_state};
+use crate::button::ButtonSize;
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
-use crate::motion::{self, Interaction, RollingText};
+use crate::motion::{self, RollingText, Tween};
 
 type ChangeFn = Rc<dyn Fn(i64, &mut Window, &mut App) + 'static>;
 
@@ -56,7 +60,7 @@ impl StepperState {
 }
 
 /// Bounded numeric stepper with capsule container (`surface_2`, `1 px` `outline_soft` border),
-/// circular `−` / `+` buttons with `press_squash`, [`RollingText`] digits, and keyboard controls.
+/// circular `−` / `+` buttons that turn and bite on hover, [`RollingText`] digits, and keyboard controls.
 ///
 /// ```ignore
 /// let entity = cx.entity();
@@ -184,89 +188,122 @@ fn max_digit_width(
         .fold(0.0_f32, f32::max)
 }
 
+/// The step buttons' hover turn (`transform: rotate(15deg)`, `quantity.css:8`).
 const STEP_BUTTON_TILT_DEG: f32 = 15.0;
+/// `transition: transform .4s cubic-bezier(.28,.71,0,.98)` (`quantity.css:5`).
+pub(crate) const STEP_TILT_DURATION: Duration = Duration::from_millis(400);
+const STEP_TILT_EASE: Ease = Ease::Cubic(CubicBezier::new(0.28, 0.71, 0.0, 0.98));
+/// The "bite" (`mask-image: radial-gradient(circle at 100% 0, transparent 22%, ...)`): a circle on
+/// the top-right corner whose radius is 22 % of the button's diagonal.
+const BITE_RATIO: f32 = 0.22 * std::f32::consts::SQRT_2;
 
-fn step_tilt_radians_at(
-    pressed_at: Option<std::time::Instant>,
-    tilt_deg: f32,
-    at: std::time::Instant,
-) -> f32 {
-    if motion::reduced_motion() || !motion::squash_running(pressed_at, at) {
-        return 0.0;
-    }
-    let squash = motion::squash_at(pressed_at, at);
-    let factor = ((1.0 - squash.y) / (1.0 - motion::PRESS_SQUASH_Y)).clamp(-0.35, 1.0);
-    (tilt_deg * factor).to_radians()
+/// The centre of the bite relative to the button centre, for a button of `diameter` turned by
+/// `angle` radians (the mask turns with the button).
+pub(crate) fn bite_center(diameter: f32, angle: f32) -> (f32, f32) {
+    let (x, y) = (diameter / 2.0, -diameter / 2.0);
+    let (s, c) = angle.sin_cos();
+    (x * c - y * s, x * s + y * c)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn step_button(
-    btn_id: ElementId,
-    ic: Icon,
+/// One `−` / `+` button of the stepper.
+struct StepButton {
+    id: ElementId,
+    icon: Icon,
     icon_size: f32,
     diameter: f32,
-    tilt_deg: f32,
     bg: Rgba,
     fg: Rgba,
+    /// The surface behind the button (the bite shows it).
+    surface: Rgba,
     parent_disabled: bool,
     enabled: bool,
     next_val: i64,
     on_change: Option<ChangeFn>,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let hover_bg = motion::state_layer(fg, bg, Interaction::Hover);
-    let press_bg = motion::state_layer(fg, bg, Interaction::Press);
-    let ps_entity = press_state(window, cx, &btn_id);
-    let ps_val = *ps_entity.read(cx);
-    let squashing = is_squashing(ps_val, enabled);
-    let angle = if enabled {
-        step_tilt_radians_at(ps_val.pressed_at, tilt_deg, motion::now())
-    } else {
-        0.0
-    };
-    let mut glyph = icon(ic, icon_size, fg);
-    if angle.abs() > 1e-5 {
-        glyph = glyph.with_transformation(Transformation::rotate(radians(angle)));
+}
+
+impl StepButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> AnyElement {
+        let StepButton {
+            id,
+            icon: ic,
+            icon_size,
+            diameter,
+            bg,
+            fg,
+            surface,
+            parent_disabled,
+            enabled,
+            next_val,
+            on_change,
+        } = self;
+        let tilt = window.use_keyed_state(
+            ElementId::NamedChild(Box::new(id.clone()), "ns-tilt".into()),
+            cx,
+            |_, _| Tween::new(0.0_f32),
+        );
+        if !enabled {
+            tilt.update(cx, |tw, _| tw.set(0.0));
+        }
+        let (turn, hovered) = {
+            let tw = tilt.read(cx);
+            (tw.tick(window), tw.target() > 0.0)
+        };
+        // Under reduced motion the bite still shows but the button does not turn (`quantity.css:14`).
+        let angle = if motion::reduced_motion() {
+            0.0
+        } else {
+            (STEP_BUTTON_TILT_DEG * turn).to_radians()
+        };
+        let mut glyph = icon(ic, icon_size, fg);
+        if angle.abs() > 1e-5 {
+            glyph = glyph.with_transformation(Transformation::rotate(radians(angle)));
+        }
+        let bite_r = diameter * BITE_RATIO;
+        let (bx, by) = bite_center(diameter, angle);
+
+        let mut el: Stateful<Div> = div()
+            .id(id.clone())
+            .relative()
+            .occlude()
+            .flex_none()
+            .size(px(diameter))
+            .rounded_full()
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!parent_disabled && !enabled, |d| {
+                d.opacity(crate::DISABLED_OPACITY)
+            })
+            .when(enabled, |d| d.cursor_pointer())
+            .child(glyph)
+            .when(hovered, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(diameter / 2.0 + bx - bite_r))
+                        .top(px(diameter / 2.0 + by - bite_r))
+                        .size(px(bite_r * 2.0))
+                        .rounded_full()
+                        .bg(surface),
+                )
+            });
+        if enabled {
+            let tw = tilt.clone();
+            el = el.on_hover(move |hover, window, cx| {
+                tw.update(cx, |t, _| {
+                    let target = if *hover { 1.0 } else { 0.0 };
+                    t.to(target, STEP_TILT_DURATION, STEP_TILT_EASE);
+                });
+                window.refresh();
+            });
+            if let Some(cb) = on_change {
+                el = el.on_click(move |_, window, cx| cb(next_val, window, cx));
+            }
+        }
+        // The buttons are pointer targets; the stepper itself is the keyboard stop.
+        focus::wire(el, None, &id, diameter / 2.0, fg).into_any_element()
     }
-
-    let mut el: Stateful<Div> = div()
-        .id(btn_id.clone())
-        .occlude()
-        .flex_none()
-        .when(squashing.is_some(), |d| d.size_full())
-        .when(squashing.is_none(), |d| d.size(px(diameter)))
-        .rounded_full()
-        .bg(bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(!parent_disabled && !enabled, |d| {
-            d.opacity(crate::DISABLED_OPACITY)
-        })
-        .when(enabled, |d| {
-            d.cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(press_bg))
-        })
-        .child(glyph);
-
-    if enabled && let Some(cb) = on_change {
-        el = el.on_click(move |_, window, cx| cb(next_val, window, cx));
-    }
-
-    finalize_button(
-        el,
-        &btn_id,
-        None,
-        diameter / 2.0,
-        fg,
-        enabled,
-        ps_entity,
-        ps_val,
-        squashing,
-        window,
-    )
 }
 
 impl RenderOnce for NumberStepper {
@@ -330,36 +367,36 @@ impl RenderOnce for NumberStepper {
         let dec_val = clamp_step_value(clamped.saturating_sub(step), min_val, max_val);
         let inc_val = clamp_step_value(clamped.saturating_add(step), min_val, max_val);
 
-        let dec_btn = step_button(
-            dec_id,
-            Icon::Minimize,
+        let roles = self.theme.mk_roles();
+        // `quantity.css:4,6`: minus on `secondary-soft`, plus on `accent-soft`.
+        let dec_btn = StepButton {
+            id: dec_id,
+            icon: Icon::Minimize,
             icon_size,
             diameter,
-            -STEP_BUTTON_TILT_DEG,
-            c.surface_3,
-            c.text,
-            self.disabled,
-            can_dec,
-            dec_val,
-            self.on_change.clone(),
-            window,
-            cx,
-        );
-        let inc_btn = step_button(
-            inc_id,
-            Icon::Plus,
+            bg: rgb(roles.secondary_soft),
+            fg: rgb(roles.on_secondary_soft),
+            surface: c.surface_2,
+            parent_disabled: self.disabled,
+            enabled: can_dec,
+            next_val: dec_val,
+            on_change: self.on_change.clone(),
+        }
+        .render(window, cx);
+        let inc_btn = StepButton {
+            id: inc_id,
+            icon: Icon::Plus,
             icon_size,
             diameter,
-            STEP_BUTTON_TILT_DEG,
-            self.theme.selected_fill(),
-            self.theme.on_selected(),
-            self.disabled,
-            can_inc,
-            inc_val,
-            self.on_change.clone(),
-            window,
-            cx,
-        );
+            bg: self.theme.selected_fill(),
+            fg: self.theme.on_selected(),
+            surface: c.surface_2,
+            parent_disabled: self.disabled,
+            enabled: can_inc,
+            next_val: inc_val,
+            on_change: self.on_change.clone(),
+        }
+        .render(window, cx);
 
         let focus = (enabled && self.focusable).then(|| focus::handle(window, cx, &id));
 
@@ -433,25 +470,12 @@ mod tests {
     use crate::testing::{bounds_of, click_id, open_window, press};
 
     #[test]
-    fn step_button_tilt_peaks_at_15_degrees_and_settles_to_zero() {
-        let _r = reduced_motion_override(false);
-        let t0 = std::time::Instant::now();
-        assert_eq!(step_tilt_radians_at(None, 15.0, t0), 0.0);
-
-        let peak_inc = step_tilt_radians_at(Some(t0), 15.0, t0 + motion::PRESS_DOWN);
-        let peak_dec = step_tilt_radians_at(Some(t0), -15.0, t0 + motion::PRESS_DOWN);
-        assert!((peak_inc - 15.0_f32.to_radians()).abs() < 1e-3);
-        assert!((peak_dec + 15.0_f32.to_radians()).abs() < 1e-3);
-        assert_eq!(
-            step_tilt_radians_at(Some(t0), 15.0, t0 + motion::PRESS_TOTAL),
-            0.0
-        );
-
-        let _red = reduced_motion_override(true);
-        assert_eq!(
-            step_tilt_radians_at(Some(t0), 15.0, t0 + motion::PRESS_DOWN),
-            0.0
-        );
+    fn bite_sits_on_the_top_right_corner_and_turns_with_the_button() {
+        let (x, y) = bite_center(40.0, 0.0);
+        assert!((x - 20.0).abs() < 1e-4 && (y + 20.0).abs() < 1e-4);
+        let (x, y) = bite_center(40.0, 15.0_f32.to_radians());
+        assert!(x > 20.0 && y > -20.0, "turned clockwise: {x} {y}");
+        assert_eq!(STEP_TILT_DURATION, std::time::Duration::from_millis(400));
     }
 
     #[test]

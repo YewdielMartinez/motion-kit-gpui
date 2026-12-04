@@ -127,9 +127,10 @@ impl SpringValue {
     }
 
     /// Integrates `dt` seconds of physics (tests and fixed-step callers) and moves its internal
-    /// clock forward by the same amount. Returns the position.
+    /// clock forward by the same amount. Returns the position. A negative or non-finite `dt`
+    /// counts as zero (a non-finite one would panic in `Duration::from_secs_f32`).
     pub fn step(&mut self, dt: f32) -> f32 {
-        let dt = dt.max(0.0);
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.integrate(dt);
         if let Some(c) = self.clock {
             self.clock = Some(c + std::time::Duration::from_secs_f32(dt));

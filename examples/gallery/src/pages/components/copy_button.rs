@@ -90,11 +90,8 @@ pub fn render(
     let interactive = p
         .row(24.0)
         .child(p.cell("AnimatedCheck", check_demo))
-        .child(p.cell(p.tr("Solo icono (1.5 s)", "Icon only (1.5 s)"), live_icon))
-        .child(p.cell(
-            p.tr("Con etiqueta (1.5 s)", "With label (1.5 s)"),
-            live_label,
-        ));
+        .child(p.cell(p.tr("Solo icono (2 s)", "Icon only (2 s)"), live_icon))
+        .child(p.cell(p.tr("Con etiqueta (2 s)", "With label (2 s)"), live_label));
 
     let states = p
         .row(24.0)
@@ -155,14 +152,14 @@ pub fn render(
         );
 
     let parity = p.caption(p.tr(
-        "Paridad web: AnimatedCheck traza la marca con DrawPath en 300 ms (SIGNATURE) y la intercambia por Icon::Check pixel art al terminar; CopyButton copia al portapapeles en clic, Enter o Espacio y revierte a los 1500 ms con un único timer (0 frames en reposo y bajo movimiento reducido).",
-        "Web parity: AnimatedCheck draws the mark with DrawPath over 300 ms (SIGNATURE) then swaps to crisp pixel-art Icon::Check; CopyButton writes to the clipboard on click, Enter, or Space and reverts after 1500 ms via a single one-shot timer (0 frames at rest and under reduced motion).",
+        "Paridad web (botón de copia del code-block): en reposo texto al 8 % (14 % al pasar); al copiar se invierte a texto / fondo, la marca entra con escala .4 → 1 (400 ms POP) y el ancho salta con resorte PLAYFUL de 450 ms; copia en clic, Enter o Espacio y revierte a los 2000 ms con un único timer (0 frames en reposo y bajo movimiento reducido).",
+        "Web parity (the code-block copy button): text at 8 % at rest (14 % on hover); copying inverts it to text / bg, the check pops in from .4 (400 ms POP) and the width springs with a 450 ms PLAYFUL curve; it copies on click, Enter or Space and reverts after 2000 ms via a single one-shot timer (0 frames at rest and under reduced motion).",
     ));
 
     p.section_page(
         p.tr(
-            "Botón de copia al portapapeles con confirmación mediante AnimatedCheck (trazo DrawPath de 300 ms → Icon::Check) y reversión automática tras 1.5 s sin frames en reposo.",
-            "Copy-to-clipboard button with AnimatedCheck confirmation (300 ms DrawPath stroke → Icon::Check) and automatic 1.5 s revert with zero idle frames.",
+            "Botón de copia al portapapeles con confirmación (marca que entra con escala, colores invertidos) y reversión automática tras 2 s sin frames en reposo.",
+            "Copy-to-clipboard button with a popping check and inverted colours as confirmation, and an automatic 2 s revert with zero idle frames.",
         ),
         vec![
             p.example(

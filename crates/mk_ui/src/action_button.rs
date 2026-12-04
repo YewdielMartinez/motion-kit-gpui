@@ -16,8 +16,9 @@ use gpui::{
 use mk_icons::{Icon, icon};
 use mk_theme::Theme;
 
-use crate::button::{Button, ClickFn, finalize_button, is_squashing, press_state};
+use crate::button::{Button, ClickFn};
 use crate::focus;
+use crate::press_wiring::{BUTTON_HOLD_SCALE, ButtonRoot, Press};
 use crate::tooltip::Tooltip;
 
 /// Height of an [`ActionButton`].
@@ -144,12 +145,11 @@ impl RenderOnce for ActionButton {
         let focus = (enabled && self.focusable && self.on_click.is_some())
             .then(|| focus::handle(window, cx, &id));
         let ring_radius = self.size.height() / 2.0;
-        let fg = if enabled { c.on_accent_strong } else { c.muted };
-        let (hover, press) = (c.accent_strong_hover, c.accent_strong_press);
+        let fg = c.on_accent_strong;
+        let (hover, press_bg) = (c.accent_strong_hover, c.accent_strong_press);
 
-        let ps_entity = press_state(window, cx, &id);
-        let ps_val = *ps_entity.read(cx);
-        let squashing = is_squashing(ps_val, enabled);
+        let press = Press::new(window, cx, &id, enabled).hold(BUTTON_HOLD_SCALE);
+        let squashing = press.squashing();
 
         let probe_label = self.label.clone();
         let base: Stateful<Div> = div().id(id.clone());
@@ -170,18 +170,19 @@ impl RenderOnce for ActionButton {
             .text_size(px(ty.ui_size_body))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(fg)
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(c.accent_strong_gradient_top, 0.0),
+                linear_color_stop(c.accent_strong, 1.0),
+            ))
             .when(enabled, |d| {
-                d.bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(c.accent_strong_gradient_top, 0.0),
-                    linear_color_stop(c.accent_strong, 1.0),
-                ))
-                .shadow(action_shadow(c.accent_strong))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .active(move |s| s.bg(press).shadow_none())
+                d.shadow(action_shadow(c.accent_strong))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(press_bg).shadow_none())
             })
-            .when(!enabled, |d| d.bg(c.surface_3))
+            // Disabled keeps its look at the kit's 0.38 (`button.css:69`), without the shadow.
+            .when(!enabled, |d| d.opacity(crate::DISABLED_OPACITY))
             .when_some(self.icon, |d, i| d.child(icon(i, 16.0, fg)))
             .child(self.label);
         let mut el =
@@ -192,16 +193,14 @@ impl RenderOnce for ActionButton {
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));
         }
-        finalize_button(
+        press.finish(
             el,
-            &id,
-            focus,
-            ring_radius,
-            self.theme.focus_ring(),
-            enabled,
-            ps_entity,
-            ps_val,
-            squashing,
+            ButtonRoot {
+                id: &id,
+                focus,
+                ring_radius,
+                ring_color: self.theme.focus_ring(),
+            },
             window,
         )
     }

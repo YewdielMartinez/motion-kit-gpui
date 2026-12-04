@@ -1,42 +1,87 @@
-//! `Slider` and `RangeSlider`: horizontal continuous or stepped range inputs.
+//! `Slider` and `RangeSlider`: horizontal continuous or stepped range inputs, the web
+//! `range-slider` (`components/range-slider/engine.ts`, `range-slider.css`).
+//!
+//! - The drawn fill and thumbs **glide** to a new value: 0.5 s `SWATCH` for keys, clicks on the
+//!   track outside a drag and values set from outside; while dragging they follow tightly
+//!   (0.14 s `power3.out`, `engine.ts:205`).
+//! - A key step nudges its thumb (scale 1.18 -> 1, 450 ms `CLICK`, `engine.ts:246`); a grabbed
+//!   thumb grows to 1.22 (350 ms in / 500 ms out, `CLICK`, `engine.ts:192`).
+//! - The value bubble pops in (opacity 0 -> 1, y 4 -> 0, 300 ms `POP`) and hides 0.35 s after the
+//!   release (200 ms `power2.in`, `engine.ts:188-189`).
+//! - Track 8 px (`surface-4`), fill `accent`, thumb 24 px (`surface-1`, 1 px `text` 8 % ring, soft
+//!   shadow) with its accent centre dot (`inset: 30%`), in a 44 px (`2.75rem`) hit row.
 //!
 //! # Differences from the web
 //!
 //! The web `.mk-range-slider` value bubble uses `backdrop-filter: blur(16px)`; GPUI has no
 //! per-element background blur, so the bubble follows `teoria-de-diseno.md` §6.2 (`glass_inverse`
 //! at [`GLASS_INVERSE_ALPHA`](mk_theme::palette::GLASS_INVERSE_ALPHA) 0.86 with a 1 px `bg` 30 %
-//! bevel border and [`elevation::shadow`]). The control height is desktop-dense (`24 px` with an
-//! `18 px` thumb and `6 px` track) instead of the web's `44 px` touch target.
+//! bevel border and [`elevation::shadow`]). Its entrance scale (.9 -> 1) is not applied (GPUI
+//! cannot scale text); opacity and rise are. The keyboard focus shows the kit's focus ring
+//! (`Theme::focus_ring`) instead of the web's 4 px accent halo.
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Div, ElementId, Empty, FontWeight, IntoElement, MouseButton, Pixels, RenderOnce,
-    Rgba, SharedString, Window, actions, canvas, div, prelude::*, px,
+    App, Bounds, BoxShadow, Div, ElementId, Empty, Entity, FontWeight, IntoElement, MouseButton,
+    Pixels, RenderOnce, Rgba, SharedString, Window, actions, canvas, div, point, prelude::*, px,
 };
 use mk_theme::palette::GLASS_INVERSE_ALPHA;
 use mk_theme::{Theme, rgb};
 
 use crate::focus;
-use crate::motion::{
-    self, DISABLED_OPACITY, Interaction, RollingText, Tween, ease, elevation, state_layer,
-};
+use crate::motion::{self, DISABLED_OPACITY, RollingText, Tween, ease, elevation, gsap};
 
 type FloatFn = dyn Fn(f32, &mut Window, &mut App) + 'static;
 type RangeFn = dyn Fn(f32, f32, &mut Window, &mut App) + 'static;
 type FormatFn = dyn Fn(f32) -> SharedString + 'static;
 
-const KNOB: f32 = 18.0;
-const TRACK_H: f32 = 6.0;
-const HEIGHT: f32 = 24.0;
-const DOT: f32 = 6.0;
+/// Thumb diameter (`--mk-range-thumb: 1.5rem`).
+const KNOB: f32 = 24.0;
+/// Track thickness (`--mk-range-height: 8px`).
+const TRACK_H: f32 = 8.0;
+/// Hit row height (`[data-mk-range-track] { height: 2.75rem }`).
+const HEIGHT: f32 = 44.0;
+/// The thumb's centre dot (`::after { inset: 30% }`).
+const DOT: f32 = KNOB * 0.4;
 const THUMB_GRAB_SCALE: f32 = 1.22;
 const THUMB_GROW_IN: Duration = Duration::from_millis(350);
 const THUMB_GROW_OUT: Duration = Duration::from_millis(500);
+/// Key-step nudge (`scale: 1.18 -> 1`, `duration: 0.45, ease: EASE.click`, `engine.ts:246`).
+const THUMB_NUDGE_SCALE: f32 = 1.18;
+const THUMB_NUDGE: Duration = Duration::from_millis(450);
+/// Glide to a value outside a drag (`duration: 0.5, ease: EASE.swatch`, `engine.ts:205`).
+pub(crate) const GLIDE_DURATION: Duration = Duration::from_millis(500);
+/// Follow the pointer while dragging (`duration: 0.14, ease: 'power3.out'`, `engine.ts:205`).
+pub(crate) const DRAG_DURATION: Duration = Duration::from_millis(140);
 const BUBBLE_POP_IN: Duration = Duration::from_millis(300);
 const BUBBLE_POP_OUT: Duration = Duration::from_millis(200);
+/// The bubble stays this long after the release (`delay: 0.35`, `engine.ts:189`).
+const BUBBLE_HIDE_DELAY: Duration = Duration::from_millis(350);
+/// The bubble's gap above the thumb (`bottom: calc(100% + 10px)`).
+const BUBBLE_GAP: f32 = 10.0;
+
+/// Moves `shown` toward `target` (a `0..=1` fraction): tight while `dragging`, a `SWATCH` glide
+/// otherwise. A no-op while the target is unchanged.
+pub(crate) fn glide_to(shown: &mut Tween<f32>, target: f32, dragging: bool) {
+    if dragging {
+        shown.to(target, DRAG_DURATION, gsap::POWER3_OUT);
+    } else {
+        shown.to(target, GLIDE_DURATION, ease::SWATCH);
+    }
+}
+
+/// The key-step nudge scale at `at` (`1.18 -> 1`, `CLICK`); `1.0` without a nudge.
+pub(crate) fn nudge_scale_at(nudged_at: Option<Instant>, at: Instant) -> f32 {
+    let Some(start) = nudged_at else { return 1.0 };
+    let t = motion::progress(start, THUMB_NUDGE, at);
+    if t >= 1.0 {
+        return 1.0;
+    }
+    THUMB_NUDGE_SCALE + (1.0 - THUMB_NUDGE_SCALE) * ease::CLICK.solve(t)
+}
 
 actions!(
     mk_slider,
@@ -201,19 +246,41 @@ fn format_with(
     }
 }
 
+/// The value bubble: its [`RollingText`] and its pop (`0` hidden, `1` shown).
 struct BubbleState {
     rolling: RollingText,
+    /// The text colour the roller was styled with (restyled only when the theme changes).
+    styled_with: Rgba,
     pop: Tween<f32>,
+    shown: bool,
+    hide_requested_at: Instant,
+}
+
+fn bubble_roller(text: &str, theme: &Theme) -> (RollingText, Rgba) {
+    let color = rgb(theme.mk_roles().on_glass_inverse);
+    let roller = RollingText::new(text)
+        .font_family(theme.typography.ui_family)
+        // `font-size: 0.8125rem; font-weight: 500` (`range-slider.css`).
+        .text_size(px(13.0))
+        .line_height(px(16.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color);
+    (roller, color)
 }
 
 impl BubbleState {
-    fn new(initial_text: &str, visible: bool) -> Self {
+    fn new(initial_text: &str, visible: bool, theme: &Theme) -> Self {
+        let (rolling, styled_with) = bubble_roller(initial_text, theme);
         Self {
-            rolling: RollingText::new(initial_text),
+            rolling,
+            styled_with,
             pop: Tween::new(if visible { 1.0 } else { 0.0 }),
+            shown: visible,
+            hide_requested_at: motion::now(),
         }
     }
 
+    /// Shows (pop in now) or hides (0.35 s later) the bubble and returns `(rise px, element)`.
     fn sync_and_render(
         &mut self,
         text: &str,
@@ -221,10 +288,23 @@ impl BubbleState {
         theme: &Theme,
         window: &Window,
     ) -> Option<(f32, Div)> {
+        let at = motion::now();
         if should_show {
+            self.shown = true;
             self.pop.to(1.0, BUBBLE_POP_IN, ease::POP);
         } else {
-            self.pop.to(0.0, BUBBLE_POP_OUT, ease::CLOSE);
+            if self.shown {
+                self.shown = false;
+                self.hide_requested_at = at;
+            }
+            let start = self.hide_requested_at + BUBBLE_HIDE_DELAY;
+            if self.pop.target() != 0.0 {
+                if motion::reduced_motion() || at >= start {
+                    self.pop.to_at(0.0, BUBBLE_POP_OUT, gsap::POWER2_IN, start);
+                } else {
+                    motion::request_frame(window);
+                }
+            }
         }
         let p = self.pop.tick(window);
         let alpha = p.clamp(0.0, 1.0);
@@ -232,19 +312,17 @@ impl BubbleState {
             self.rolling.jump_to(text);
             return None;
         }
-        let roles = theme.mk_roles();
-        let ty = theme.typography;
-        let old = std::mem::replace(&mut self.rolling, RollingText::new(""));
-        self.rolling = old
-            .font_family(ty.ui_family)
-            .text_size(px(ty.ui_size_sm))
-            .line_height(px(16.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(roles.on_glass_inverse));
+        let color = rgb(theme.mk_roles().on_glass_inverse);
+        if color != self.styled_with {
+            let (roller, styled_with) = bubble_roller(self.rolling.text(), theme);
+            self.rolling = roller;
+            self.styled_with = styled_with;
+        }
         self.rolling.set(text);
         if alpha <= 0.0 {
             return None;
         }
+        let roles = theme.mk_roles();
         let mut bg = rgb(roles.glass_inverse);
         bg.a = GLASS_INVERSE_ALPHA;
         let border = Rgba {
@@ -256,6 +334,10 @@ impl BubbleState {
             y_offset,
             div()
                 .flex_none()
+                // `min-width: 2.5rem; padding: .25rem .6rem`.
+                .min_w(px(40.0))
+                .flex()
+                .justify_center()
                 .px(px(10.0))
                 .py(px(4.0))
                 .rounded_full()
@@ -270,11 +352,12 @@ impl BubbleState {
     }
 }
 
-fn bubble_anchor(center_x: f32, (y_offset, bubble): (f32, Div)) -> Div {
+fn bubble_anchor(center_x: f32, scale: f32, (y_offset, bubble): (f32, Div)) -> Div {
+    let thumb_top = (HEIGHT - KNOB * scale) / 2.0;
     div()
         .absolute()
         .left(px(center_x))
-        .bottom(px(HEIGHT + 4.0 - y_offset))
+        .bottom(px(HEIGHT - thumb_top + BUBBLE_GAP - y_offset))
         .w(px(0.0))
         .flex()
         .flex_row()
@@ -282,30 +365,33 @@ fn bubble_anchor(center_x: f32, (y_offset, bubble): (f32, Div)) -> Div {
         .child(bubble)
 }
 
-fn thumb_visual(theme: &Theme, disabled: bool, pressed: bool, scale: f32) -> Div {
+/// The web thumb: `surface-1`, a 1 px `text` 8 % ring, `0 2px 8px` shadow at 22 %, and the
+/// accent centre dot. No hover / press tint (the web has none).
+fn thumb_visual(theme: &Theme, scale: f32) -> Div {
     let c = theme.colors;
-    let ring = theme.focus_ring();
-    let base = c.surface_0;
-    let rest_bg = if pressed && !disabled {
-        state_layer(c.text, base, Interaction::Press)
-    } else {
-        base
+    let roles = theme.mk_roles();
+    let knob_d = KNOB * scale;
+    let shadow = BoxShadow {
+        color: Rgba {
+            a: 0.22,
+            ..rgb(roles.shadow_color)
+        }
+        .into(),
+        offset: point(px(0.0), px(2.0)),
+        blur_radius: px(8.0),
+        spread_radius: px(0.0),
     };
-    let hover_bg = state_layer(c.text, base, Interaction::Hover);
-    let knob_d = (KNOB * scale).max(KNOB * 0.8);
-    let dot_d = (DOT * scale).max(DOT * 0.8);
     div()
         .size(px(knob_d))
         .rounded_full()
-        .bg(rest_bg)
+        .bg(rgb(roles.surface_1))
         .border_1()
-        .border_color(c.outline_soft)
-        .shadow(elevation::shadow_soft(theme))
+        .border_color(Rgba { a: 0.08, ..c.text })
+        .shadow(vec![shadow])
         .flex()
         .items_center()
         .justify_center()
-        .when(!disabled && !pressed, |d| d.hover(move |s| s.bg(hover_bg)))
-        .child(div().size(px(dot_d)).rounded_full().bg(ring))
+        .child(div().size(px(DOT * scale)).rounded_full().bg(c.accent))
 }
 
 struct DragGhost;
@@ -323,6 +409,9 @@ struct SliderState {
     pressed: bool,
     dragging: bool,
     thumb_scale: Tween<f32>,
+    /// The fraction drawn now (it trails the value while gliding).
+    shown: Tween<f32>,
+    nudged_at: Option<Instant>,
     bubble: BubbleState,
 }
 
@@ -473,19 +562,25 @@ impl RenderOnce for Slider {
             SharedString::new_static("mk-slider-state"),
         );
         let initial_show = self.bubble && self.bubble_always;
+        let theme = self.theme;
         let state_entity = window.use_keyed_state(state_key, cx, |_, _| SliderState {
             pressed: false,
             dragging: false,
             thumb_scale: Tween::new(1.0),
-            bubble: BubbleState::new(formatted.as_ref(), initial_show),
+            shown: Tween::new(t),
+            nudged_at: None,
+            bubble: BubbleState::new(formatted.as_ref(), initial_show, &theme),
         });
         let has_drag = cx.has_active_drag();
-        let (is_pressed, thumb_scale, bubble_el) = state_entity.update(cx, |s, _| {
+        let at = motion::now();
+        let (shown_t, thumb_scale, bubble_el) = state_entity.update(cx, |s, _| {
             if s.dragging && !has_drag {
                 s.dragging = false;
                 s.pressed = false;
             }
             let pressed = !disabled && (s.pressed || s.dragging);
+            glide_to(&mut s.shown, t, pressed);
+            let shown_t = s.shown.tick(window);
             let grabbed = pressed && !motion::reduced_motion();
             s.thumb_scale.to(
                 if grabbed { THUMB_GRAB_SCALE } else { 1.0 },
@@ -496,7 +591,11 @@ impl RenderOnce for Slider {
                 },
                 ease::CLICK,
             );
-            let thumb_scale = s.thumb_scale.tick(window);
+            let nudge = nudge_scale_at(s.nudged_at, at);
+            if nudge != 1.0 {
+                motion::request_frame(window);
+            }
+            let thumb_scale = s.thumb_scale.tick(window) * nudge;
             let should_show =
                 self.bubble && (self.bubble_always || pressed || (!disabled && is_focused));
             let bubble = if self.bubble {
@@ -505,20 +604,21 @@ impl RenderOnce for Slider {
             } else {
                 None
             };
-            (pressed, thumb_scale, bubble)
+            (shown_t, thumb_scale, bubble)
         });
 
         let on_change = self.on_change;
         let value = self.value;
         let key = {
             let on_change = on_change.clone();
+            let st = state_entity.clone();
             move |delta: f32, to: Option<f32>, window: &mut Window, cx: &mut App| {
+                let next = to.unwrap_or_else(|| slider_key_value(value, min, max, step, delta));
+                if next != value {
+                    nudge(cx, &st, |s: &mut SliderState, at| s.nudged_at = Some(at));
+                }
                 if let Some(f) = &on_change {
-                    f(
-                        to.unwrap_or_else(|| slider_key_value(value, min, max, step, delta)),
-                        window,
-                        cx,
-                    );
+                    f(next, window, cx);
                 }
             }
         };
@@ -547,9 +647,10 @@ impl RenderOnce for Slider {
         let bounds_cell = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let down_bounds = bounds_cell.clone();
         let inner_w = (width - KNOB).max(0.0);
-        let thumb_left = inner_w * t;
-        let thumb_cx = KNOB / 2.0 + thumb_left;
-        let fill_w = if t > 0.0 { thumb_cx } else { 0.0 };
+        let thumb_cx = KNOB / 2.0 + inner_w * shown_t;
+        // A single value's fill runs from the track's start to the thumb centre.
+        let fill_w = if shown_t > 0.0 { thumb_cx } else { 0.0 };
+        let track_top = (HEIGHT - TRACK_H) / 2.0;
 
         let st_down = state_entity.clone();
         let st_up = state_entity.clone();
@@ -579,28 +680,28 @@ impl RenderOnce for Slider {
                     .absolute()
                     .size_full(),
             )
-            // Track.
+            // Track (`--mk-surface-4`).
             .child(
                 div()
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px((HEIGHT - TRACK_H) / 2.0))
+                    .top(px(track_top))
                     .h(px(TRACK_H))
                     .rounded_full()
-                    .bg(c.surface_3),
+                    .bg(rgb(self.theme.mk_roles().surface_4)),
             )
-            // Filled span.
+            // Filled span (`--mk-accent`).
             .when(fill_w > 0.0, |d| {
                 d.child(
                     div()
                         .absolute()
                         .left_0()
-                        .top(px((HEIGHT - TRACK_H) / 2.0))
+                        .top(px(track_top))
                         .h(px(TRACK_H))
                         .w(px(fill_w))
                         .rounded_full()
-                        .bg(ring),
+                        .bg(c.accent),
                 )
             })
             // Default mark.
@@ -609,7 +710,7 @@ impl RenderOnce for Slider {
                     div()
                         .absolute()
                         .left(px(KNOB / 2.0 + inner_w * dt - 1.0))
-                        .top(px(2.0))
+                        .top(px(track_top - 7.0))
                         .w(px(2.0))
                         .h(px(5.0))
                         .rounded(px(1.0))
@@ -618,14 +719,16 @@ impl RenderOnce for Slider {
             })
             // Thumb.
             .child({
-                let knob_d = (KNOB * thumb_scale).max(KNOB * 0.8);
-                thumb_visual(&self.theme, disabled, is_pressed, thumb_scale)
+                let knob_d = KNOB * thumb_scale;
+                thumb_visual(&self.theme, thumb_scale)
                     .absolute()
                     .left(px(thumb_cx - knob_d * 0.5))
                     .top(px((HEIGHT - knob_d) * 0.5))
             })
             // Value bubble.
-            .when_some(bubble_el, |d, b| d.child(bubble_anchor(thumb_cx, b)))
+            .when_some(bubble_el, |d, b| {
+                d.child(bubble_anchor(thumb_cx, thumb_scale, b))
+            })
             .when(!disabled, |d| {
                 d.on_mouse_down(MouseButton::Left, move |e, window, cx| {
                     st_down.update(cx, |s, _| s.pressed = true);
@@ -685,6 +788,15 @@ impl RenderOnce for Slider {
     }
 }
 
+/// Starts a key-step nudge through `set` (skipped under reduced motion).
+fn nudge<S: 'static>(cx: &mut App, state: &Entity<S>, set: impl FnOnce(&mut S, Instant)) {
+    if motion::reduced_motion() {
+        return;
+    }
+    let at = motion::now();
+    state.update(cx, |s, _| set(s, at));
+}
+
 /// Payload of a range slider drag; identifies which range slider owns it.
 struct RangeSliderDrag(SharedString);
 
@@ -692,6 +804,9 @@ struct RangeSliderState {
     active_thumb: Option<usize>,
     dragging: bool,
     thumb_scales: [Tween<f32>; 2],
+    /// The fractions drawn now (they trail the values while gliding).
+    shown: [Tween<f32>; 2],
+    nudged_at: [Option<Instant>; 2],
     bubbles: [BubbleState; 2],
 }
 
@@ -836,10 +951,7 @@ impl RenderOnce for RangeSlider {
         let ts = self.fraction(start_val);
         let te = self.fraction(end_val);
         let inner_w = (width - KNOB).max(0.0);
-        let start_left = inner_w * ts;
-        let end_left = inner_w * te;
-        let start_cx = KNOB / 2.0 + start_left;
-        let end_cx = KNOB / 2.0 + end_left;
+        let at = motion::now();
 
         let id = self.id.clone();
         let drag_id = self.id.clone();
@@ -859,56 +971,78 @@ impl RenderOnce for RangeSlider {
             SharedString::new_static("mk-range-slider-state"),
         );
         let initial_show = self.bubble && self.bubble_always;
+        let theme = self.theme;
         let state_entity = window.use_keyed_state(state_key, cx, |_, _| RangeSliderState {
             active_thumb: None,
             dragging: false,
             thumb_scales: [Tween::new(1.0), Tween::new(1.0)],
+            shown: [Tween::new(ts), Tween::new(te)],
+            nudged_at: [None, None],
             bubbles: [
-                BubbleState::new(fmt0.as_ref(), initial_show),
-                BubbleState::new(fmt1.as_ref(), initial_show),
+                BubbleState::new(fmt0.as_ref(), initial_show, &theme),
+                BubbleState::new(fmt1.as_ref(), initial_show, &theme),
             ],
         });
         let has_drag = cx.has_active_drag();
-        let (active_thumb, thumb_scales, bubble0, bubble1) = state_entity.update(cx, |s, _| {
-            if s.dragging && !has_drag {
-                s.dragging = false;
-                s.active_thumb = None;
-            }
-            let mut scales = [1.0_f32; 2];
-            for (i, slot) in s.thumb_scales.iter_mut().enumerate() {
-                let grabbed = !disabled && s.active_thumb == Some(i) && !motion::reduced_motion();
-                slot.to(
-                    if grabbed { THUMB_GRAB_SCALE } else { 1.0 },
-                    if grabbed {
-                        THUMB_GROW_IN
-                    } else {
-                        THUMB_GROW_OUT
-                    },
-                    ease::CLICK,
-                );
-                scales[i] = slot.tick(window);
-            }
-            if !self.bubble {
-                return (s.active_thumb, scales, None, None);
-            }
-            let show0 =
-                self.bubble_always || (!disabled && (s.active_thumb == Some(0) || focused0));
-            let show1 =
-                self.bubble_always || (!disabled && (s.active_thumb == Some(1) || focused1));
-            let b0 = s.bubbles[0].sync_and_render(fmt0.as_ref(), show0, &self.theme, window);
-            let b1 = s.bubbles[1].sync_and_render(fmt1.as_ref(), show1, &self.theme, window);
-            (s.active_thumb, scales, b0, b1)
-        });
+        let (active_thumb, shown, thumb_scales, bubble0, bubble1) =
+            state_entity.update(cx, |s, _| {
+                if s.dragging && !has_drag {
+                    s.dragging = false;
+                    s.active_thumb = None;
+                }
+                let held = (!disabled).then_some(s.active_thumb).flatten();
+                let mut shown = [0.0_f32; 2];
+                for (i, (slot, target)) in s.shown.iter_mut().zip([ts, te]).enumerate() {
+                    glide_to(slot, target, held == Some(i));
+                    shown[i] = slot.tick(window);
+                }
+                let mut scales = [1.0_f32; 2];
+                for (i, slot) in s.thumb_scales.iter_mut().enumerate() {
+                    let grabbed =
+                        !disabled && s.active_thumb == Some(i) && !motion::reduced_motion();
+                    slot.to(
+                        if grabbed { THUMB_GRAB_SCALE } else { 1.0 },
+                        if grabbed {
+                            THUMB_GROW_IN
+                        } else {
+                            THUMB_GROW_OUT
+                        },
+                        ease::CLICK,
+                    );
+                    let nudge = nudge_scale_at(s.nudged_at[i], at);
+                    if nudge != 1.0 {
+                        motion::request_frame(window);
+                    }
+                    scales[i] = slot.tick(window) * nudge;
+                }
+                if !self.bubble {
+                    return (s.active_thumb, shown, scales, None, None);
+                }
+                let show0 =
+                    self.bubble_always || (!disabled && (s.active_thumb == Some(0) || focused0));
+                let show1 =
+                    self.bubble_always || (!disabled && (s.active_thumb == Some(1) || focused1));
+                let b0 = s.bubbles[0].sync_and_render(fmt0.as_ref(), show0, &self.theme, window);
+                let b1 = s.bubbles[1].sync_and_render(fmt1.as_ref(), show1, &self.theme, window);
+                (s.active_thumb, shown, scales, b0, b1)
+            });
+        let start_cx = KNOB / 2.0 + inner_w * shown[0];
+        let end_cx = KNOB / 2.0 + inner_w * shown[1];
 
         let on_change = self.on_change;
         let emit_key = |thumb: usize| {
             let on_change = on_change.clone();
+            let st = state_entity.clone();
             let cur = if thumb == 0 { start_val } else { end_val };
             move |delta: f32, to: Option<f32>, window: &mut Window, cx: &mut App| {
+                let raw = to.unwrap_or_else(|| slider_key_value(cur, min, max, step, delta));
+                let (ns, ne) = range_clamp(thumb, raw, start_val, end_val, min, max, min_gap, step);
+                if (ns, ne) != (start_val, end_val) {
+                    nudge(cx, &st, |s: &mut RangeSliderState, at| {
+                        s.nudged_at[thumb] = Some(at);
+                    });
+                }
                 if let Some(f) = &on_change {
-                    let raw = to.unwrap_or_else(|| slider_key_value(cur, min, max, step, delta));
-                    let (ns, ne) =
-                        range_clamp(thumb, raw, start_val, end_val, min, max, min_gap, step);
                     f(ns, ne, window, cx);
                 }
             }
@@ -922,18 +1056,19 @@ impl RenderOnce for RangeSlider {
             let k = emit_key(thumb);
             let (k_dec, k_inc, k_pgd, k_pgu, k_min, k_max) =
                 (k.clone(), k.clone(), k.clone(), k.clone(), k.clone(), k);
-            let knob_d = (KNOB * scale).max(KNOB * 0.8);
-            let inner = thumb_visual(&self.theme, disabled, active_thumb == Some(thumb), scale)
-                .id(thumb_id.clone())
-                .when(!disabled, |d| {
-                    d.key_context(SLIDER_CONTEXT)
-                        .on_action(move |_: &SliderDecrease, w, cx| k_dec(-1.0, None, w, cx))
-                        .on_action(move |_: &SliderIncrease, w, cx| k_inc(1.0, None, w, cx))
-                        .on_action(move |_: &SliderPageDown, w, cx| k_pgd(-10.0, None, w, cx))
-                        .on_action(move |_: &SliderPageUp, w, cx| k_pgu(10.0, None, w, cx))
-                        .on_action(move |_: &SliderMin, w, cx| k_min(0.0, Some(min), w, cx))
-                        .on_action(move |_: &SliderMax, w, cx| k_max(0.0, Some(max), w, cx))
-                });
+            let knob_d = KNOB * scale;
+            let inner =
+                thumb_visual(&self.theme, scale)
+                    .id(thumb_id.clone())
+                    .when(!disabled, |d| {
+                        d.key_context(SLIDER_CONTEXT)
+                            .on_action(move |_: &SliderDecrease, w, cx| k_dec(-1.0, None, w, cx))
+                            .on_action(move |_: &SliderIncrease, w, cx| k_inc(1.0, None, w, cx))
+                            .on_action(move |_: &SliderPageDown, w, cx| k_pgd(-10.0, None, w, cx))
+                            .on_action(move |_: &SliderPageUp, w, cx| k_pgu(10.0, None, w, cx))
+                            .on_action(move |_: &SliderMin, w, cx| k_min(0.0, Some(min), w, cx))
+                            .on_action(move |_: &SliderMax, w, cx| k_max(0.0, Some(max), w, cx))
+                    });
             // `focus::wire` forces `.relative()`, so an outer wrapper carries `.absolute()`.
             div()
                 .absolute()
@@ -980,7 +1115,7 @@ impl RenderOnce for RangeSlider {
                     .absolute()
                     .size_full(),
             )
-            // Track.
+            // Track (`--mk-surface-4`).
             .child(
                 div()
                     .absolute()
@@ -989,9 +1124,9 @@ impl RenderOnce for RangeSlider {
                     .top(px((HEIGHT - TRACK_H) / 2.0))
                     .h(px(TRACK_H))
                     .rounded_full()
-                    .bg(c.surface_3),
+                    .bg(rgb(self.theme.mk_roles().surface_4)),
             )
-            // Filled span between thumb centers.
+            // Filled span between thumb centers (`--mk-accent`).
             .when(end_cx > start_cx, |d| {
                 d.child(
                     div()
@@ -1001,14 +1136,18 @@ impl RenderOnce for RangeSlider {
                         .h(px(TRACK_H))
                         .w(px(end_cx - start_cx))
                         .rounded_full()
-                        .bg(ring),
+                        .bg(c.accent),
                 )
             })
             // Thumbs (keep active/focused thumb on top when coinciding).
             .children(thumbs)
             // Bubbles.
-            .when_some(bubble0, |d, b| d.child(bubble_anchor(start_cx, b)))
-            .when_some(bubble1, |d, b| d.child(bubble_anchor(end_cx, b)))
+            .when_some(bubble0, |d, b| {
+                d.child(bubble_anchor(start_cx, thumb_scales[0], b))
+            })
+            .when_some(bubble1, |d, b| {
+                d.child(bubble_anchor(end_cx, thumb_scales[1], b))
+            })
             .when(!disabled, |d| {
                 d.on_mouse_down(MouseButton::Left, move |e, window, cx| {
                     let b = down_bounds.get();
@@ -1491,6 +1630,69 @@ mod tests {
         );
 
         vcx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::none());
+        mtest::settle(vcx);
+        mtest::assert_idle(vcx);
+    }
+
+    #[test]
+    fn web_metrics_and_curves() {
+        // `range-slider.css`: thumb 1.5rem, track 8px, row 2.75rem, dot inset 30 %.
+        assert_eq!((KNOB, TRACK_H, HEIGHT), (24.0, 8.0, 44.0));
+        assert!((DOT - 9.6).abs() < 1e-4);
+        // `engine.ts:205`: glide 0.5 s, drag 0.14 s.
+        assert_eq!(GLIDE_DURATION, Duration::from_millis(500));
+        assert_eq!(DRAG_DURATION, Duration::from_millis(140));
+    }
+
+    #[test]
+    fn key_nudge_starts_at_118_and_returns_to_1_in_450_ms() {
+        let _r = mtest::reduced_motion_override(false);
+        let t0 = motion::now();
+        assert_eq!(nudge_scale_at(None, t0), 1.0);
+        assert!((nudge_scale_at(Some(t0), t0) - 1.18).abs() < 1e-4);
+        assert_eq!(nudge_scale_at(Some(t0), t0 + THUMB_NUDGE), 1.0);
+    }
+
+    #[test]
+    fn glide_is_tight_while_dragging_and_swatch_otherwise() {
+        let _r = mtest::reduced_motion_override(false);
+        let _clock = mtest::freeze_clock();
+        let t0 = motion::now();
+        let mut shown = Tween::new(0.0_f32);
+        glide_to(&mut shown, 1.0, true);
+        assert!(!shown.is_running_at(t0 + DRAG_DURATION));
+        let mut shown = Tween::new(0.0_f32);
+        glide_to(&mut shown, 1.0, false);
+        assert!(shown.is_running_at(t0 + DRAG_DURATION));
+        assert!(!shown.is_running_at(t0 + GLIDE_DURATION));
+    }
+
+    #[gpui::test]
+    fn key_step_glides_the_thumb_then_settles_idle(cx: &mut TestAppContext) {
+        let _r = mtest::reduced_motion_override(false);
+        let _clock = mtest::freeze_clock();
+        let t = Theme::dark();
+        let v = Rc::new(Cell::new(20.0f32));
+        let vv = v.clone();
+        let (_h, vcx) = open_host(cx, move |_, _| {
+            let v2 = vv.clone();
+            Slider::new("sl-glide", &t)
+                .range(0.0, 100.0)
+                .value(vv.get())
+                .step(10.0)
+                .on_change(move |x, w, _| {
+                    v2.set(x);
+                    w.refresh();
+                })
+                .into_any_element()
+        });
+        mtest::assert_idle(vcx);
+        testing::press(vcx, "tab right");
+        assert_eq!(v.get(), 30.0);
+        let probe = mtest::FrameProbe::start();
+        mtest::render_frame(vcx);
+        assert!(probe.requested() > 0, "the thumb glides and nudges");
+        // Blur so the bubble hides, then everything settles.
         mtest::settle(vcx);
         mtest::assert_idle(vcx);
     }

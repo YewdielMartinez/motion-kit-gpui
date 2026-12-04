@@ -1,15 +1,21 @@
 //! Skeleton loading placeholders: [`Skeleton`] (desktop parity for web `.mk-skeleton`).
 //!
-//! Renders soft structural placeholders over `theme.colors.surface_2`: multi-line text blocks
-//! (with the final line shortened to 65 %), rectangular media/card blocks, and circular avatars.
+//! Soft bones on the surface tone (`--mk-skeleton-bone: surface-3`, `skeleton.css:4`): stacked
+//! text lines (`0.875rem` tall, fully rounded, `0.625rem` apart, the last one at 62 %), blocks
+//! (`--mk-radius-md`) and circular avatars.
 //!
 //! # Motion & idle guarantees
 //!
-//! - [`SkeletonAnimation::Shimmer`] sweeps a subtle sheen across `c.surface_2` over a `1400 ms`
-//!   cycle (`SKELETON_SHIMMER_PERIOD_MS`).
-//! - [`SkeletonAnimation::Pulse`] smoothly modulates opacity (`1.0 -> 0.45 -> 1.0`).
-//! - [`SkeletonAnimation::None`] or [`motion::reduced_motion()`] renders a static `c.surface_2`
-//!   placeholder and requests **0 frames** (`assert_idle`).
+//! - [`SkeletonAnimation::Pulse`] (the web default, `engine.ts:46`) breathes the bone opacity
+//!   `1 -> 0.45 -> 1` with CSS `ease-in-out` over a 1 s cycle (`skeleton.css:8,72`).
+//! - [`SkeletonAnimation::Shimmer`] passes a `transparent -> surface-1 80 % -> transparent` sheen,
+//!   as wide as the bone, from `-100 %` to `100 %` linearly in the same 1 s (`skeleton.css:76-81`).
+//! - Both are activity loops ([`motion::loop_frame`]): they ask for frames only while painted.
+//!   [`SkeletonAnimation::None`] or [`motion::reduced_motion()`] paints a still bone and asks for
+//!   **0 frames** (`assert_idle`).
+//! - When loading ends, wrap each piece of the real content in [`Skeleton::reveal`]: the web
+//!   `blurIn` (`skeleton/engine.ts:96`, `y -20 -> 0`, 500 ms `power2.out`, 50 ms apart) with the
+//!   blur replaced by an opacity on `e^2` ([`motion::enter`] with [`Enter::Rise`]).
 //!
 //! ```
 //! use gpui::px;
@@ -18,57 +24,46 @@
 //!
 //! let theme = Theme::dark();
 //! let text = Skeleton::text(&theme, 3);
-//! let card = Skeleton::block(&theme, None, px(96.0)).radius(px(12.0));
-//! let avatar = Skeleton::circle(&theme, px(40.0)).animation(SkeletonAnimation::Pulse);
+//! let card = Skeleton::block(&theme, None, px(96.0));
+//! let avatar = Skeleton::circle(&theme, px(56.0)).animation(SkeletonAnimation::Shimmer);
 //! # let _ = (text, card, avatar);
 //! ```
 
-use std::f32::consts::TAU;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, BorderStyle, Bounds, IntoElement, Pixels, RenderOnce, Rgba, Window, canvas, div, point,
     prelude::*, px, quad, relative, size, transparent_black,
 };
-use mk_theme::{Mode, Radius, Theme, motion::CubicBezier};
+use mk_theme::{Radius, Theme, motion::ease};
 
-use crate::motion;
+use crate::motion::{self, Enter};
 
-/// Period of the skeleton shimmer and pulse cycle in milliseconds (`1400 ms`).
-pub const SKELETON_SHIMMER_PERIOD_MS: f32 = 1400.0;
+/// One pulse or shimmer cycle (`--mk-skeleton-duration: 1s`, `skeleton.css:8`).
+pub const SKELETON_PERIOD: Duration = Duration::from_millis(1000);
 
+/// Line height of a text bone (`0.875rem`, `skeleton.css:33`).
 const DEFAULT_LINE_HEIGHT: f32 = 14.0;
-const DEFAULT_LINE_GAP: f32 = 8.0;
-const DEFAULT_TEXT_RADIUS: f32 = 6.0;
-const DEFAULT_BLOCK_RADIUS: f32 = 12.0;
-const SHORT_LINE_RATIO: f32 = 0.65;
-const SHIMMER_EASE: CubicBezier = CubicBezier::new(0.65, 0.0, 0.35, 1.0);
+/// Gap between bones (`0.625rem`, `skeleton.css:14`).
+const DEFAULT_LINE_GAP: f32 = 10.0;
+/// Block radius (`--mk-radius-md`, `skeleton.css:5`).
+const DEFAULT_BLOCK_RADIUS: f32 = 16.0;
+/// Width of the last text line (`skeleton.css:39`).
+const SHORT_LINE_RATIO: f32 = 0.62;
+/// Opacity at the middle of a pulse (`skeleton.css:85`).
+const PULSE_LOW: f32 = 0.45;
+/// Sheen alpha (`color-mix(surface-1 80 %, transparent)`, `skeleton.css:5`).
+const SHEEN_ALPHA: f32 = 0.8;
 const SHIMMER_STRIPS: usize = 12;
-
-static SHIMMER_EPOCH: OnceLock<Instant> = OnceLock::new();
-
-fn shimmer_elapsed_ms() -> f32 {
-    let now = motion::now();
-    let epoch = *SHIMMER_EPOCH.get_or_init(|| now);
-    now.saturating_duration_since(epoch).as_secs_f32() * 1000.0
-}
-
-fn normalized_phase(elapsed_ms: f32, period_ms: f32) -> f32 {
-    if !elapsed_ms.is_finite() || period_ms <= 0.0 {
-        return 0.0;
-    }
-    elapsed_ms.rem_euclid(period_ms) / period_ms
-}
 
 /// Animation style for [`Skeleton`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SkeletonAnimation {
-    /// Sliding luminous sheen across the placeholder surface (default).
+    /// Opacity breathing `1 -> 0.45 -> 1` (default, as on the web).
     #[default]
-    Shimmer,
-    /// Smooth opacity breathing (`1.0 -> 0.45 -> 1.0`).
     Pulse,
+    /// A sheen crossing the bone.
+    Shimmer,
     /// Static placeholder requesting zero animation frames.
     None,
 }
@@ -76,7 +71,7 @@ pub enum SkeletonAnimation {
 /// Geometry variant of [`Skeleton`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkeletonKind {
-    /// Stack of `lines` horizontal bars (last line shortened to 65 % when `lines > 1`).
+    /// Stack of `lines` horizontal bars (last line shortened to 62 % when `lines > 1`).
     Text { lines: usize },
     /// Rectangular block with optional fixed width (or `w_full()` when `None`).
     Block,
@@ -84,38 +79,44 @@ pub enum SkeletonKind {
     Circle,
 }
 
-/// Computes the eased shimmer progress in `0.0..=1.0` at `elapsed_ms` within the
-/// [`SKELETON_SHIMMER_PERIOD_MS`] (`1400 ms`) cycle.
+/// Position `0..=1` of the shimmer sheen at `phase` (`0..1`) of its cycle: linear, as the CSS
+/// `mk-skeleton-shimmer ... linear` (`skeleton.css:81`).
 ///
 /// ```
-/// use mk_ui::skeleton::{SKELETON_SHIMMER_PERIOD_MS, skeleton_shimmer_at};
+/// use mk_ui::skeleton::skeleton_shimmer_at;
 ///
-/// assert!((skeleton_shimmer_at(0.0) - 0.0).abs() < 1e-6);
-/// assert!((skeleton_shimmer_at(SKELETON_SHIMMER_PERIOD_MS * 0.5) - 0.5).abs() < 1e-4);
+/// assert_eq!(skeleton_shimmer_at(0.0), 0.0);
+/// assert!((skeleton_shimmer_at(0.5) - 0.5).abs() < 1e-6);
 /// ```
-pub fn skeleton_shimmer_at(elapsed_ms: f32) -> f32 {
-    let phase = normalized_phase(elapsed_ms, SKELETON_SHIMMER_PERIOD_MS);
-    SHIMMER_EASE.solve(phase).clamp(0.0, 1.0)
-}
-
-fn pulse_alpha_at(elapsed_ms: f32) -> f32 {
-    let phase = normalized_phase(elapsed_ms, SKELETON_SHIMMER_PERIOD_MS);
-    let wave = 0.5 - 0.5 * (phase * TAU).cos();
-    1.0 - 0.55 * wave
-}
-
-fn shimmer_sheen_color(theme: &Theme) -> Rgba {
-    let c = theme.colors;
-    match theme.mode {
-        Mode::Light => Rgba {
-            a: 0.78,
-            ..c.surface_0
-        },
-        Mode::Dark | Mode::Oled => Rgba {
-            a: 0.85,
-            ..c.surface_4
-        },
+pub fn skeleton_shimmer_at(phase: f32) -> f32 {
+    if phase.is_finite() {
+        phase.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
+}
+
+/// Bone opacity at `phase` (`0..1`) of a pulse: `@keyframes mk-skeleton-pulse { 50% { opacity:
+/// .45 } }` with `ease-in-out` on each half (`skeleton.css:72,84`).
+///
+/// ```
+/// use mk_ui::skeleton::skeleton_pulse_at;
+///
+/// assert_eq!(skeleton_pulse_at(0.0), 1.0);
+/// assert!((skeleton_pulse_at(0.5) - 0.45).abs() < 1e-4);
+/// ```
+pub fn skeleton_pulse_at(phase: f32) -> f32 {
+    let phase = if phase.is_finite() {
+        phase.rem_euclid(1.0)
+    } else {
+        0.0
+    };
+    let (from, to, local) = if phase < 0.5 {
+        (1.0, PULSE_LOW, phase * 2.0)
+    } else {
+        (PULSE_LOW, 1.0, (phase - 0.5) * 2.0)
+    };
+    from + (to - from) * ease::IN_OUT.solve(local)
 }
 
 fn corner_inset_at(x: f32, width: f32, radius: f32) -> f32 {
@@ -133,6 +134,9 @@ fn corner_inset_at(x: f32, width: f32, radius: f32) -> f32 {
     (radius - inside).max(0.0)
 }
 
+/// Paints the sheen: a band as wide as the bone (`inset: 0` + `translateX`), its alpha a
+/// triangle `transparent -> sheen -> transparent` (the CSS `linear-gradient(90deg, ...)`), clipped
+/// to the rounded bone by insetting each strip at the corners.
 fn paint_shimmer_band(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -149,8 +153,8 @@ fn paint_shimmer_band(
         .max(0.0)
         .min(bw * 0.5)
         .min(bh * 0.5);
-    let band_w = (bw * 0.48).clamp(32.0, bw.max(32.0));
-    let band_left = -band_w + progress * (bw + band_w);
+    let band_w = bw;
+    let band_left = -band_w + progress * 2.0 * band_w;
     let band_right = band_left + band_w;
 
     let vis_l = band_left.max(0.0);
@@ -169,8 +173,8 @@ fn paint_shimmer_band(
         };
         let xm = 0.5 * (x0 + x1);
         let u = ((xm - band_left) / band_w).clamp(0.0, 1.0);
-        let bell = 0.5 - 0.5 * (u * TAU).cos();
-        if bell <= 0.005 {
+        let tri = 1.0 - (2.0 * u - 1.0).abs();
+        if tri <= 0.005 {
             continue;
         }
         let inset_y = corner_inset_at(x0, bw, r).max(corner_inset_at(x1, bw, r));
@@ -181,7 +185,7 @@ fn paint_shimmer_band(
         // Slight overlap (0.25 px) avoids subpixel hairline seams without leaving `vis_r`.
         let strip_w = (x1 - x0 + 0.25).min(bw - x0);
         let color = Rgba {
-            a: sheen.a * bell,
+            a: sheen.a * tri,
             ..sheen
         };
         window.paint_quad(quad(
@@ -213,15 +217,15 @@ pub struct Skeleton {
 }
 
 impl Skeleton {
-    /// Creates a multi-line text skeleton (`14 px` line height, `8 px` gap, `6 px` radius; when
-    /// `lines > 1`, the final line is 65 % wide).
+    /// Creates a multi-line text skeleton (`14 px` lines, `10 px` gap, fully rounded; when
+    /// `lines > 1`, the final line is 62 % wide).
     pub fn text(theme: &Theme, lines: usize) -> Self {
         Self {
             theme: *theme,
             kind: SkeletonKind::Text { lines },
             width: None,
             height: px(DEFAULT_LINE_HEIGHT),
-            radius: px(DEFAULT_TEXT_RADIUS),
+            radius: px(Radius::FULL),
             gap: px(DEFAULT_LINE_GAP),
             line_height: px(DEFAULT_LINE_HEIGHT),
             animation: SkeletonAnimation::default(),
@@ -263,7 +267,7 @@ impl Skeleton {
         self
     }
 
-    /// Sets the vertical spacing between lines in [`SkeletonKind::Text`] (default `8 px`).
+    /// Sets the vertical spacing between lines in [`SkeletonKind::Text`] (default `10 px`).
     #[must_use]
     pub fn gap(mut self, gap: Pixels) -> Self {
         self.gap = gap;
@@ -277,11 +281,23 @@ impl Skeleton {
         self
     }
 
-    /// Sets the animation style (default [`SkeletonAnimation::Shimmer`]).
+    /// Sets the animation style (default [`SkeletonAnimation::Pulse`]).
     #[must_use]
     pub fn animation(mut self, animation: SkeletonAnimation) -> Self {
         self.animation = animation;
         self
+    }
+
+    /// The web `blurIn` reveal of the content that replaces the skeleton (`skeleton/engine.ts:96`):
+    /// item `index` drops `20 px` into place in 500 ms (`power2.out`), 50 ms after the previous
+    /// one, fading in on `e^2` where the web fades out of a blur. `loaded_at` is the instant the
+    /// loading ended (`None` shows the content at rest); reduced motion shows it at once.
+    pub fn reveal(
+        content: impl IntoElement,
+        index: usize,
+        loaded_at: Option<Instant>,
+    ) -> gpui::Div {
+        motion::enter(content, Enter::Rise, index, loaded_at)
     }
 
     fn bone(
@@ -291,8 +307,7 @@ impl Skeleton {
         radius: Pixels,
         animate: bool,
     ) -> gpui::Div {
-        let anim = self.animation;
-        match (animate, anim) {
+        match (animate, self.animation) {
             (false, _) | (_, SkeletonAnimation::None) => div().rounded(radius).bg(base_color),
             (true, SkeletonAnimation::Shimmer) => div()
                 .rounded(radius)
@@ -302,9 +317,9 @@ impl Skeleton {
                     canvas(
                         |_, _, _| (),
                         move |bounds, (), window, _| {
-                            let progress = skeleton_shimmer_at(shimmer_elapsed_ms());
+                            let phase = motion::loop_frame(window, SKELETON_PERIOD);
+                            let progress = skeleton_shimmer_at(phase);
                             paint_shimmer_band(window, bounds, radius, sheen_color, progress);
-                            motion::request_frame(window);
                         },
                     )
                     .size_full(),
@@ -316,7 +331,7 @@ impl Skeleton {
                         let bw = f32::from(bounds.size.width);
                         let bh = f32::from(bounds.size.height);
                         let r = f32::from(radius).max(0.0).min(bw * 0.5).min(bh * 0.5);
-                        let alpha = pulse_alpha_at(shimmer_elapsed_ms());
+                        let alpha = skeleton_pulse_at(motion::loop_frame(window, SKELETON_PERIOD));
                         let color = Rgba {
                             a: base_color.a * alpha,
                             ..base_color
@@ -329,7 +344,6 @@ impl Skeleton {
                             transparent_black(),
                             BorderStyle::default(),
                         ));
-                        motion::request_frame(window);
                     },
                 )
                 .size_full(),
@@ -340,8 +354,12 @@ impl Skeleton {
 
 impl RenderOnce for Skeleton {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let base_color = self.theme.colors.surface_2;
-        let sheen_color = shimmer_sheen_color(&self.theme);
+        let c = self.theme.colors;
+        let base_color = c.surface_3;
+        let sheen_color = Rgba {
+            a: c.surface_1.a * SHEEN_ALPHA,
+            ..c.surface_1
+        };
         let animate = self.animation != SkeletonAnimation::None && !motion::reduced_motion();
 
         match self.kind {
@@ -399,24 +417,21 @@ mod tests {
     use crate::testing::{bounds_of, open_window};
 
     #[test]
-    fn skeleton_shimmer_at_is_bounded_and_periodic() {
-        for step in 0..=28 {
-            let ms = step as f32 * 50.0;
-            let p = skeleton_shimmer_at(ms);
-            assert!((0.0..=1.0).contains(&p), "ms={ms} p={p}");
+    fn loop_curves_match_the_web_keyframes() {
+        // skeleton.css:8 (1 s), :72 (pulse ease-in-out, 50 % at .45), :81 (shimmer linear).
+        assert_eq!(SKELETON_PERIOD.as_millis(), 1000);
+        for step in 0..=20 {
+            let phase = step as f32 / 20.0;
+            assert!((skeleton_shimmer_at(phase) - phase).abs() < 1e-6);
+            let a = skeleton_pulse_at(phase);
+            assert!(
+                (PULSE_LOW - 1e-4..=1.0 + 1e-4).contains(&a),
+                "phase={phase} a={a}"
+            );
         }
-        assert!((skeleton_shimmer_at(0.0) - 0.0).abs() < 1e-5);
-        assert!((skeleton_shimmer_at(SKELETON_SHIMMER_PERIOD_MS * 0.5) - 0.5).abs() < 1e-4);
-        assert!(
-            (skeleton_shimmer_at(350.0) - skeleton_shimmer_at(350.0 + SKELETON_SHIMMER_PERIOD_MS))
-                .abs()
-                < 1e-5
-        );
-        assert!(
-            (skeleton_shimmer_at(350.0) - skeleton_shimmer_at(350.0 - SKELETON_SHIMMER_PERIOD_MS))
-                .abs()
-                < 1e-5
-        );
+        assert!((skeleton_pulse_at(0.5) - 0.45).abs() < 1e-4);
+        assert!((skeleton_pulse_at(0.25) - skeleton_pulse_at(0.75)).abs() < 1e-4);
+        assert!((skeleton_pulse_at(1.0) - 1.0).abs() < 1e-4);
         assert_eq!(skeleton_shimmer_at(f32::NAN), 0.0);
     }
 
@@ -426,9 +441,9 @@ mod tests {
         let text = Skeleton::text(&t, 3);
         assert_eq!(text.kind, SkeletonKind::Text { lines: 3 });
         assert_eq!(text.line_height, px(14.0));
-        assert_eq!(text.gap, px(8.0));
-        assert_eq!(text.radius, px(6.0));
-        assert_eq!(text.animation, SkeletonAnimation::Shimmer);
+        assert_eq!(text.gap, px(10.0));
+        assert_eq!(text.radius, px(Radius::FULL));
+        assert_eq!(text.animation, SkeletonAnimation::Pulse);
 
         let block = Skeleton::block(&t, None, px(80.0));
         assert_eq!(block.kind, SkeletonKind::Block);
@@ -528,8 +543,8 @@ mod tests {
         assert!((f32::from(circle.size.height) - 40.0).abs() < 0.5);
 
         let text = bounds_of(vcx, "sk-text").expect("text bounds");
-        // 3 lines * 14 px + 2 gaps * 8 px = 58 px
-        assert!((f32::from(text.size.height) - 58.0).abs() < 1.0);
+        // 3 lines * 14 px + 2 gaps * 10 px = 62 px
+        assert!((f32::from(text.size.height) - 62.0).abs() < 1.0);
 
         let block = bounds_of(vcx, "sk-block").expect("block bounds");
         assert!((f32::from(block.size.height) - 72.0).abs() < 0.5);

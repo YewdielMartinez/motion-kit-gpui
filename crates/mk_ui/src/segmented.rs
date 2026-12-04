@@ -2,23 +2,33 @@
 //!
 //! Stateless: the caller owns the value and re-renders from the `on_change` callback.
 //! The selected capsule (`Theme::selected_fill()` / `Theme::on_selected()`) slides smoothly across
-//! options via [`SlideIndicator`] (`SWATCH` over 450 ms, 0 frames at rest, snaps under reduced
-//! motion). Every enabled segment is a `Tab` stop (`Enter` / `Space` select) and `Left` / `Right`
-//! arrow keys move focus and selection between segments.
+//! options via [`SlideIndicator`] (`SIGNATURE` over 450 ms, the web `slideIndicator`; 0 frames at
+//! rest, snaps under reduced motion). Every enabled segment is a `Tab` stop (`Enter` / `Space` select) and `Left` / `Right`
+//! arrow keys move focus and selection between segments. Like the web `.mk-segmented`
+//! (`css/controls/segmented.css`): 40 px segments with 16 px sides and an 8 px icon gap, the label
+//! colour fading in 0.25 s (`transition: color 0.25s ease`) and no hover tint.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    App, ElementId, IntoElement, MouseButton, RenderOnce, Rgba, SharedString, Window, actions,
-    canvas, div, prelude::*, px,
+    App, ElementId, IntoElement, RenderOnce, Rgba, SharedString, Window, actions, div, prelude::*,
+    px,
 };
-use mk_theme::{Radius, Theme};
+use mk_theme::{Radius, Theme, tokens};
 
-use crate::button::{is_squashing, press_state};
 use crate::focus;
-use crate::motion::{
-    self, DISABLED_OPACITY, IndicatorMotion, Interaction, SlideIndicator, state_layer,
-};
+use crate::motion::{DISABLED_OPACITY, IndicatorMotion, SlideIndicator, Tween, ease};
+use crate::press_wiring::Press;
+
+/// Segment height (`height: 40px`, `segmented.css:27`); 28 px when [`SegmentedControl::compact`].
+pub(crate) const SEGMENT_HEIGHT: f32 = 40.0;
+/// Segment sides (`padding: 0 16px`, `segmented.css:28`).
+pub(crate) const SEGMENT_PAD: f32 = 16.0;
+const COMPACT_HEIGHT: f32 = 28.0;
+const COMPACT_PAD: f32 = 6.0;
+/// The label colour transition (`transition: color 0.25s ease`, `segmented.css:39`).
+pub(crate) const LABEL_FADE: Duration = Duration::from_millis(250);
 use mk_icons::{Icon, icon};
 
 type IndexFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
@@ -79,7 +89,7 @@ impl Segment {
 /// A row of mutually exclusive options on a tonal capsule track (System / Dark / Light in Settings).
 /// The selected segment is highlighted by a sliding [`SlideIndicator`] in
 /// [`Theme::selected_fill`] with [`Theme::on_selected`] text; unselected segments are muted text
-/// with a Material hover/press [`state_layer`].
+/// (no hover tint, as on the web).
 ///
 /// ```ignore
 /// SegmentedControl::new("theme", &theme, ["Sistema", "Oscuro", "Claro"])
@@ -97,6 +107,9 @@ pub struct SegmentedControl {
     focusable: bool,
     compact: bool,
     on_change: Option<IndexFn>,
+    /// Test seam: an indicator to drive instead of the keyed one.
+    #[cfg(test)]
+    indicator: Option<SlideIndicator>,
 }
 
 impl SegmentedControl {
@@ -116,11 +129,20 @@ impl SegmentedControl {
             focusable: true,
             compact: false,
             on_change: None,
+            #[cfg(test)]
+            indicator: None,
         }
     }
 
-    /// Tighter segments (6 px of horizontal padding instead of 14 px): for a control that has to
-    /// fit a narrow panel next to other things.
+    /// Drives `indicator` (so a test can read its rectangle).
+    #[cfg(test)]
+    fn indicator(mut self, indicator: SlideIndicator) -> Self {
+        self.indicator = Some(indicator);
+        self
+    }
+
+    /// Tighter segments (28 px high, 6 px sides, small text instead of the web's 40 px / 16 px):
+    /// for a control that has to fit a narrow panel or a header next to other things.
     pub fn compact(mut self, compact: bool) -> Self {
         self.compact = compact;
         self
@@ -158,6 +180,11 @@ impl SegmentedControl {
     }
 }
 
+/// Corner radius of the sliding pill for segments `height` px tall: a capsule (half the height).
+pub(crate) fn indicator_radius(height: f32) -> f32 {
+    (height / 2.0).min(Radius::FULL)
+}
+
 impl From<&str> for Segment {
     fn from(label: &str) -> Self {
         Segment::new(label.to_string())
@@ -185,31 +212,38 @@ impl RenderOnce for SegmentedControl {
         let track = self.track.unwrap_or(c.surface_2);
         let selected_bg = self.theme.selected_fill();
         let selected_fg = self.theme.on_selected();
-        let hover_bg = state_layer(c.text, track, Interaction::Hover);
-        let press_bg = state_layer(c.text, track, Interaction::Press);
 
         let on_change = self.on_change;
         let id = self.id;
         let enabled = !self.disabled;
         let interactive = enabled && on_change.is_some();
         let focusable = self.focusable && interactive;
-        let pad = if self.compact { 6.0 } else { 14.0 };
-        let text_size = if self.compact {
-            ty.ui_size_sm
+        let (height, pad) = if self.compact {
+            (COMPACT_HEIGHT, COMPACT_PAD)
         } else {
-            ty.ui_size_md
+            (SEGMENT_HEIGHT, SEGMENT_PAD)
+        };
+        let label = tokens::type_scale::LABEL_LARGE;
+        let (text_size, weight) = if self.compact {
+            (ty.ui_size_sm, label.font_weight())
+        } else {
+            (label.size, label.font_weight())
         };
 
         let indicator_key = ElementId::NamedChild(
             Box::new(ElementId::from(id.clone())),
             SharedString::new_static("slide-indicator"),
         );
-        let indicator = window
+        let keyed = window
             .use_keyed_state(indicator_key, cx, |_, _| {
-                SlideIndicator::with_motion(IndicatorMotion::SWATCH)
+                SlideIndicator::with_motion(IndicatorMotion::SIGNATURE)
             })
             .read(cx)
             .clone();
+        #[cfg(test)]
+        let indicator = self.indicator.clone().unwrap_or(keyed);
+        #[cfg(not(test))]
+        let indicator = keyed;
 
         let len = self.segments.len();
         indicator.truncate_items(len);
@@ -221,20 +255,29 @@ impl RenderOnce for SegmentedControl {
             .enumerate()
             .map(|(ix, seg)| {
                 let selected = ix == self.selected;
-                let fg = if selected { selected_fg } else { c.muted };
+                let target_fg = if selected { selected_fg } else { c.muted };
                 let on_change_click = on_change.clone();
                 let seg_id = ElementId::NamedInteger(id.clone(), ix as u64);
                 let focus = focusable.then(|| focus::handle(window, cx, &seg_id));
-                let ps_entity = press_state(window, cx, &seg_id);
-                let ps_val = *ps_entity.read(cx);
-                let squashing = is_squashing(ps_val, interactive);
+                let fg = window
+                    .use_keyed_state(
+                        ElementId::NamedChild(Box::new(seg_id.clone()), "seg-fg".into()),
+                        cx,
+                        |_, _| Tween::new(target_fg),
+                    )
+                    .update(cx, |tw, _| {
+                        tw.to(target_fg, LABEL_FADE, ease::FLOW);
+                        tw.tick(window)
+                    });
+                let press = Press::new(window, cx, &seg_id, interactive);
+                let squashing = press.squashing();
 
                 let inner_id = ElementId::NamedChild(Box::new(seg_id.clone()), "seg-inner".into());
                 let inner = div()
                     .id(inner_id)
                     .when(squashing.is_some(), |d| d.size_full())
                     .when(squashing.is_none(), |d| {
-                        d.h(px(28.0)).flex_shrink().min_w(px(0.0))
+                        d.h(px(height)).flex_shrink().min_w(px(0.0))
                     })
                     .px(px(pad))
                     // A segment is as wide as its label and the label never wraps; in a row that is
@@ -245,13 +288,9 @@ impl RenderOnce for SegmentedControl {
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .rounded_full()
                     .text_color(fg)
-                    .when(interactive && !selected, |d| {
-                        d.hover(move |s| s.bg(hover_bg).text_color(c.text))
-                            .active(move |s| s.bg(press_bg))
-                    })
                     .when_some(seg.icon, |d, i| d.child(icon(i, 16.0, fg)))
                     .child(
                         div()
@@ -262,53 +301,20 @@ impl RenderOnce for SegmentedControl {
                             .child(seg.label),
                     );
 
-                let body = if let Some(sz) = squashing {
-                    motion::press_squash(inner, sz, ps_val.pressed_at).into_any_element()
-                } else {
-                    inner.into_any_element()
-                };
-
-                let ps_down = ps_entity.clone();
-                let mut el = div()
+                let body = press.wrap(inner, window);
+                let el = div()
                     .id(seg_id.clone())
                     .relative()
                     .occlude()
-                    .h(px(28.0))
+                    .h(px(height))
                     .flex()
                     .flex_shrink()
                     .min_w(px(0.0))
                     .rounded_full()
                     .child(indicator.item(ix))
                     .child(body)
-                    .when(interactive, |d| {
-                        d.cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                ps_down.update(cx, |s, _| s.pressed_at = Some(motion::now()));
-                                window.refresh();
-                            })
-                    });
-
-                if squashing.is_none() {
-                    let ps_measure = ps_entity;
-                    el = el.child(
-                        canvas(
-                            move |bounds, _, cx| {
-                                ps_measure.update(cx, |s, _| s.last_size = Some(bounds.size));
-                            },
-                            |_, (), _, _| {},
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    );
-                    if interactive
-                        && !motion::reduced_motion()
-                        && motion::squash_running(ps_val.pressed_at, motion::now())
-                    {
-                        motion::request_frame(window);
-                    }
-                }
+                    .when(interactive, |d| d.cursor_pointer());
+                let mut el = press.attach(el, window);
                 if interactive && let Some(f) = on_change_click {
                     el = el.on_click(move |_, window, cx| f(ix, window, cx));
                 }
@@ -344,7 +350,7 @@ impl RenderOnce for SegmentedControl {
                             });
                     }
                 }
-                focus::wire(el, focus, &seg_id, 14.0, self.theme.focus_ring())
+                focus::wire(el, focus, &seg_id, height / 2.0, self.theme.focus_ring())
             })
             .collect();
 
@@ -356,14 +362,16 @@ impl RenderOnce for SegmentedControl {
             .min_w(px(0.0))
             .max_w_full()
             .items_center()
-            .gap(px(2.0))
             .p(px(4.0))
             .rounded_full()
             .bg(track)
             .font_family(ty.ui_family)
             .text_size(px(text_size))
+            .font_weight(weight)
             .when(self.disabled, |d| d.opacity(DISABLED_OPACITY))
-            .child(indicator.layer(selected_bg, px(Radius::FULL)))
+            // A capsule radius of the segment's own height: the layer paints a raw quad, and a
+            // radius past half its height (`Radius::FULL` = 999) left the pill invisible.
+            .child(indicator.layer(selected_bg, px(indicator_radius(height))))
             .children(items);
         crate::layout_probe::mark(
             root,
@@ -406,6 +414,7 @@ mod tests {
             let hit = self.last_changed.clone();
             let this = cx.entity();
             let seg = SegmentedControl::new("seg-test", &t, ["Sistema", "Oscuro", "Claro"])
+                .indicator(seg_indicator())
                 .selected(self.selected)
                 .disabled(self.disabled)
                 .on_change(move |ix, _, cx| {
@@ -440,10 +449,11 @@ mod tests {
 
         let b0 = testing::bounds_of(vcx, "seg-test-0").unwrap();
         let b2 = testing::bounds_of(vcx, "seg-test-2").unwrap();
-        assert_eq!(f32::from(b0.size.height), 28.0);
+        // `segmented.css:27`: `height: 40px`.
+        assert_eq!(f32::from(b0.size.height), SEGMENT_HEIGHT);
         assert!(f32::from(b2.origin.x) > f32::from(b0.origin.x));
 
-        // Clicking segment 2 updates selection immediately and starts the 450 ms SWATCH slide.
+        // Clicking segment 2 updates selection immediately and starts the 450 ms SIGNATURE slide.
         testing::click_id(vcx, "seg-test-2");
         assert_eq!(last.get(), Some(2));
         view.read_with(vcx, |v, _| assert_eq!(v.selected, 2));
@@ -550,7 +560,7 @@ mod tests {
 
         let rest = testing::bounds_of(vcx, "seg-test-1").unwrap().size;
         let pos = testing::bounds_of(vcx, "seg-test-1").unwrap().center();
-        vcx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_down(pos, gpui::MouseButton::Left, gpui::Modifiers::none());
         render_frame(vcx);
         advance(crate::motion::PRESS_DOWN);
         let probe = FrameProbe::start();
@@ -564,8 +574,38 @@ mod tests {
             rest,
             "outer segment box keeps resting size for SlideIndicator"
         );
-        vcx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(pos, gpui::MouseButton::Left, gpui::Modifiers::none());
         settle(vcx);
         assert_idle(vcx);
+    }
+
+    thread_local! {
+        static SEG_INDICATOR: SlideIndicator = SlideIndicator::with_motion(IndicatorMotion::SIGNATURE);
+    }
+
+    fn seg_indicator() -> SlideIndicator {
+        SEG_INDICATOR.with(Clone::clone)
+    }
+
+    #[gpui::test]
+    fn indicator_paints_a_capsule_on_the_selected_item_after_the_first_frame(
+        cx: &mut TestAppContext,
+    ) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        let (_view, vcx) = testing::open_window(cx, |_, _| SegHost {
+            selected: 1,
+            disabled: false,
+            last_changed: Rc::new(Cell::new(None)),
+        });
+        assert_idle(vcx);
+        let rect = seg_indicator()
+            .rect()
+            .expect("the pill is placed on the first frame");
+        let item = testing::bounds_of(vcx, "seg-test-1").unwrap();
+        assert!(rect.size.width > px(0.0) && rect.size.height > px(0.0));
+        assert_eq!(rect.size, item.size, "the pill covers the selected segment");
+        // A raw quad with a radius past half its height paints nothing: keep it a capsule.
+        assert!(indicator_radius(SEGMENT_HEIGHT) <= f32::from(rect.size.height) / 2.0);
     }
 }

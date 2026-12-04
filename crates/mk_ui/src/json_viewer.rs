@@ -9,6 +9,12 @@
 //!     .copyable(true)
 //!     .h(px(260.0))
 //! ```
+//!
+//! Motion follows the web json-viewer (built on the tree-view engine): `30 px` rows
+//! (`json-viewer.css:114`), the chevron turns in `300 ms` `SWATCH`, the rows of a branch that opens
+//! slide in from `-6 px` (`RowEnter::BRANCH_OPEN`), keys that appear in new data slide in from
+//! `-8 px` (`RowEnter::WELCOME`) and opening several branches at once ("expand all") brings the
+//! first 40 rows in `12 ms` apart (`RowEnter::EXPAND_ALL`, `json-viewer/engine.ts:389`).
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -20,21 +26,32 @@ use gpui::{
     StyledText, Transformation, Window, div, prelude::*, px, radians,
 };
 use mk_icons::{Icon, icon};
-use mk_theme::Theme;
+use mk_theme::{Radius, Theme};
 
 use crate::button::ButtonSize;
 use crate::color_math::parse_color;
 use crate::copy_button::{COPY_REVERT_DURATION, CopyButton};
-use crate::disclosure::{DISCLOSURE_CHEVRON_DURATION, disclosure_chevron_radians_at};
 use crate::empty_state::EmptyState;
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
-use crate::motion::{self, Interaction, state_layer};
-use crate::tree_view::{TreeNode, fold_text, highlight_match_ranges};
+use crate::motion::{self, RowEnter};
+use crate::tree_view::{
+    TREE_CHEVRON_DURATION, TREE_HOVER_ALPHA, TreeNode, fold_text, highlight_match_ranges,
+    tree_chevron_radians_at,
+};
 
 const FLASH_DURATION: Duration = motion::duration::BASE;
-const ADDED_DURATION: Duration = Duration::from_millis(320);
-const ROW_HEIGHT: f32 = 28.0;
+/// Row height: `1.875rem` (`json-viewer.css:114`).
+const ROW_HEIGHT: f32 = 30.0;
+
+/// What opened last, for the row entrance.
+#[derive(Clone, Debug, PartialEq)]
+enum Opened {
+    /// One branch: its rows slide in (`RowEnter::BRANCH_OPEN`).
+    Branch(SharedString),
+    /// Several branches at once ("expand all"): every row (`RowEnter::EXPAND_ALL`).
+    All,
+}
 
 type ToggleFn = Rc<dyn Fn(SharedString, bool, &mut Window, &mut App) + 'static>;
 type SelectFn = Rc<dyn Fn(SharedString, &mut Window, &mut App) + 'static>;
@@ -578,6 +595,8 @@ struct JsonViewerState {
     prev_keys: HashSet<SharedString>,
     flashes: HashMap<SharedString, Instant>,
     added: HashMap<SharedString, Instant>,
+    prev_expanded: Option<HashSet<SharedString>>,
+    opened: Option<(Instant, Opened)>,
 }
 
 impl JsonViewerState {
@@ -768,23 +787,58 @@ impl RenderOnce for JsonViewer {
             toggled_path,
             flashes,
             added,
+            opened,
         ) = state_entity.update(cx, |st, _| {
+            // Branches opened since the last render: one is a branch opening, several "expand all".
+            let newly: Vec<SharedString> = match &st.prev_expanded {
+                Some(prev) => self
+                    .expanded
+                    .iter()
+                    .filter(|p| !prev.contains(*p))
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            st.prev_expanded = Some(self.expanded.clone());
+            match newly.as_slice() {
+                [] => {}
+                [one] => {
+                    let start = match (&st.toggled_path, st.toggled_at) {
+                        (Some(p), Some(t0)) if p == one => t0,
+                        _ => at,
+                    };
+                    st.opened = Some((start, Opened::Branch(one.clone())));
+                }
+                _ => st.opened = Some((at, Opened::All)),
+            }
             if reduced {
                 st.flashes.clear();
                 st.added.clear();
                 st.toggled_at = None;
                 st.toggled_path = None;
+                st.opened = None;
             } else {
                 st.flashes
                     .retain(|_, started| at.saturating_duration_since(*started) < FLASH_DURATION);
+                let welcome = RowEnter::WELCOME.total(st.added.len());
                 st.added
-                    .retain(|_, started| at.saturating_duration_since(*started) < ADDED_DURATION);
+                    .retain(|_, started| at.saturating_duration_since(*started) < welcome);
                 if st
                     .toggled_at
-                    .is_some_and(|s| at.saturating_duration_since(s) >= DISCLOSURE_CHEVRON_DURATION)
+                    .is_some_and(|s| at.saturating_duration_since(s) >= TREE_CHEVRON_DURATION)
                 {
                     st.toggled_at = None;
                     st.toggled_path = None;
+                }
+                let longest = RowEnter::EXPAND_ALL
+                    .total(RowEnter::EXPAND_ALL.max_rows)
+                    .max(RowEnter::BRANCH_OPEN.total(RowEnter::BRANCH_OPEN.max_rows));
+                if st
+                    .opened
+                    .as_ref()
+                    .is_some_and(|(t0, _)| at.saturating_duration_since(*t0) >= longest)
+                {
+                    st.opened = None;
                 }
             }
 
@@ -835,13 +889,13 @@ impl RenderOnce for JsonViewer {
                 st.toggled_path.clone(),
                 st.flashes.clone(),
                 st.added.clone(),
+                st.opened.clone(),
             )
         });
 
         let animating_flash = !reduced && (!flashes.is_empty() || !added.is_empty());
         let animating_chevron = !reduced
-            && toggled_at
-                .is_some_and(|s| at.saturating_duration_since(s) < DISCLOSURE_CHEVRON_DURATION);
+            && toggled_at.is_some_and(|s| at.saturating_duration_since(s) < TREE_CHEVRON_DURATION);
         if animating_flash || animating_chevron {
             motion::request_frame(window);
         }
@@ -858,6 +912,44 @@ impl RenderOnce for JsonViewer {
                 &q_folded,
                 &mut flat_rows,
             );
+        }
+
+        // Row entrances: (kind, index within the entrance, start) per row.
+        let mut entering: Vec<Option<(RowEnter, usize, Instant)>> = vec![None; flat_rows.len()];
+        if !reduced {
+            let mut welcome_ix = 0;
+            for (ix, row) in flat_rows.iter().enumerate() {
+                if let Some(&started) = added.get(&row.path) {
+                    entering[ix] = Some((RowEnter::WELCOME, welcome_ix, started));
+                    welcome_ix += 1;
+                }
+            }
+            match &opened {
+                Some((t0, Opened::All)) => {
+                    for (ix, slot) in entering.iter_mut().enumerate() {
+                        slot.get_or_insert((RowEnter::EXPAND_ALL, ix, *t0));
+                    }
+                }
+                Some((t0, Opened::Branch(path))) => {
+                    if let Some(parent) = flat_rows.iter().position(|r| &r.path == path) {
+                        let depth = flat_rows[parent].depth;
+                        for (rel, ix) in (parent + 1..flat_rows.len())
+                            .take_while(|&ix| flat_rows[ix].depth > depth)
+                            .enumerate()
+                        {
+                            entering[ix].get_or_insert((RowEnter::BRANCH_OPEN, rel, *t0));
+                        }
+                    }
+                }
+                None => {}
+            }
+            let running = entering
+                .iter()
+                .flatten()
+                .any(|(kind, i, t0)| kind.running_at(i + 1, *t0, at));
+            if running {
+                motion::request_frame(window);
+            }
         }
 
         let key_rows: Rc<Vec<(SharedString, SharedString, bool, bool)>> = Rc::new(
@@ -954,7 +1046,10 @@ impl RenderOnce for JsonViewer {
                                     ValKind::Null | ValKind::Container => c.muted,
                                 }
                             };
-                            let hover_bg = state_layer(c.text, c.surface_1, Interaction::Hover);
+                            let hover_bg = Rgba {
+                                a: TREE_HOVER_ALPHA,
+                                ..c.text
+                            };
                             let path_for_sel = row.path.clone();
                             let path_for_tog = row.path.clone();
                             let on_sel = on_sel.clone();
@@ -965,7 +1060,7 @@ impl RenderOnce for JsonViewer {
                             let is_toggled_row = toggled_path
                                 .as_ref()
                                 .is_some_and(|tp| tp.as_ref() == row.path.as_ref());
-                            let angle = disclosure_chevron_radians_at(
+                            let angle = tree_chevron_radians_at(
                                 row.expanded,
                                 if is_toggled_row { toggled_at } else { None },
                                 at,
@@ -979,7 +1074,7 @@ impl RenderOnce for JsonViewer {
                                 .w_full()
                                 .h(px(ROW_HEIGHT))
                                 .px(px(6.0))
-                                .rounded(px(6.0))
+                                .rounded(px(Radius::PILL))
                                 .bg(bg)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
@@ -989,11 +1084,10 @@ impl RenderOnce for JsonViewer {
                                 .gap(px(6.0))
                                 .pl(px(6.0 + row.depth as f32 * 16.0));
 
-                            if let Some(&started) = added.get(&row.path) {
-                                let p = motion::progress(started, ADDED_DURATION, at);
-                                let e = motion::ease::SIGNATURE.solve(p).clamp(0.0, 1.0);
-                                if e < 1.0 {
-                                    el = el.relative().left(px(8.0 * (1.0 - e))).opacity(e);
+                            if let Some((kind, i, started)) = entering[ix] {
+                                let (dx, opacity) = kind.pose_at(i, started, at);
+                                if opacity < 1.0 {
+                                    el = el.relative().left(px(dx)).opacity(opacity);
                                 }
                             }
 

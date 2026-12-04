@@ -36,6 +36,7 @@ use gpui::{
 };
 use mk_theme::Theme;
 
+use super::internal::{power2_in, power2_out, power3_out};
 use super::{now, reduced_motion, request_frame};
 
 /// Most colours a particle effect cycles through (extra ones are ignored; no allocation).
@@ -74,22 +75,6 @@ impl ParticleColors {
     pub(super) fn len(&self) -> usize {
         self.len
     }
-}
-
-/// `power2.out`: GSAP's quadratic ease-out.
-fn power2_out(t: f32) -> f32 {
-    1.0 - (1.0 - t) * (1.0 - t)
-}
-
-/// `power3.out`: GSAP's cubic ease-out.
-fn power3_out(t: f32) -> f32 {
-    let u = 1.0 - t;
-    1.0 - u * u * u
-}
-
-/// `power2.in`.
-fn power2_in(t: f32) -> f32 {
-    t * t
 }
 
 /// Seconds since `start` at `at` (zero when `at` is earlier).

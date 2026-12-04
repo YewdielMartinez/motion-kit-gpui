@@ -6,14 +6,14 @@
 use std::time::Duration;
 
 use gpui::{
-    App, ElementId, IntoElement, MouseButton, RenderOnce, Rgba, SharedString, Window, div,
+    App, ElementId, Entity, IntoElement, MouseButton, RenderOnce, Rgba, SharedString, Window, div,
     prelude::*, px,
 };
 use mk_theme::Theme;
 
 use crate::{
     DISABLED_OPACITY, focus,
-    motion::{self, Interaction, Tween, ease, state_layer},
+    motion::{self, Tween, ease},
 };
 
 type BoolFn = dyn Fn(bool, &mut Window, &mut App) + 'static;
@@ -42,8 +42,9 @@ const THUMB_CY: f32 = TRACK_H * 0.5;
 const PRESS_MARGIN: f32 = 2.0;
 /// Duration of the on/off transition (matches web `switch.css`: `0.3s var(--mk-ease-signature)`).
 const TOGGLE_DURATION: Duration = Duration::from_millis(300);
-/// Duration of the press thumb expansion/retraction.
-const PRESS_DURATION: Duration = Duration::from_millis(150);
+/// Duration of the press thumb expansion/retraction: the same `width / height 0.3s
+/// var(--mk-ease-signature)` transition as the rest of the thumb (`switch.css:30-32`).
+const PRESS_DURATION: Duration = TOGGLE_DURATION;
 
 fn anim_key(id: &ElementId) -> ElementId {
     ElementId::NamedChild(
@@ -112,9 +113,10 @@ impl ToggleAnimState {
 /// thumb centered at `x = 12`. On paints an `accent` track and a `16` px `on_accent` thumb
 /// centered at `x = 28`. While pressed with the pointer, the thumb expands to `20` px.
 ///
-/// Transitions run with [`ease::SIGNATURE`](crate::motion::ease::SIGNATURE) (`300` ms on/off,
-/// `150` ms press), retarget smoothly mid-flight, request zero frames at rest, and snap
-/// immediately on mount or under [`reduced_motion`](crate::motion::reduced_motion).
+/// Transitions run with [`ease::SIGNATURE`](crate::motion::ease::SIGNATURE) (`300` ms on/off and
+/// press, like `switch.css`), retarget smoothly mid-flight, request zero frames at rest, and snap
+/// immediately on mount or under [`reduced_motion`](crate::motion::reduced_motion). There is no
+/// hover tint (the web switch has none).
 ///
 /// Parity note: desktop scales the web `52 × 32` px switch (`16 → 24 → 28` px thumb) to
 /// `40 × 24` px (`12 → 16 → 20` px thumb) to fit desktop density (`docs/teoria-de-diseno.md` §4).
@@ -195,8 +197,6 @@ impl RenderOnce for Toggle {
 
         let t_clamped = t.clamp(0.0, 1.0);
         let track_bg = motion::lerp(c.surface_4, c.accent, t_clamped);
-        let track_fg = motion::lerp(c.text, c.on_accent, t_clamped);
-        let track_hover = state_layer(track_fg, track_bg, Interaction::Hover);
 
         let border_color = motion::lerp(
             c.outline,
@@ -208,10 +208,8 @@ impl RenderOnce for Toggle {
         );
 
         let thumb_bg = motion::lerp(c.outline, c.on_accent, t_clamped);
-        let thumb_hover = state_layer(track_fg, thumb_bg, Interaction::Hover);
         let (thumb_left, thumb_top, thumb_size) = thumb_geometry(t_clamped, p);
 
-        let group = SharedString::from(format!("mk-toggle-{}", anim.entity_id().as_u64()));
         let thumb_selector = format!("{}-thumb", self.id);
 
         let thumb = div()
@@ -221,10 +219,7 @@ impl RenderOnce for Toggle {
             .top(px(thumb_top))
             .size(px(thumb_size))
             .rounded_full()
-            .bg(thumb_bg)
-            .when(interactive, |d| {
-                d.group_hover(group.clone(), move |s| s.bg(thumb_hover))
-            });
+            .bg(thumb_bg);
 
         let mut el = div()
             .id(id.clone())
@@ -236,11 +231,7 @@ impl RenderOnce for Toggle {
             .rounded_full()
             .bg(track_bg)
             .when(disabled, |d| d.opacity(DISABLED_OPACITY))
-            .when(interactive, |d| {
-                d.group(group)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(track_hover))
-            })
+            .when(interactive, |d| d.cursor_pointer())
             .when(border_color.a > 0.001, |d| {
                 d.child(
                     div()
@@ -256,52 +247,36 @@ impl RenderOnce for Toggle {
             .child(thumb);
 
         if interactive {
-            let anim_down = anim.clone();
-            let anim_up = anim.clone();
-            let anim_up_out = anim;
             el = el
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    let changed = anim_down.update(cx, |s, cx| {
-                        let changed = s.set_press(true);
-                        if changed {
-                            cx.notify();
-                        }
-                        changed
-                    });
-                    if changed {
-                        window.refresh();
-                    }
-                })
-                .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                    let changed = anim_up.update(cx, |s, cx| {
-                        let changed = s.set_press(false);
-                        if changed {
-                            cx.notify();
-                        }
-                        changed
-                    });
-                    if changed {
-                        window.refresh();
-                    }
-                })
-                .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                    let changed = anim_up_out.update(cx, |s, cx| {
-                        let changed = s.set_press(false);
-                        if changed {
-                            cx.notify();
-                        }
-                        changed
-                    });
-                    if changed {
-                        window.refresh();
-                    }
-                });
+                .on_mouse_down(MouseButton::Left, press_handler(&anim, true))
+                .on_mouse_up(MouseButton::Left, press_handler(&anim, false))
+                .on_mouse_up_out(MouseButton::Left, press_handler(&anim, false));
             if let Some(f) = self.on_change {
                 el = el.on_click(move |_, w, cx| f(!on, w, cx));
             }
         }
 
         focus::wire(el, focus, &id, RING_RADIUS, self.theme.focus_ring())
+    }
+}
+
+/// A pointer handler that grows (`pressed`) or releases the thumb.
+fn press_handler<E>(
+    anim: &Entity<ToggleAnimState>,
+    pressed: bool,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    let anim = anim.clone();
+    move |_, window, cx| {
+        let changed = anim.update(cx, |s, cx| {
+            let changed = s.set_press(pressed);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if changed {
+            window.refresh();
+        }
     }
 }
 

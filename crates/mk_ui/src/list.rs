@@ -1,20 +1,17 @@
 //! Lists: `VirtualList` (renders only the visible rows), `ListRow` (thread / job / project
 //! row) and the status glyphs, including the working spinner.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, ElementId, Entity, FontWeight, IntoElement,
     ParentElement, Pixels, Point, RenderOnce, SharedString, StyleRefinement, Styled, Task,
-    UniformListDecoration, Window, WindowId, canvas, div, fill, point, prelude::*, px, size,
-    uniform_list,
+    UniformListDecoration, Window, canvas, div, fill, point, prelude::*, px, size, uniform_list,
 };
-use mk_theme::motion::ease;
+use mk_theme::motion::gsap;
 use mk_theme::{Radius, Rgba, Theme, rgb};
 
 use crate::button::ClickFn;
@@ -28,10 +25,19 @@ pub use gpui::UniformListScrollHandle;
 // VirtualList
 // ---------------------------------------------------------------------------------------------
 
-const PILL_ENTER_DURATION: Duration = Duration::from_millis(220);
+/// The position pill enters from `x 8` in `250 ms` `power2.out` (`virtual-list/engine.ts:358`).
+const PILL_ENTER_DURATION: Duration = Duration::from_millis(250);
+/// It hides `900 ms` after the last scroll (`virtual-list/engine.ts:362`).
 const PILL_HOLD_DURATION: Duration = Duration::from_millis(900);
-const PILL_EXIT_DURATION: Duration = Duration::from_millis(220);
+/// It leaves to `x 8` in `300 ms` `power2.in` (`virtual-list/engine.ts:345`).
+const PILL_EXIT_DURATION: Duration = Duration::from_millis(300);
 const PILL_WAKEUP_DURATION: Duration = Duration::from_millis(950);
+/// Horizontal travel of the pill's entrance and exit, px.
+const PILL_SHIFT_PX: f32 = 8.0;
+/// The pill shows only for lists of at least 40 items (`virtual-list/engine.ts:350`).
+const PILL_MIN_ITEMS: usize = 40;
+/// Approximate pill height (11 px text, 4 px padding, 1 px border) for its scroll-track room.
+const PILL_HEIGHT_PX: f32 = 24.0;
 const DEFAULT_END_LABEL: &str = "No hay más elementos";
 
 type RowRenderer = Box<dyn Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static>;
@@ -48,26 +54,59 @@ fn resolve_list_theme(explicit: Option<Theme>, window: &Window) -> Theme {
     }
 }
 
-/// Computes `(visible, exit_alpha, exit_running)` for the floating position pill at `at`.
-fn pill_visibility_at(last_scroll_at: Option<Instant>, at: Instant) -> (bool, f32, bool) {
-    let Some(scrolled) = last_scroll_at else {
-        return (false, 0.0, false);
-    };
+/// Where the floating position pill is at `at`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PillPose {
+    /// Horizontal offset from its place, px (positive: to the right).
+    x: f32,
+    opacity: f32,
+    /// Whether it is entering or leaving (frames needed).
+    running: bool,
+    /// Whether it is leaving.
+    exiting: bool,
+}
+
+/// The position pill's pose at `at`, or `None` when it is hidden: it enters from `x 8` in
+/// `250 ms` `power2.out`, holds `900 ms` after the last scroll and leaves to `x 8` in `300 ms`
+/// `power2.in` (`virtual-list/engine.ts:338-363`; opacity on `e²` where the web clears a blur).
+/// Under reduced motion it shows and hides at once.
+fn pill_pose_at(
+    last_scroll_at: Option<Instant>,
+    entered_at: Option<Instant>,
+    at: Instant,
+) -> Option<PillPose> {
+    let scrolled = last_scroll_at?;
     let elapsed = at.saturating_duration_since(scrolled);
     if reduced_motion() {
-        let visible = elapsed < PILL_HOLD_DURATION;
-        return (visible, if visible { 1.0 } else { 0.0 }, false);
+        return (elapsed < PILL_HOLD_DURATION).then_some(PillPose {
+            x: 0.0,
+            opacity: 1.0,
+            running: false,
+            exiting: false,
+        });
     }
     if elapsed < PILL_HOLD_DURATION {
-        return (true, 1.0, false);
+        let p = entered_at.map_or(1.0, |t0| motion::progress(t0, PILL_ENTER_DURATION, at));
+        let e = gsap::POWER2_OUT.solve(p).clamp(0.0, 1.0);
+        return Some(PillPose {
+            x: PILL_SHIFT_PX * (1.0 - e),
+            opacity: e * e,
+            running: p < 1.0,
+            exiting: false,
+        });
     }
     let exit_elapsed = elapsed - PILL_HOLD_DURATION;
     if exit_elapsed >= PILL_EXIT_DURATION {
-        return (false, 0.0, false);
+        return None;
     }
-    let p = (exit_elapsed.as_secs_f32() / PILL_EXIT_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-    let alpha = (1.0 - ease::FLOW.solve(p)).clamp(0.0, 1.0);
-    (alpha > 0.001, alpha, true)
+    let p = exit_elapsed.as_secs_f32() / PILL_EXIT_DURATION.as_secs_f32();
+    let e = gsap::POWER2_IN.solve(p).clamp(0.0, 1.0);
+    Some(PillPose {
+        x: PILL_SHIFT_PX * e,
+        opacity: 1.0 - e,
+        running: true,
+        exiting: true,
+    })
 }
 
 struct VirtualListUiState {
@@ -75,7 +114,6 @@ struct VirtualListUiState {
     last_scroll_at: Option<Instant>,
     entered_at: Option<Instant>,
     rolling_top: RollingText,
-    last_bottom_ix: usize,
     hide_gen: u64,
     hide_task: Option<Task<()>>,
     notified_end_count: Option<usize>,
@@ -91,7 +129,6 @@ impl Default for VirtualListUiState {
             rolling_top: RollingText::new("1")
                 .duration(Duration::from_millis(220))
                 .stagger(Duration::from_millis(20)),
-            last_bottom_ix: 1,
             hide_gen: 0,
             hide_task: None,
             notified_end_count: None,
@@ -115,10 +152,10 @@ impl UniformListDecoration for VirtualListOverlayDecoration {
     fn compute(
         &self,
         visible_range: Range<usize>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         scroll_offset: Point<Pixels>,
-        _item_height: Pixels,
-        _item_count: usize,
+        item_height: Pixels,
+        item_count: usize,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -155,7 +192,7 @@ impl UniformListDecoration for VirtualListOverlayDecoration {
                 trigger_cb = Some(cb);
             }
 
-            if !self.show_position_pill || data_count == 0 {
+            if !self.show_position_pill || data_count < PILL_MIN_ITEMS {
                 st.last_offset = Some(scroll_offset);
                 #[cfg(test)]
                 crate::render_log::note(&pill_selector, false);
@@ -163,7 +200,6 @@ impl UniformListDecoration for VirtualListOverlayDecoration {
             }
 
             let top_ix = (visible_range.start + 1).min(data_count);
-            let bottom_ix = visible_range.end.min(data_count).max(top_ix);
 
             let offset_changed = match st.last_offset {
                 None => {
@@ -183,15 +219,22 @@ impl UniformListDecoration for VirtualListOverlayDecoration {
             };
 
             if offset_changed {
-                let (was_visible, _, was_exiting) = pill_visibility_at(st.last_scroll_at, now);
+                let before = pill_pose_at(st.last_scroll_at, st.entered_at, now);
                 st.last_scroll_at = Some(now);
-                if !was_visible || was_exiting {
-                    st.entered_at = Some(now);
-                    st.rolling_top.jump_to(top_ix.to_string());
-                } else {
-                    st.rolling_top.set(top_ix.to_string());
+                match before {
+                    None => {
+                        st.entered_at = Some(now);
+                        st.rolling_top.jump_to(top_ix.to_string());
+                    }
+                    // Scrolling again while it leaves brings it back at once (`engine.ts:359`).
+                    Some(pose) if pose.exiting => {
+                        st.entered_at = None;
+                        st.rolling_top.set(top_ix.to_string());
+                    }
+                    Some(_) => {
+                        st.rolling_top.set(top_ix.to_string());
+                    }
                 }
-                st.last_bottom_ix = bottom_ix;
 
                 st.hide_gen = st.hide_gen.wrapping_add(1);
                 let epoch = st.hide_gen;
@@ -205,8 +248,7 @@ impl UniformListDecoration for VirtualListOverlayDecoration {
                 }));
             }
 
-            let (visible, exit_alpha, exit_running) = pill_visibility_at(st.last_scroll_at, now);
-            if !visible {
+            let Some(pose) = pill_pose_at(st.last_scroll_at, st.entered_at, now) else {
                 if st.last_scroll_at.is_some() {
                     st.last_scroll_at = None;
                     st.entered_at = None;
@@ -214,11 +256,10 @@ impl UniformListDecoration for VirtualListOverlayDecoration {
                 #[cfg(test)]
                 crate::render_log::note(&pill_selector, false);
                 return;
-            }
+            };
 
-            // Keep displayed indices fresh while visible.
+            // Keep the displayed index fresh while visible.
             st.rolling_top.set(top_ix.to_string());
-            st.last_bottom_ix = bottom_ix;
 
             let c = self.theme.colors;
             let ty = self.theme.typography;
@@ -231,7 +272,7 @@ impl UniformListDecoration for VirtualListOverlayDecoration {
                 .text_color(c.text)
                 .element(window);
 
-            let suffix = format!(" – {} de {}", st.last_bottom_ix, data_count);
+            let suffix = format!(" de {data_count}");
             let pill_id = ElementId::NamedChild(
                 Box::new(self.list_id.clone()),
                 SharedString::new_static("position-pill"),
@@ -264,12 +305,27 @@ impl UniformListDecoration for VirtualListOverlayDecoration {
                 .child(rolling)
                 .child(div().whitespace_nowrap().child(suffix));
 
-            let pop_timing = Stagger::new(PILL_ENTER_DURATION, Duration::ZERO, Duration::ZERO);
-            let popped = motion::enter_with(card, Enter::Pop, None, 0, pop_timing, st.entered_at);
-            if exit_running {
+            if pose.running {
                 request_frame(window);
             }
-            pill_el = Some(div().opacity(exit_alpha).child(popped).into_any_element());
+            // It rides down the viewport like a scrollbar thumb (`engine.ts:354-356`).
+            let viewport_h = f32::from(bounds.size.height);
+            let max_scroll = (item_count as f32 * f32::from(item_height) - viewport_h).max(0.0);
+            let room = (viewport_h - PILL_HEIGHT_PX - 16.0).max(0.0);
+            let frac = if max_scroll > 0.0 {
+                (-f32::from(scroll_offset.y) / max_scroll).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            pill_el = Some(
+                div()
+                    .relative()
+                    .left(px(pose.x))
+                    .top(px(frac * room))
+                    .opacity(pose.opacity)
+                    .child(card)
+                    .into_any_element(),
+            );
         });
 
         if let Some(cb) = trigger_cb {
@@ -639,20 +695,13 @@ const SPIN_FRAME_MS: u64 = 110;
 /// Bar heights (px) of the wave; each bar reads the pattern at a different phase.
 const WAVE: [f32; 6] = [3.0, 5.0, 8.0, 12.0, 8.0, 5.0];
 
-thread_local! {
-    /// Per window: the last frame index for which a redraw was already scheduled.
-    static SCHEDULED: RefCell<HashMap<WindowId, u64>> = RefCell::new(HashMap::new());
-}
+/// One shared start for every spinner, so they ripple in step.
+static SPIN_EPOCH: OnceLock<Instant> = OnceLock::new();
 
-static EPOCH_MS: AtomicU64 = AtomicU64::new(0);
-
-fn now_ms() -> u64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    // Keep the numbers small and stable across calls.
-    let _ = EPOCH_MS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
-    now - EPOCH_MS.load(Ordering::Relaxed)
+/// Wave frame of the spinners at `at` (one every 110 ms).
+fn spinner_frame_at(at: Instant) -> u64 {
+    let epoch = *SPIN_EPOCH.get_or_init(|| at);
+    at.saturating_duration_since(epoch).as_millis() as u64 / SPIN_FRAME_MS
 }
 
 /// Heights (px) of the five bars at animation `frame`.
@@ -666,10 +715,10 @@ pub(crate) fn spinner_heights(frame: u64) -> [f32; 5] {
 
 /// "Shark bars" spinner: five vertical bars of different height that ripple, like the logo.
 ///
-/// It only animates while it is actually painted: each paint schedules at most one redraw
-/// ~110 ms later, so a spinner that scrolls out of a [`VirtualList`], sits in a hidden tab or in
-/// a minimised window stops costing anything by itself. With reduced motion it shows one still
-/// frame.
+/// It only animates while it is actually painted: each paint asks for the next frame through
+/// [`motion::request_frame`] (counted), so a spinner that scrolls out of a [`VirtualList`], sits
+/// in a hidden tab or in a minimised window stops costing anything by itself. Time comes from
+/// [`motion::now`]. With reduced motion it shows one still frame and asks for nothing.
 ///
 /// ```ignore
 /// Spinner::new(theme.colors.accent)
@@ -691,9 +740,13 @@ impl RenderOnce for Spinner {
         div().size(px(16.0)).flex_none().child(
             canvas(
                 |_, _, _| (),
-                move |bounds, (), window, cx| {
+                move |bounds, (), window, _| {
                     let animate = !reduced_motion();
-                    let frame = if animate { now_ms() / SPIN_FRAME_MS } else { 3 };
+                    let frame = if animate {
+                        spinner_frame_at(motion::now())
+                    } else {
+                        3
+                    };
                     // 5 bars x 2 px + 4 gaps x 1 px = 14 px, centered in 16.
                     let x0 = bounds.origin.x + px(1.0);
                     let cy = bounds.origin.y + bounds.size.height / 2.0;
@@ -706,24 +759,7 @@ impl RenderOnce for Spinner {
                         ));
                     }
                     if animate {
-                        let id = window.window_handle().window_id();
-                        let next = frame + 1;
-                        let due = SCHEDULED.with(|s| {
-                            let mut s = s.borrow_mut();
-                            let seen = s.get(&id).copied().unwrap_or(0);
-                            (seen < next).then(|| s.insert(id, next))
-                        });
-                        if due.is_some() {
-                            let wait = SPIN_FRAME_MS - now_ms() % SPIN_FRAME_MS;
-                            window
-                                .spawn(cx, async move |cx| {
-                                    cx.background_executor()
-                                        .timer(Duration::from_millis(wait))
-                                        .await;
-                                    let _ = cx.update(|window, _| window.refresh());
-                                })
-                                .detach();
-                        }
+                        request_frame(window);
                     }
                 },
             )
@@ -973,6 +1009,44 @@ mod tests {
     }
 
     #[test]
+    fn position_pill_slides_in_from_8px_and_out_with_the_web_timings() {
+        let _r = reduced_motion_override(false);
+        let t0 = Instant::now();
+        assert_eq!(pill_pose_at(None, None, t0), None);
+        let start = pill_pose_at(Some(t0), Some(t0), t0).expect("shown");
+        assert_eq!((start.x, start.opacity, start.running), (8.0, 0.0, true));
+        let held = pill_pose_at(Some(t0), Some(t0), t0 + PILL_ENTER_DURATION).expect("shown");
+        assert_eq!((held.x, held.opacity, held.running), (0.0, 1.0, false));
+        let leaving =
+            pill_pose_at(Some(t0), Some(t0), t0 + Duration::from_millis(1050)).expect("leaving");
+        assert!(leaving.exiting && leaving.x > 0.0 && leaving.opacity < 1.0);
+        assert_eq!(
+            pill_pose_at(Some(t0), Some(t0), t0 + Duration::from_millis(1200)),
+            None
+        );
+        assert_eq!(PILL_ENTER_DURATION.as_millis(), 250);
+        assert_eq!(PILL_EXIT_DURATION.as_millis(), 300);
+
+        let _reduced = reduced_motion_override(true);
+        let still = pill_pose_at(Some(t0), Some(t0), t0).expect("shown");
+        assert!(!still.running && still.opacity == 1.0);
+        assert_eq!(
+            pill_pose_at(Some(t0), Some(t0), t0 + PILL_HOLD_DURATION),
+            None
+        );
+    }
+
+    #[test]
+    fn spinner_frames_step_every_110ms_from_one_epoch() {
+        let _ = spinner_frame_at(Instant::now());
+        // Well after the shared epoch, whichever test set it.
+        let t0 = Instant::now() + Duration::from_secs(10);
+        let base = spinner_frame_at(t0);
+        let later = spinner_frame_at(t0 + Duration::from_millis(330));
+        assert!(later >= base + 3);
+    }
+
+    #[test]
     fn spinner_wave_cycles() {
         assert_eq!(spinner_heights(0), spinner_heights(WAVE.len() as u64));
         assert_ne!(spinner_heights(0), spinner_heights(1));
@@ -1145,7 +1219,7 @@ mod tests {
         assert!(!crate::render_log::visible("vl-pill-position-pill"));
         assert_idle(vcx);
 
-        // Scroll down via scroll_handle: pill enters with Pop (220 ms) + RollingText.
+        // Scroll down via scroll_handle: pill slides in from x 8 (250 ms) + RollingText.
         scroll.scroll_to_item(40, ScrollStrategy::Top);
         let probe = FrameProbe::start();
         render_frame(vcx);
@@ -1154,7 +1228,11 @@ mod tests {
         let pill_bounds =
             bounds_of(vcx, "vl-pill-position-pill").expect("position pill should appear on scroll");
         assert!(f32::from(pill_bounds.right()) > 200.0);
-        assert!(f32::from(pill_bounds.top()) < 60.0);
+        // Scrolled 40 of 200 rows: it has ridden down the track like a scrollbar thumb, inside
+        // the list (`virtual-list/engine.ts:354-356`).
+        let top = f32::from(pill_bounds.top());
+        assert!(top > 12.0 + 8.0 + 1.0, "top={top}");
+        assert!(top + 24.0 < 12.0 + ListRow::HEIGHT * 6.0, "top={top}");
 
         // Settle entrance + RollingText (~300 ms): pill holds quietly with 0 frames.
         settle(vcx);
@@ -1270,7 +1348,8 @@ mod tests {
         let (_view, vcx) = open_window(cx, |_, _| PillListHost {
             id: "vl-audit",
             theme: Theme::dark(),
-            count: 30,
+            // The pill shows only for 40 items or more (`virtual-list/engine.ts:350`).
+            count: 60,
             scroll: scroll.clone(),
             loading_more: false,
             has_more: false,
@@ -1279,7 +1358,7 @@ mod tests {
             audit_root: true,
         });
 
-        scroll.scroll_to_item(29, ScrollStrategy::Bottom);
+        scroll.scroll_to_item(59, ScrollStrategy::Bottom);
         render_frame(vcx);
         settle(vcx);
 

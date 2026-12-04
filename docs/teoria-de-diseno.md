@@ -21,7 +21,7 @@ Los valores numéricos no se copian a mano: `scripts/gen-themes.mjs` los lee del
 | # | Principio web | Qué significa en GPUI |
 |---|---|---|
 | 1 | **Superficies tonales neutras, acento con propósito.** La interfaz descansa en cinco tonos de superficie y contornos suaves. El acento solo aparece donde comunica estado activo, selección, progreso, foco o confirmación. Nunca es decoración. | Igual. Las zonas se separan por tono (`bg` → `surface_0..4`). El acento (`colors.accent`) se usa para foco, progreso, medidores y la selección. |
-| 2 | **Píldoras para selección y acción.** Pestañas, segmentados, chips, docks y botones principales son cápsulas (`999px`) con un indicador que se desliza. | `Radius::FULL` (gpui recorta el radio a la mitad del lado corto, así que 999 da una cápsula). El indicador se desliza con `ease::SWATCH` (ver §8). |
+| 2 | **Píldoras para selección y acción.** Pestañas, segmentados, chips, docks y botones principales son cápsulas (`999px`) con un indicador que se desliza. | `Radius::FULL` (gpui recorta el radio a la mitad del lado corto, así que 999 da una cápsula). El indicador se desliza con `ease::SIGNATURE` en 450 ms, como `slideIndicator` (ver §8). |
 | 3 | **Ningún componente está terminado sin respuesta física.** Squash al pulsar, rebote al seleccionar, blur al entrar y salir, cifras que ruedan, sacudida en los errores. | La regla se mantiene: un componente sin hover, press, foco y transición de estado no está terminado. gpui no tiene `transform` ni `filter: blur` en `div`, así que cada efecto lleva su traducción (§8.3). |
 | 4 | **Control inmediato e interrumpible.** Al arrastrar, el valor responde en el mismo frame. Ninguna animación bloquea un control y cualquiera se puede interrumpir. | El estado del modelo cambia al instante y la animación solo pinta. Una animación nueva parte del valor pintado en ese momento, no del inicio (tween retargetable, §8.4). |
 | 5 | **Proyección 3D auténtica** (wheel-picker, carrusel curvo). | No hay 3D en gpui. Se proyecta a mano: posición `y = R·sin θ`, escala `cos θ` y opacidad por fila, con alturas calculadas. Es viable para `wheel-picker` y `lens-picker`. |
@@ -314,7 +314,7 @@ en OLED nada. Ahí la elevación la dan el tono (`surface_2`/`3`) y el borde `ou
 | Foco + press | Capa al **10 %** | Igual (`active(..)` + foco) |
 | Press | `scale(.97)` mientras se mantiene + squash `scaleX .95 / scaleY .90` en 100 ms y vuelta en 500 ms con `CLICK` (o el resorte `press` 400/10, 1,346 s) | gpui no tiene `transform` en `div`. Se emula con tamaño animado: el contenedor reserva el tamaño y el hijo se encoge con márgenes (`inset`) → squash anisótropo real. Ver `press_squash` (§8.4). La aproximación de hoy de `ActionButton` (sombra que desaparece y etiqueta que baja 1 px) se sustituye. |
 | Foco (teclado) | `outline: 2px solid accent; outline-offset: 2px`. Solo `:focus-visible`; el foco por puntero no bota. | `mk_ui::focus::wire`: anillo de 2 px en `theme.focus_ring()` (`accent_strong` en claro, `accent` `#00AAFF` en oscuro y OLED) a 2 px de distancia, solo con teclado. Los campos usan anillo interior de 2 px, sin offset (`field.css`). |
-| Seleccionado | Píldora o marcador `accent`/`accent-soft`; el cambio viaja con `SWATCH` en 450 ms | `accent_soft` en todos los componentes (decisión 2026-11-30): `theme.selected_fill()` / `theme.on_selected()`; los componentes lo adoptan en el lote 2. El indicador viaja con `SWATCH` |
+| Seleccionado | Píldora o marcador `accent`/`accent-soft`; el cambio viaja con `SIGNATURE` en 450 ms | `accent_soft` en todos los componentes (decisión 2026-11-30): `theme.selected_fill()` / `theme.on_selected()`; los componentes lo adoptan en el lote 2. El indicador viaja con `SIGNATURE` (paridad web, 2026-12-03) |
 | Deshabilitado | **0,38** en los controles CSS (`button.css`, `switch.css`, `field.css`); `DESIGN.md` dice **0,45**; sin eventos ni animaciones | `opacity(0.38)` (la cifra del CSS, que es lo que se ve), sin `on_click` ni foco. Hoy mk_ui usa 0,4 y 0,5 (en `select`); se unifica con la constante `mk_ui::DISABLED_OPACITY`. |
 | Inválido | Campo con `error-container` + texto `on-error-container`, ayuda en `error`; vibración ±5 px en 300 ms (campo) o `shake` ±4 px en 500 ms con `SHAKE` + `ringPulse` | Igual: fondo `error_soft`, ayuda en `error`, `shake` con un desplazamiento horizontal animado (`left(px(..))` en un contenedor relativo). Se dispara solo al pasar a inválido. |
 | Cargando | `loading-button` (cambia de ancho, spinner, éxito o error), `skeleton` (pulso o brillo), `async-state` (fundido de 300 ms + altura deslizante) | `Spinner` (ya existe), `Skeleton` (lote 2), `LoadingButton` (lote 3) |
@@ -353,7 +353,7 @@ que puede pasar de 1, y `easing_clamped()`, que sirve para `Animation::with_easi
 | Curva | Definición | Uso canónico |
 |---|---|---|
 | `SIGNATURE` (= `TINT`) | `linear()` de 21 puntos (deceleración fuerte, no un ease-out cualquiera) | Apertura de diálogos y paneles, `rollDigits`, velos, indicadores de scroll |
-| `SWATCH` | `cubic-bezier(.38,.49,0,1.5)` | Indicador deslizante (`slideIndicator`), selección de tema, pestañas, pulgar de scroll |
+| `SWATCH` | `cubic-bezier(.38,.49,0,1.5)` | Selección de tema, indicador de la paginación, pulgar de scroll (el `slideIndicator` de pestañas usa `SIGNATURE`) |
 | `SWATCH_LIGHT` | `(.11,1,0,1)` | Fondos de tema (3,5–4,5 s) |
 | `CLICK` | `(.37,1.42,.37,1)` | Vuelta del squash de `press()` (500 ms) |
 | `POP` | `(.1,.8,0,1.1)` | Entrada de superficies flotantes, menús, insignias, "volver arriba" |
@@ -421,10 +421,10 @@ animación del contenedor, no N animaciones.
 | `ringPulse(el)` | contorno interior 0 → 4 → 0 px en 1 s con `accent-soft` | Borde interior animado (`border_N(px(w))` con `accent_soft`) |
 | `burst(origin)` | anillo 0,3 → 1,6 + 7 pares de partículas radiales en `accent`, 450 ms (`power3.out`), fuera a los 380 ms | `canvas()` absoluto sobre el origen: el anillo con `PathBuilder` (círculo con trazo) y las partículas con `paint_quad` redondeados. Una animación de 500 ms; al acabar el elemento desaparece. |
 | `rollDigits(el, text, dir)` | Compara alineando a la derecha; solo los dígitos que cambian ruedan (`yPercent ±100`, blur 4) con `SIGNATURE` | `RollingText`: cada carácter es una celda con `overflow_hidden`; las celdas que cambian pintan el viejo y el nuevo desplazados `±h·e`. Ancho de cifra fijo (Geist Mono o `font_features` `tnum`). |
-| `slideIndicator(pill, target)` | `x, y, width, height` hasta el destino con `SWATCH`, 450 ms | Indicador absoluto detrás de los ítems; los rects de los ítems se miden en `prepaint` (`on_children_prepainted` o `canvas` de medida) y se interpola desde **el rect pintado actual** (interrumpible). |
+| `slideIndicator(pill, target)` | `x, y, width, height` hasta el destino con `SIGNATURE`, 450 ms | Indicador absoluto detrás de los ítems; los rects de los ítems se miden en `prepaint` (`on_children_prepainted` o `canvas` de medida) y se interpola desde **el rect pintado actual** (interrumpible). |
 | `stepChange` / `flowIn` / `flowOut` | Entradas escalonadas con desplazamiento, blur y opacidad | `Stagger` (§8.4) |
 | `countTo` / `tweenNumber` | Número que cuenta en 0,6 s | `TweenNumber` + formato |
-| `morphOpen`/`morphClose` (FLIP) | La superficie crece desde su botón con blur 8 → 0 y vuelve a él al cerrar | Rect interpolado de `origin_bounds` a `final_bounds` (los dos conocidos) con `SIGNATURE` 450 ms; contenido con fundido al 60 %. Cerrar es lo inverso con `CLOSE`. |
+| `morphOpen`/`morphClose` (FLIP) | La superficie crece desde su botón con blur 8 → 0 y vuelve a él al cerrar | Rect interpolado de `origin_bounds` a `final_bounds` (los dos conocidos) con `SIGNATURE` 450 ms; contenido con fundido durante toda la apertura. Cerrar es lo inverso: el contenido se funde con `CLOSE` (`fadeAway`) toda la duración y la superficie con `power3.in` en el tiempo. |
 | `sheetOpen` / `slideOpen` / `pushUnderlay` | Hoja con `SHEET`; el fondo retrocede (`underlay`, resorte 300/30) | Drawer con `SHEET`. El fondo hace un "push" bajando opacidad y añadiendo `inset` de unos pocos px. |
 | `confetti` | Partículas con física | `canvas()` con N partículas (posición y velocidad por frame, `request_animation_frame` mientras viven) |
 | `reflowLayout` (Flip) | Ítems viajan a su nueva posición con `LAYOUT_REFLOW` | Guardar los rects anteriores por clave y animar el delta (`left`/`top` relativos) con `Ease::Ratio(0.52)` |
@@ -465,7 +465,11 @@ Herramientas:
 
 - **Animar solo mientras algo está activo.** Al acabar, no se pide más frame. Nada de `.repeat()` en
   reposo, salvo indicadores de actividad real (`Spinner`, `StatusGlyph::Working`), y solo mientras están
-  montados y visibles.
+  montados y visibles. **Excepción "bucle de actividad"**: esqueleto (`Skeleton`, 1 s), progreso
+  indeterminado (barra 1,4 s, anillo 1,1 s), latido de `StatusDot` y el icono de `SaveStatus` al guardar
+  leen su fase con `motion::loop_phase` / `motion::loop_frame` (una época compartida, así bucles iguales
+  van en fase) y piden frame **solo desde su pintado** (o su render) mientras se muestran; bajo
+  movimiento reducido pintan el estado fijo y no piden nada.
 - **Una animación por contenedor, no una por ítem** (escalonado calculado dentro).
 - **Respetar el movimiento reducido** en el punto único (§8.5).
 - **Hover inmediato** (sin tween): el web también lo hace (`quickTo` sin retraso de arranque).
@@ -663,7 +667,7 @@ Esto **no se ha tocado** en esta fase. Es la entrada de los lotes del plan (`doc
 | 9 | `Select` (disparador y lista) | disparador de 32 con radio 10; filas con radio 8 | abre el `menu` del kit: entrada `POP` con escalonado 40 ms, filas de 48/36 con radio 20, hover al 8 %, foco con anillo interior de 2 px | Menú con `enter(pop)` + escalonado; filas de 32 con radio 12 |
 | 10 | `Popover` | radio 12, `BASE` 200 ms con `POP`/`SHEET` | crece desde su botón (morph de origen), radio 16–24, padding 16 | `morph_rect` desde el disparador, 300–350 ms con `POP`; radio `MD` |
 | 11 | `Tooltip` | radio 8, sin flecha, sin animación | radio 8, padding 6×10, sombra `0 8 24 −10`, flecha 12×6, aparece con fundido y posición automática | Flecha + sombra + `enter(soft)` 150 ms |
-| 12 | `Slider` | pista de 4, pulgar de 14, sin burbuja | pista con relleno en cápsula, pulgar `surface_1` con sombra, burbuja de valor en `glass_inverse` que rueda cifras | Burbuja + `RollingText` |
+| 12 | `Slider` | pista de 4, pulgar de 14, sin burbuja | pista de 8 con relleno `accent`, pulgar 24 `surface_1` con sombra y punto central, fila de 44, burbuja en `glass_inverse`; el pulgar se desliza (0.5 s `SWATCH`; 0.14 s `power3.out` al arrastrar) y la tecla lo empuja (1.18 → 1) | Igual que el web (lote 3, 2026-12-04); burbuja sin escala .9 (GPUI) |
 | 13 | Duraciones | `FAST/BASE/SLOW` 120/200/320 | 250/450/700 | Transiciones de estado con `duration::web::BASE`; superficies a 300–350 ms (§8.2) |
 | 14 | Sombras | ad hoc | `--mk-shadow` (3 capas) | `elevation::shadow(theme)` |
 | 15 | `EmptyState` | estático | ilustración animada + acciones | `enter(rise)` escalonado + icono que flota (solo al montarse) |

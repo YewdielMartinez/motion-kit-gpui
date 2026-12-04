@@ -1,31 +1,37 @@
 //! `Checkbox`, `RadioGroup`, and `RadioCards`: stateless selection controls (the caller owns the
 //! value and re-renders from `on_change`).
 //!
-//! * [`Checkbox`]: 18 × 18 px box (`Radius::CHIP` = 6 px), 2 px `outline` border when unchecked,
-//!   `accent` fill when checked or [`Checkbox::indeterminate`]. Checking draws the stroke in with
-//!   [`DrawPath`] (`Tween<f32>`, 250 ms, `ease::SIGNATURE`) and swaps to `Icon::Check` once settled.
-//! * [`RadioGroup`]: 18 × 18 px circular radios with a 2 px `outline` border when unchecked and an
-//!   animated inner dot (`0 -> 8 px`, 250 ms, `ease::SIGNATURE`) on `accent` when checked. Every
-//!   option is a Tab stop; `Space` / `Enter` activate and arrow keys move focus within the group.
+//! * [`Checkbox`]: the web `.mk-checkbox` (`css/controls/checkbox.css`): 18 × 18 px box
+//!   (`Radius::CHIP` = 6 px), 2 px `outline` ring when unchecked, `accent` fill when checked or
+//!   [`Checkbox::indeterminate`]. The fill fades in 0.2 s (`background-color 0.2s ease`) and the
+//!   mark scales `0 -> 1` in 0.2 s `SIGNATURE` when checking and `1 -> 0` when unchecking
+//!   (`transform: scale(0)`, `checkbox.css:14-26`). The mark stays the drawn stroke at rest.
+//! * [`RadioGroup`]: 18 × 18 px circular radios with a 2 px `outline` ring when off and an inner
+//!   dot that scales in and out with the fill (0.2 s, as the checkbox). Like native radios (the web
+//!   `radio-group`), the group is one Tab stop (the selected option, or the first) and the arrow
+//!   keys move focus **and** selection, skipping disabled options.
 //! * [`RadioCards`]: card-based radio group backed by [`SlideIndicator`] (`IndicatorMotion::SWATCH`,
-//!   450 ms) painting `theme.selected_fill()` behind the cards (`Radius::MD` = 16 px).
+//!   450 ms) painting `theme.selected_fill()` behind the cards (`Radius::MD` = 16 px), with the same
+//!   keyboard model.
+//!
+//! Rows and cards hover with a translucent `text` layer (8 %, 10 % pressed) so they read on any
+//! surface, and squash on pointer presses only ([`Press`]).
 
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, ClickEvent, Div, ElementId, FocusHandle, FontWeight, IntoElement, MouseButton, RenderOnce,
-    SharedString, Window, canvas, div, prelude::*, px,
+    App, ClickEvent, Div, ElementId, FocusHandle, FontWeight, IntoElement, RenderOnce, Rgba,
+    SharedString, Window, div, prelude::*, px,
 };
 use mk_icons::{Icon, icon};
 use mk_theme::{Radius, Theme};
 
-use crate::button::{finalize_button, is_squashing, press_state};
 use crate::focus;
 use crate::motion::{
-    self, DISABLED_OPACITY, DrawPath, IndicatorMotion, Interaction, SlideIndicator, Tween,
-    state_layer,
+    self, DISABLED_OPACITY, DrawPath, IndicatorMotion, SlideIndicator, Tween, ease,
 };
+use crate::press_wiring::{ButtonRoot, Press};
 use crate::rows::{RADIO_CONTEXT, RadioNext, RadioPrev};
 
 type BoolFn = Box<dyn Fn(bool, &mut Window, &mut App) + 'static>;
@@ -35,6 +41,100 @@ const BOX_SIZE: f32 = 18.0;
 const INDETERMINATE_W: f32 = 10.0;
 const INDETERMINATE_H: f32 = 2.0;
 const RADIO_DOT_SIZE: f32 = 8.0;
+/// The mark's scale and the fill's fade (`transition: ... 0.2s`, `checkbox.css:14-26`).
+pub(crate) const MARK_DURATION: Duration = Duration::from_millis(200);
+
+/// The translucent row state layer: `text` at 8 % on hover, 10 % pressed.
+fn row_layers(theme: &Theme) -> (Rgba, Rgba) {
+    let text = theme.colors.text;
+    (
+        Rgba {
+            a: motion::HOVER_LAYER,
+            ..text
+        },
+        Rgba {
+            a: motion::PRESS_LAYER,
+            ..text
+        },
+    )
+}
+
+/// Which mark a checkbox draws (kept while it scales out).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Glyph {
+    Check,
+    Dash,
+}
+
+/// A selection mark's motion: the fill fade (`ease`) and the mark scale (`SIGNATURE`), both 0.2 s.
+struct MarkState {
+    fill: Tween<f32>,
+    scale: Tween<f32>,
+    glyph: Glyph,
+}
+
+impl MarkState {
+    fn new(on: bool, glyph: Glyph) -> Self {
+        let v = if on { 1.0 } else { 0.0 };
+        Self {
+            fill: Tween::new(v),
+            scale: Tween::new(v),
+            glyph,
+        }
+    }
+
+    /// Retargets to `on` and returns `(fill, scale)` now.
+    fn sync(&mut self, on: bool, glyph: Glyph, window: &Window) -> (f32, f32) {
+        if on {
+            self.glyph = glyph;
+        }
+        let v = if on { 1.0 } else { 0.0 };
+        self.fill.to(v, MARK_DURATION, ease::FLOW);
+        self.scale.to(v, MARK_DURATION, ease::SIGNATURE);
+        (
+            self.fill.tick(window).clamp(0.0, 1.0),
+            self.scale.tick(window).max(0.0),
+        )
+    }
+}
+
+fn mark_state(
+    window: &mut Window,
+    cx: &mut App,
+    id: &ElementId,
+    on: bool,
+    glyph: Glyph,
+) -> (f32, f32, Glyph) {
+    let key = ElementId::NamedChild(Box::new(id.clone()), SharedString::new_static("mark"));
+    window
+        .use_keyed_state(key, cx, |_, _| MarkState::new(on, glyph))
+        .update(cx, |s, _| {
+            let (fill, scale) = s.sync(on, glyph, window);
+            (fill, scale, s.glyph)
+        })
+}
+
+/// The ring-to-fill look shared by the checkbox and the radio: `outline` ring fading out as the
+/// `accent` fill fades in.
+fn mark_box(theme: &Theme, fill: f32) -> Div {
+    let c = theme.colors;
+    div()
+        .relative()
+        .size(px(BOX_SIZE))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_2()
+        .border_color(Rgba {
+            a: c.outline.a * (1.0 - fill),
+            ..c.outline
+        })
+        .bg(Rgba {
+            a: c.accent.a * fill,
+            ..c.accent
+        })
+}
 
 /// A labelled check box. The whole row (box + label) is the hit area and the focus target.
 ///
@@ -124,86 +224,40 @@ impl RenderOnce for Checkbox {
         let interactive = !self.disabled && self.on_change.is_some();
         let focus = (interactive && self.focusable).then(|| focus::handle(window, cx, &id));
 
-        // Snap on first paint; animate 0 -> 1 over 250 ms when checked or indeterminate activates.
-        let anim_id =
-            ElementId::NamedChild(Box::new(id.clone()), SharedString::new_static("ck-anim"));
-        let anim = window.use_keyed_state(anim_id, cx, |_, _| {
-            Tween::new(if show_check { 1.0_f32 } else { 0.0_f32 })
-        });
-        let check_progress = anim.update(cx, |tw, _| {
-            if show_check {
-                tw.to(1.0_f32, motion::duration::FAST, motion::ease::SIGNATURE);
-            } else {
-                tw.set(0.0_f32);
-            }
-            tw.tick(window)
-        });
+        // Snap on first paint; then the fill fades and the mark scales in / out (0.2 s).
+        let glyph = if indeterminate {
+            Glyph::Dash
+        } else {
+            Glyph::Check
+        };
+        let (fill, scale, glyph) = mark_state(window, cx, &id, active, glyph);
+        let (hover, press) = row_layers(&self.theme);
+        let _ = show_check;
 
-        let ind_anim_id = ElementId::NamedChild(
-            Box::new(id.clone()),
-            SharedString::new_static("ck-ind-anim"),
-        );
-        let ind_anim = window.use_keyed_state(ind_anim_id, cx, |_, _| {
-            Tween::new(if indeterminate { 1.0_f32 } else { 0.0_f32 })
-        });
-        let dash_progress = ind_anim.update(cx, |tw, _| {
-            if indeterminate {
-                tw.to(1.0_f32, motion::duration::FAST, motion::ease::POP);
-            } else {
-                tw.set(0.0_f32);
-            }
-            tw.tick(window)
-        });
-
-        let row_bg = c.surface_1;
-        let hover = state_layer(c.text, row_bg, Interaction::Hover);
-        let press = state_layer(c.text, row_bg, Interaction::Press);
-
-        let mark = div()
-            .relative()
-            .size(px(BOX_SIZE))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
+        let mark = mark_box(&self.theme, fill)
             .rounded(px(Radius::CHIP))
-            .when(active, |d| d.bg(c.accent))
-            .when(!active, |d| {
-                d.border_2()
-                    .border_color(c.outline)
-                    .bg(gpui::transparent_black())
-            })
-            .when(indeterminate && dash_progress > 0.0, |d| {
-                let dash_w = (INDETERMINATE_W * dash_progress).max(0.0);
-                let dash_h = (INDETERMINATE_H * dash_progress.clamp(0.0, 1.15)).max(0.0);
+            .when(scale > 0.01 && glyph == Glyph::Dash, |d| {
                 d.child(
                     div()
-                        .w(px(dash_w))
-                        .h(px(dash_h))
+                        .w(px(INDETERMINATE_W * scale))
+                        .h(px(INDETERMINATE_H * scale))
                         .rounded(px(1.0))
                         .bg(c.on_accent),
                 )
             })
-            .when(show_check && check_progress >= 1.0, |d| {
-                d.child(icon(Icon::Check, 14.0, c.on_accent))
-            })
-            .when(
-                show_check && check_progress > 0.0 && check_progress < 1.0,
-                |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .size_full()
-                            .child(
-                                DrawPath::check(c.on_accent)
-                                    .progress(check_progress)
-                                    .width(px(2.0)),
-                            ),
-                    )
-                },
-            );
+            .when(scale > 0.01 && glyph == Glyph::Check, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(BOX_SIZE * scale))
+                        .relative()
+                        .child(
+                            DrawPath::check(c.on_accent)
+                                .progress(1.0)
+                                .width(px(2.0 * scale.min(1.0))),
+                        ),
+                )
+            });
 
         let mut el = div()
             .id(id.clone())
@@ -235,66 +289,69 @@ impl RenderOnce for Checkbox {
 }
 
 /// Shared 18 × 18 px radio indicator: 2 px `outline` ring when off, `accent` circle with an
-/// animated `0 -> 8 px` inner dot in `on_accent` when on (`ease::POP`, snapping on first paint
-/// and reduced motion).
+/// `on_accent` dot when on; the fill fades and the dot scales in / out in 0.2 s (snapping on
+/// first paint and under reduced motion).
 fn radio_circle(id: &ElementId, on: bool, theme: &Theme, window: &mut Window, cx: &mut App) -> Div {
     let c = theme.colors;
-    let anim_id = ElementId::NamedChild(Box::new(id.clone()), SharedString::new_static("rg-dot"));
-    let anim = window.use_keyed_state(anim_id, cx, |_, _| {
-        Tween::new(if on { RADIO_DOT_SIZE } else { 0.0_f32 })
-    });
-    let dot_size = anim.update(cx, |tw, _| {
-        if on {
-            tw.to(RADIO_DOT_SIZE, motion::duration::FAST, motion::ease::POP);
-        } else {
-            tw.to(0.0_f32, Duration::from_millis(180), motion::ease::CLOSE);
-        }
-        tw.tick(window)
-    });
-    div()
-        .size(px(BOX_SIZE))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
+    let (fill, scale, _) = mark_state(window, cx, id, on, Glyph::Check);
+    mark_box(theme, fill)
         .rounded_full()
-        .when(on, |d| d.bg(c.accent))
-        .when(!on, |d| {
-            d.border_2()
-                .border_color(c.outline)
-                .bg(gpui::transparent_black())
-        })
-        .when(dot_size > 0.05, |d| {
+        .when(scale > 0.01, |d| {
             d.child(
                 div()
-                    .size(px(dot_size.max(0.0)))
+                    .size(px(RADIO_DOT_SIZE * scale))
                     .rounded_full()
                     .bg(c.on_accent),
             )
         })
 }
 
-/// Returns `(prev_handle, next_handle)` skipping disabled slots (`None`) and wrapping around.
-fn neighbor_handles(
+/// The previous and next enabled options (wrapping) with their focus handles, for arrow keys
+/// that move focus and selection like native radios.
+#[expect(
+    clippy::type_complexity,
+    reason = "a pair of optional (index, handle) neighbours, used once per option"
+)]
+fn neighbors(
     handles: &[Option<FocusHandle>],
     ix: usize,
-) -> (Option<FocusHandle>, Option<FocusHandle>) {
+) -> (Option<(usize, FocusHandle)>, Option<(usize, FocusHandle)>) {
     let len = handles.len();
     if len <= 1 {
         return (None, None);
     }
-    let prev = (1..len)
-        .map(|d| (ix + len - d) % len)
-        .find_map(|i| handles[i].clone());
-    let next = (1..len)
-        .map(|d| (ix + d) % len)
-        .find_map(|i| handles[i].clone());
+    let find = |i: usize| handles[i].clone().map(|h| (i, h));
+    let prev = (1..len).map(|d| (ix + len - d) % len).find_map(find);
+    let next = (1..len).map(|d| (ix + d) % len).find_map(find);
     (prev, next)
+}
+
+/// Focuses `to` and selects it (an arrow key on a radio).
+fn arrow_to(
+    to: &(usize, FocusHandle),
+    on_change: &Option<IndexFn>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.focus(&to.1);
+    if let Some(f) = on_change {
+        f(to.0, window, cx);
+    }
+}
+
+/// Whether option `ix` is the group's single Tab stop: the selected one, or the first enabled one
+/// while nothing (enabled) is selected.
+fn is_tab_stop(ix: usize, selected: Option<usize>, enabled: &[bool]) -> bool {
+    match selected.filter(|&s| enabled.get(s).copied().unwrap_or(false)) {
+        Some(s) => s == ix,
+        None => enabled.iter().position(|&e| e) == Some(ix),
+    }
 }
 
 /// A group of mutually exclusive options drawn as round radios.
 ///
-/// Every option is a Tab stop (`Space` / `Enter` activate, arrow keys move focus between options).
+/// One Tab stop for the group (the selected option); arrow keys move focus and selection,
+/// `Space` / `Enter` select the focused option.
 ///
 /// ```ignore
 /// RadioGroup::new("density", &theme, ["Compacta", "Cómoda"]).selected(Some(1))
@@ -347,7 +404,7 @@ impl RadioGroup {
         self
     }
 
-    /// Keyboard focus: every radio is a tab stop; on by default.
+    /// Keyboard focus (one tab stop, arrows move and select); on by default.
     pub fn focusable(mut self, focusable: bool) -> Self {
         self.focusable = focusable;
         self
@@ -367,14 +424,15 @@ impl RenderOnce for RadioGroup {
         let interactive = !self.disabled && self.on_change.is_some();
         let focusable = interactive && self.focusable;
         let (id, selected, on_change) = (self.id, self.selected, self.on_change);
-        let row_bg = c.surface_1;
-        let hover = state_layer(c.text, row_bg, Interaction::Hover);
-        let press = state_layer(c.text, row_bg, Interaction::Press);
+        let (hover, press) = row_layers(&self.theme);
 
+        let enabled = vec![focusable; self.options.len()];
         let handles: Vec<Option<FocusHandle>> = (0..self.options.len())
             .map(|ix| {
                 let row_id = ElementId::NamedInteger(id.clone(), ix as u64);
-                focusable.then(|| focus::handle(window, cx, &row_id))
+                focusable.then(|| {
+                    focus::handle(window, cx, &row_id).tab_stop(is_tab_stop(ix, selected, &enabled))
+                })
             })
             .collect();
 
@@ -388,14 +446,14 @@ impl RenderOnce for RadioGroup {
                 let row_id = ElementId::NamedInteger(id.clone(), ix as u64);
                 let focus = handles[ix].clone();
                 let (prev_h, next_h) = if focusable {
-                    neighbor_handles(&handles, ix)
+                    neighbors(&handles, ix)
                 } else {
                     (None, None)
                 };
                 let dot = radio_circle(&row_id, on, &self.theme, window, cx);
-                let ps_entity = press_state(window, cx, &row_id);
-                let ps_val = *ps_entity.read(cx);
-                let squashing = is_squashing(ps_val, interactive);
+                let press_state = Press::new(window, cx, &row_id, interactive);
+                let squashing = press_state.squashing();
+                let (on_prev, on_next) = (on_change.clone(), on_change.clone());
                 let el = div()
                     .id(row_id.clone())
                     .occlude()
@@ -417,10 +475,14 @@ impl RenderOnce for RadioGroup {
                             .active(move |s| s.bg(press))
                     })
                     .when_some(prev_h, |d, h| {
-                        d.on_action(move |_: &RadioPrev, window, _| window.focus(&h))
+                        d.on_action(move |_: &RadioPrev, window, cx| {
+                            arrow_to(&h, &on_prev, window, cx)
+                        })
                     })
                     .when_some(next_h, |d, h| {
-                        d.on_action(move |_: &RadioNext, window, _| window.focus(&h))
+                        d.on_action(move |_: &RadioNext, window, cx| {
+                            arrow_to(&h, &on_next, window, cx)
+                        })
                     })
                     .child(dot)
                     .child(div().min_w_0().child(label))
@@ -431,16 +493,14 @@ impl RenderOnce for RadioGroup {
                             }
                         })
                     });
-                finalize_button(
+                press_state.finish(
                     el,
-                    &row_id,
-                    focus,
-                    Radius::CONTROL,
-                    self.theme.focus_ring(),
-                    interactive,
-                    ps_entity,
-                    ps_val,
-                    squashing,
+                    ButtonRoot {
+                        id: &row_id,
+                        focus,
+                        ring_radius: Radius::CONTROL,
+                        ring_color: self.theme.focus_ring(),
+                    },
                     window,
                 )
             })
@@ -525,8 +585,8 @@ impl From<SharedString> for RadioCard {
 /// ([`SlideIndicator`], `SWATCH` over 450 ms, `selected_fill()` / `on_selected()`).
 ///
 /// Unselected cards show a 1 px `outline_soft` border over the resting surface so the sliding
-/// highlight remains visible across the entire travel path. Each enabled card is a Tab stop
-/// (`Space` / `Enter` select, arrow keys move focus between enabled cards).
+/// highlight remains visible across the entire travel path. The group is one Tab stop (the
+/// selected card); arrow keys move focus and selection between enabled cards.
 ///
 /// ```ignore
 /// RadioCards::new(
@@ -551,6 +611,9 @@ pub struct RadioCards {
     disabled: bool,
     focusable: bool,
     on_change: Option<IndexFn>,
+    /// Test seam: an indicator to drive instead of the keyed one.
+    #[cfg(test)]
+    indicator: Option<SlideIndicator>,
 }
 
 impl RadioCards {
@@ -568,7 +631,16 @@ impl RadioCards {
             disabled: false,
             focusable: true,
             on_change: None,
+            #[cfg(test)]
+            indicator: None,
         }
+    }
+
+    /// Drives `indicator` (so a test can read its rectangle).
+    #[cfg(test)]
+    fn indicator(mut self, indicator: SlideIndicator) -> Self {
+        self.indicator = Some(indicator);
+        self
     }
 
     pub fn selected(mut self, ix: Option<usize>) -> Self {
@@ -588,7 +660,7 @@ impl RadioCards {
         self
     }
 
-    /// Keyboard focus: every enabled card is a tab stop; on by default.
+    /// Keyboard focus (one tab stop, arrows move and select); on by default.
     pub fn focusable(mut self, focusable: bool) -> Self {
         self.focusable = focusable;
         self
@@ -611,34 +683,43 @@ impl RenderOnce for RadioCards {
 
         let id = ElementId::from(self.id.clone());
         let ind_id = ElementId::NamedChild(Box::new(id), SharedString::new_static("rc-ind"));
-        let indicator = window
+        let keyed = window
             .use_keyed_state(ind_id, cx, |_, _| {
                 SlideIndicator::with_motion(IndicatorMotion::SWATCH)
             })
             .read(cx)
             .clone();
+        #[cfg(test)]
+        let indicator = self.indicator.clone().unwrap_or(keyed);
+        #[cfg(not(test))]
+        let indicator = keyed;
 
         let valid_selected = self.selected.filter(|&ix| ix < self.options.len());
         indicator.truncate_items(self.options.len());
         indicator.select(valid_selected);
-        #[cfg(test)]
-        tests::record_indicator(&indicator);
 
         let has_handler = self.on_change.is_some();
-        let handles: Vec<Option<FocusHandle>> = self
+        let enabled: Vec<bool> = self
             .options
             .iter()
+            .map(|card| !self.disabled && !card.disabled && has_handler && self.focusable)
+            .collect();
+        let handles: Vec<Option<FocusHandle>> = enabled
+            .iter()
             .enumerate()
-            .map(|(ix, card)| {
-                let interactive = !self.disabled && !card.disabled && has_handler;
+            .map(|(ix, &on)| {
                 let card_id = ElementId::NamedInteger(self.id.clone(), ix as u64);
-                (interactive && self.focusable).then(|| focus::handle(window, cx, &card_id))
+                on.then(|| {
+                    focus::handle(window, cx, &card_id).tab_stop(is_tab_stop(
+                        ix,
+                        valid_selected,
+                        &enabled,
+                    ))
+                })
             })
             .collect();
 
-        let rest_bg = c.surface_1;
-        let hover = state_layer(c.text, rest_bg, Interaction::Hover);
-        let press = state_layer(c.text, rest_bg, Interaction::Press);
+        let (hover, press) = row_layers(&self.theme);
         let horizontal = self.horizontal;
         let group_disabled = self.disabled;
         let on_change = self.on_change;
@@ -654,7 +735,7 @@ impl RenderOnce for RadioCards {
                 let card_id = ElementId::NamedInteger(self.id.clone(), ix as u64);
                 let focus = handles[ix].clone();
                 let (prev_h, next_h) = if focus.is_some() {
-                    neighbor_handles(&handles, ix)
+                    neighbors(&handles, ix)
                 } else {
                     (None, None)
                 };
@@ -663,9 +744,9 @@ impl RenderOnce for RadioCards {
                 let desc_fg = if on { on_selected } else { c.muted };
                 let dot = radio_circle(&card_id, on, &self.theme, window, cx);
                 let on_change = on_change.clone();
-                let ps_entity = press_state(window, cx, &card_id);
-                let ps_val = *ps_entity.read(cx);
-                let squashing = is_squashing(ps_val, interactive);
+                let (on_prev, on_next) = (on_change.clone(), on_change.clone());
+                let press_state = Press::new(window, cx, &card_id, interactive);
+                let squashing = press_state.squashing();
 
                 let inner_id =
                     ElementId::NamedChild(Box::new(card_id.clone()), "card-inner".into());
@@ -732,14 +813,9 @@ impl RenderOnce for RadioCards {
                             }),
                     );
 
-                let card_body = if let Some(sz) = squashing {
-                    motion::press_squash(card_inner, sz, ps_val.pressed_at).into_any_element()
-                } else {
-                    card_inner.into_any_element()
-                };
+                let card_body = press_state.wrap(card_inner, window);
 
-                let ps_down = ps_entity.clone();
-                let mut el = div()
+                let el = div()
                     .id(card_id.clone())
                     .relative()
                     .occlude()
@@ -748,18 +824,16 @@ impl RenderOnce for RadioCards {
                     .rounded(px(Radius::MD))
                     .when(focus.is_some(), |d| d.key_context(RADIO_CONTEXT))
                     .when(card_disabled, |d| d.opacity(DISABLED_OPACITY))
-                    .when(interactive, |d| {
-                        d.cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                ps_down.update(cx, |s, _| s.pressed_at = Some(motion::now()));
-                                window.refresh();
-                            })
-                    })
+                    .when(interactive, |d| d.cursor_pointer())
                     .when_some(prev_h, |d, h| {
-                        d.on_action(move |_: &RadioPrev, window, _| window.focus(&h))
+                        d.on_action(move |_: &RadioPrev, window, cx| {
+                            arrow_to(&h, &on_prev, window, cx)
+                        })
                     })
                     .when_some(next_h, |d, h| {
-                        d.on_action(move |_: &RadioNext, window, _| window.focus(&h))
+                        d.on_action(move |_: &RadioNext, window, cx| {
+                            arrow_to(&h, &on_next, window, cx)
+                        })
                     })
                     .child(indicator.item(ix))
                     .child(card_body)
@@ -771,28 +845,7 @@ impl RenderOnce for RadioCards {
                         })
                     });
 
-                if squashing.is_none() {
-                    let ps_measure = ps_entity;
-                    el = el.child(
-                        canvas(
-                            move |bounds, _, cx| {
-                                ps_measure.update(cx, |s, _| s.last_size = Some(bounds.size));
-                            },
-                            |_, (), _, _| {},
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    );
-                    if interactive
-                        && !motion::reduced_motion()
-                        && motion::squash_running(ps_val.pressed_at, motion::now())
-                    {
-                        motion::request_frame(window);
-                    }
-                }
-
+                let el = press_state.attach(el, window);
                 focus::wire(el, focus, &card_id, Radius::MD, focus_ring)
             })
             .collect();
@@ -811,7 +864,7 @@ impl RenderOnce for RadioCards {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::rc::Rc;
     use std::time::Duration;
 
@@ -827,17 +880,11 @@ mod tests {
     const MS: fn(u64) -> Duration = Duration::from_millis;
 
     thread_local! {
-        static LAST_CARD_INDICATOR: RefCell<Option<SlideIndicator>> = const { RefCell::new(None) };
-    }
-
-    pub(super) fn record_indicator(ind: &SlideIndicator) {
-        LAST_CARD_INDICATOR.with(|slot| *slot.borrow_mut() = Some(ind.clone()));
+        static CARD_INDICATOR: SlideIndicator = SlideIndicator::with_motion(IndicatorMotion::SWATCH);
     }
 
     fn last_indicator() -> SlideIndicator {
-        LAST_CARD_INDICATOR
-            .with(|slot| slot.borrow().clone())
-            .expect("RadioCards indicator recorded")
+        CARD_INDICATOR.with(Clone::clone)
     }
 
     struct CheckHost {
@@ -916,7 +963,7 @@ mod tests {
 
         advance(MS(120));
         render_frame(vcx);
-        // Still mid-animation at 120 ms (duration is 250 ms).
+        // Still mid-animation at 120 ms (duration is 200 ms).
         let mid_probe = FrameProbe::start();
         render_frame(vcx);
         assert!(mid_probe.requested() > 0);
@@ -924,9 +971,12 @@ mod tests {
         testing::settle(vcx);
         testing::assert_idle(vcx);
 
-        // Unchecking snaps cleanly with zero frames at rest.
+        // Unchecking scales the mark out (0.2 s, checkbox.css:14-26) and then rests.
+        let probe = FrameProbe::start();
         click_id(vcx, "ck-test");
         assert!(!view.read_with(vcx, |v, _| v.checked));
+        assert!(probe.requested() > 0, "unchecking animates the mark out");
+        testing::settle(vcx);
         testing::assert_idle(vcx);
     }
 
@@ -1047,6 +1097,7 @@ mod tests {
                         RadioCard::new("Deep").description("More reasoning"),
                     ],
                 )
+                .indicator(last_indicator())
                 .selected(self.selected)
                 .horizontal(self.horizontal)
                 .disabled(self.disabled)
@@ -1184,13 +1235,13 @@ mod tests {
         testing::assert_idle(vcx);
 
         let pos = bounds_of(vcx, "rg-test-1").unwrap().center();
-        vcx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_down(pos, gpui::MouseButton::Left, gpui::Modifiers::none());
         render_frame(vcx);
         advance(crate::motion::PRESS_DOWN);
         let probe = FrameProbe::start();
         render_frame(vcx);
         assert!(probe.requested() > 0, "radio row squashes on pointer press");
-        vcx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(pos, gpui::MouseButton::Left, gpui::Modifiers::none());
         testing::settle(vcx);
         testing::assert_idle(vcx);
 
@@ -1204,7 +1255,7 @@ mod tests {
         });
         testing::assert_idle(vcx2);
         let cpos = bounds_of(vcx2, "rc-test-2").unwrap().center();
-        vcx2.simulate_mouse_down(cpos, MouseButton::Left, gpui::Modifiers::none());
+        vcx2.simulate_mouse_down(cpos, gpui::MouseButton::Left, gpui::Modifiers::none());
         render_frame(vcx2);
         advance(crate::motion::PRESS_DOWN);
         let cprobe = FrameProbe::start();
@@ -1213,7 +1264,7 @@ mod tests {
             cprobe.requested() > 0,
             "radio card squashes on pointer press"
         );
-        vcx2.simulate_mouse_up(cpos, MouseButton::Left, gpui::Modifiers::none());
+        vcx2.simulate_mouse_up(cpos, gpui::MouseButton::Left, gpui::Modifiers::none());
         testing::settle(vcx2);
         testing::assert_idle(vcx2);
     }

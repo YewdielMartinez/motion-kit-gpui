@@ -9,7 +9,7 @@
 //! narrow container via [`MeasuredWidth`]), middle items fold into an interactive `"…"` button
 //! (`BreadcrumbSlot::Ellipsis(start, end)`). Clicking `"…"` expands in place with FLIP glide
 //! (`REFLOW_DURATION` = 620 ms, `REFLOW_EASE` = `Ease::Ratio(0.52)`) while revealed items slide in
-//! from the left (`-12 px`, `350 ms`, `40 ms` stagger, `ease::WIPE`). Dynamic `items` changes
+//! from the left (`-12 px`, `350 ms`, `40 ms` stagger, `power2.out`, `breadcrumb/engine.ts:103`). Dynamic `items` changes
 //! slide new segments in from the right (`+12 px`). Zero frames are requested at rest.
 
 use std::cell::RefCell;
@@ -152,7 +152,7 @@ fn slide_enter(offset_x: f32) -> ReflowEnter {
         offset_y: 0.0,
         duration: REFLOW_SLIDE_DUR,
         stagger: REFLOW_SLIDE_STAGGER,
-        ease: ease::WIPE,
+        ease: motion::gsap::POWER2_OUT,
     }
 }
 

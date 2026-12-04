@@ -76,8 +76,8 @@ pub fn render(
         );
     p.section_page(
         p.tr(
-            "Elección exclusiva entre pocas opciones en una pista cápsula (surface_2). El indicador (selected_fill / on_selected) se desliza con SWATCH en 450 ms; Tab y las flechas mueven el foco y la selección.",
-            "Exclusive choice between a few options on a capsule track (surface_2). The indicator (selected_fill / on_selected) slides with SWATCH in 450 ms; Tab and arrow keys move focus and selection.",
+            "Elección exclusiva entre pocas opciones en una pista cápsula (surface_2). El indicador (selected_fill / on_selected) se desliza con SIGNATURE en 450 ms, como slideIndicator del web; Tab y las flechas mueven el foco y la selección.",
+            "Exclusive choice between a few options on a capsule track (surface_2). The indicator (selected_fill / on_selected) slides with SIGNATURE in 450 ms, like the web slideIndicator; Tab and arrow keys move focus and selection.",
         ),
         vec![
             p.example(p.tr("Básico", "Basic"), None, div().flex().child(basic), Some("segmented")),

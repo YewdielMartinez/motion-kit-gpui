@@ -1,17 +1,24 @@
 //! `CommandPalette`: modal fuzzy command launcher (`Ctrl+K` / `Cmd+K` pattern) with pure Unicode
-//! subsequence matching, grouped results, staggered `Enter::Rise` entrance, keyboard navigation,
-//! `Esc` / scrim dismissal, and focus restoration.
+//! subsequence matching, grouped results, keyboard navigation, `Esc` / scrim dismissal, and focus
+//! restoration.
 //!
-//! # Parity notes vs web (`command-search/`)
+//! # Parity notes vs web (`components/command-search`)
 //!
-//! - Web uses native `<dialog>` with `backdrop-filter: blur(24px)` and container morphing from
-//!   `[data-mk-command-open]`; GPUI has no per-element backdrop blur, so the modal renders over
-//!   `theme.colors.scrim` (`c.surface_2`, 1 px `c.outline_soft`, `Radius::MD` 16 px,
-//!   `elevation::shadow`) with a `duration::FAST` `POP` entrance and `Enter::Rise` + `Stagger::MENU`
-//!   staggered across the first 12 rows.
-//! - Web draws an animated pill gliding behind the active item and marks letters with `<mark>`;
-//!   GPUI highlights the active row with `theme.selected_fill()` + `theme.on_selected()` and
-//!   marks matched characters in `c.accent` (`FontWeight::SEMIBOLD`) via [`StyledText`].
+//! - Motion (`engine.ts`): the panel grows out of the control that opened it
+//!   ([`CommandPalette::origin`], `morphOpen` 0.7 s, the opener's colour handing over in 0.3 s)
+//!   and folds back into it on close (`morphClose` 0.5 s); it stays mounted until the fold lands.
+//!   Without an origin it scales from .92. The backdrop tints in 500 ms and fades in 300 ms linear.
+//!   The rows grow with the panel (no entrance of their own on open, none while typing); rows that
+//!   appear when the items change under the same query rise in (`blurIn`: 20 px, 350 ms
+//!   `power2.out`, 25 ms apart, first 12). The pill under the active row glides in 300 ms on
+//!   `EASE.swatch`.
+//! - Surface (`command-search.css`): 512 px wide, at most 448 px tall, 12 % of the window from the
+//!   top, 24 px corners, shadow `0 30 60 -20 / .35`; in dark modes Melonmind's near-black glass
+//!   (`rgb(14 15 17 / .92)`, text `#eceef1`, muted `#8b919b`, pill white 8 %, marks `#f5d76e`),
+//!   in light mode `surface_2` at 92 %. The field is a 14 px-rounded well; a footer lists the keys.
+//!   GPUI has no `backdrop-filter`, so neither the glass nor the backdrop blur.
+//! - The active row is the web's pill (`text` 8 %), a highlight that follows the keyboard and the
+//!   pointer, not a selection.
 //!
 //! ```ignore
 //! CommandPalette::new("cmd-palette", &theme)
@@ -33,24 +40,26 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, BorderStyle, Corner, Corners, Edges, ElementId, Entity, EntityId, FocusHandle,
-    Focusable, FontWeight, Global, HighlightStyle, IntoElement, Modifiers, MouseButton,
+    AnyElement, App, BorderStyle, Bounds, Corner, Corners, Edges, ElementId, Entity, EntityId,
+    FocusHandle, Focusable, FontWeight, Global, HighlightStyle, IntoElement, MouseButton,
     ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString, StyledText, Subscription,
-    Window, actions, anchored, canvas, deferred, div, point, prelude::*, px, quad,
+    Window, actions, anchored, canvas, deferred, div, point, prelude::*, px, quad, size,
     transparent_black,
 };
 use mk_icons::{Icon, icon};
-use mk_theme::{Radius, Rgba, Theme, motion::ease};
+use mk_theme::{Mode, Rgba, Theme, motion::ease};
 
-use crate::empty_state::EmptyState;
 use crate::focus::{FocusNext, FocusPrev};
 use crate::layout_probe::{self, BoxKind};
 use crate::motion::{
-    self, DISABLED_OPACITY, Enter, IndicatorMotion, Interaction, SlideIndicator, Stagger,
-    elevation, reduced_motion, state_layer,
+    self, DISABLED_OPACITY, Enter, IndicatorMotion, Morph, SlideIndicator, Stagger, Tween,
+    reduced_motion,
 };
+use crate::overlay::esc_watch::{EscFn, watch_escape};
+use crate::overlay::focus_restore::restore_focus_if_inside;
+use crate::overlay::morph_surface::{content_origin, morph_radii};
+use crate::overlay::shadow;
 use crate::scroll_area::ScrollArea;
-use crate::surface::SectionLabel;
 use crate::text_field::{TextField, TextFieldEvent, act as tf_act};
 
 actions!(
@@ -74,25 +83,42 @@ actions!(
 /// Key context of the command palette modal surface.
 pub const CONTEXT: &str = "MkCommandPalette";
 
-/// Default maximum height of the scrollable results list in logical px.
-const DEFAULT_MAX_HEIGHT: f32 = 380.0;
-/// Maximum panel width in logical px before viewport clamping (`viewport.width - 32`).
-const PANEL_MAX_WIDTH: f32 = 560.0;
+/// Default maximum height of the whole panel (`max-height: min(28rem, 100dvh - 4rem)`).
+const DEFAULT_MAX_HEIGHT: f32 = 448.0;
+/// Panel width before viewport clamping (`width: min(32rem, 100vw - 2rem)`).
+const PANEL_MAX_WIDTH: f32 = 512.0;
 const VIEWPORT_MARGIN: f32 = 32.0;
-/// Height of a single-line command row in logical px.
-const ROW_HEIGHT: f32 = 36.0;
-/// Height of a two-line command row (with description) in logical px.
-const ROW_HEIGHT_WITH_DESC: f32 = 48.0;
-/// Height of a group section header in logical px.
-const GROUP_HEADER_HEIGHT: f32 = 26.0;
-/// Vertical padding around the results list inside [`ScrollArea`].
-const LIST_PAD_Y: f32 = 6.0;
-/// Maximum number of rows that participate in the opening stagger.
+/// Room kept below the panel (`100dvh - 4rem`).
+const VIEWPORT_V_MARGIN: f32 = 64.0;
+/// Height of a single-line command row (`min-height: 2.5rem`).
+const ROW_HEIGHT: f32 = 40.0;
+/// Height of a two-line command row (with description).
+const ROW_HEIGHT_WITH_DESC: f32 = 52.0;
+/// Height of a group title (`padding: .75rem .65rem .35rem`, 12 px text).
+const GROUP_HEADER_HEIGHT: f32 = 34.0;
+/// Bottom padding of the results (`padding: 0 .6rem .6rem`).
+const LIST_PAD_Y: f32 = 9.6;
+/// Field: `margin: .6rem`, input `min-height: 2.75rem`.
+const FIELD_MARGIN: f32 = 9.6;
+const FIELD_HEIGHT: f32 = 44.0;
+/// Footer row (`padding: .6rem .9rem`, 24 px keys) plus its 1 px rule.
+const FOOTER_HEIGHT: f32 = 44.2;
+/// Panel corner radius (`border-radius: 24px`).
+const PANEL_RADIUS: f32 = 24.0;
+/// Rows that rise in when they appear (`rows.slice(0, 12)`).
 const STAGGER_CAP: usize = 12;
-/// Duration of the panel entrance fade/slide (`250 ms`).
-const PANEL_OPEN_DURATION: Duration = motion::duration::FAST;
-/// Vertical travel (px) of the panel on open.
-const PANEL_TRAVEL: f32 = 10.0;
+/// `blurIn(rows, { stagger: 0.025, duration: 0.35 })`.
+const ROWS_IN: Stagger = Stagger::new(
+    Duration::from_millis(350),
+    Duration::from_millis(25),
+    Duration::ZERO,
+);
+/// Backdrop: `fadeBackdrop` in (`TIMING.dialog.backdrop` on the signature curve), 300 ms linear
+/// out.
+const BACKDROP_IN: Duration = Duration::from_millis(500);
+const BACKDROP_OUT: Duration = Duration::from_millis(300);
+/// The pill under the active row (`duration: 0.3, ease: EASE.swatch`).
+const PILL_DURATION: Duration = Duration::from_millis(300);
 
 struct CommandPaletteKeysReady;
 impl Global for CommandPaletteKeysReady {}
@@ -596,79 +622,6 @@ fn scroll_target_for_entry(entries: &[DisplayEntry], ix: usize) -> usize {
 // Internal state & Esc interceptor
 // ---------------------------------------------------------------------------------------------
 
-struct CommandEscWatch {
-    dismiss: Rc<RefCell<Option<CommandDismissFn>>>,
-    panel_focus: Rc<RefCell<Option<FocusHandle>>>,
-    input_focus: Rc<RefCell<Option<FocusHandle>>>,
-    prev_focus: Rc<RefCell<Option<FocusHandle>>>,
-    _sub: Subscription,
-}
-
-impl CommandEscWatch {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let dismiss: Rc<RefCell<Option<CommandDismissFn>>> = Rc::new(RefCell::new(None));
-        let panel_focus: Rc<RefCell<Option<FocusHandle>>> = Rc::new(RefCell::new(None));
-        let input_focus: Rc<RefCell<Option<FocusHandle>>> = Rc::new(RefCell::new(None));
-        let prev_focus: Rc<RefCell<Option<FocusHandle>>> = Rc::new(RefCell::new(None));
-
-        let d = dismiss.clone();
-        let pf = panel_focus.clone();
-        let inf = input_focus.clone();
-        let prev = prev_focus.clone();
-        let sub = cx.intercept_keystrokes(move |ev, window, cx| {
-            if ev.keystroke.key == "escape" && ev.keystroke.modifiers == Modifiers::default() {
-                restore_focus_if_inside(
-                    pf.borrow().as_ref(),
-                    inf.borrow().as_ref(),
-                    &prev,
-                    window,
-                    cx,
-                );
-                if let Some(f) = d.borrow().clone() {
-                    f(window, cx);
-                }
-                cx.stop_propagation();
-            }
-        });
-
-        Self {
-            dismiss,
-            panel_focus,
-            input_focus,
-            prev_focus,
-            _sub: sub,
-        }
-    }
-}
-
-fn is_focus_inside(
-    panel_focus: Option<&FocusHandle>,
-    input_focus: Option<&FocusHandle>,
-    window: &Window,
-    cx: &App,
-) -> bool {
-    let p_in = panel_focus.is_some_and(|h| h.contains_focused(window, cx));
-    let i_in = input_focus.is_some_and(|h| h.contains_focused(window, cx));
-    p_in || i_in
-}
-
-fn restore_focus_if_inside(
-    panel_focus: Option<&FocusHandle>,
-    input_focus: Option<&FocusHandle>,
-    prev_focus: &Rc<RefCell<Option<FocusHandle>>>,
-    window: &mut Window,
-    cx: &App,
-) {
-    let prev = prev_focus.borrow_mut().take();
-    if is_focus_inside(panel_focus, input_focus, window, cx) {
-        if let Some(p) = prev {
-            window.focus(&p);
-        } else {
-            window.blur();
-        }
-    }
-}
-
 struct CommandPaletteState {
     was_open: bool,
     opened_at: Option<Instant>,
@@ -685,6 +638,14 @@ struct CommandPaletteState {
     active_input_focus: Rc<RefCell<Option<FocusHandle>>>,
     _focus_out: Option<Subscription>,
     pill: SlideIndicator,
+    /// Grows out of the opener and folds back into it (`morphOpen` / `morphClose`).
+    morph: Morph,
+    backdrop: Tween<f32>,
+    /// Ids of the rows shown last frame (rows new under the same query rise in).
+    shown_ids: Vec<SharedString>,
+    /// Rows rising in: id -> order among the new rows, and when they started.
+    rising: HashMap<SharedString, usize>,
+    rising_at: Option<Instant>,
 }
 
 impl CommandPaletteState {
@@ -722,9 +683,15 @@ impl CommandPaletteState {
             active_input_focus,
             _focus_out: Some(focus_out),
             pill: SlideIndicator::with_motion(IndicatorMotion::Tween {
-                duration: Duration::from_millis(250),
+                duration: PILL_DURATION,
                 ease: ease::SWATCH,
             }),
+            morph: Morph::new()
+                .with_durations(motion::DIALOG_OPEN_DURATION, motion::DIALOG_CLOSE_DURATION),
+            backdrop: Tween::new(0.0),
+            shown_ids: Vec::new(),
+            rising: HashMap::new(),
+            rising_at: None,
         }
     }
 }
@@ -747,6 +714,9 @@ pub struct CommandPalette {
     empty_label: SharedString,
     opened_at_override: Option<Option<Instant>>,
     max_height: Pixels,
+    origin: Option<Bounds<Pixels>>,
+    origin_color: Option<Rgba>,
+    origin_radius: Option<f32>,
     on_dismiss: Option<CommandDismissFn>,
 }
 
@@ -764,8 +734,30 @@ impl CommandPalette {
             empty_label: SharedString::new_static("Sin resultados"),
             opened_at_override: None,
             max_height: px(DEFAULT_MAX_HEIGHT),
+            origin: None,
+            origin_color: None,
+            origin_radius: None,
             on_dismiss: None,
         }
+    }
+
+    /// The control the panel grows out of and folds back into, in window coordinates (web
+    /// `open(origin)`); `None` scales it in from .92.
+    pub fn origin(mut self, origin: Option<Bounds<Pixels>>) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    /// The opener's fill, handed over to the panel's while it grows.
+    pub fn origin_color(mut self, color: Option<Rgba>) -> Self {
+        self.origin_color = color;
+        self
+    }
+
+    /// The opener's corner radius (default: a pill of its height).
+    pub fn origin_radius(mut self, radius: Option<f32>) -> Self {
+        self.origin_radius = radius;
+        self
     }
 
     /// Whether the palette modal is currently open.
@@ -821,13 +813,13 @@ impl CommandPalette {
         self
     }
 
-    /// Overrides the opening timestamp used by the entrance animation (`None` disables animation).
+    /// Overrides the instant from which rows that appear rise in (`None` disables it).
     pub fn opened_at(mut self, opened_at: Option<Instant>) -> Self {
         self.opened_at_override = Some(opened_at);
         self
     }
 
-    /// Maximum height of the scrollable results area in pixels (default `380 px`).
+    /// Maximum height of the whole panel in pixels (default `448 px`, web `28rem`).
     pub fn max_height(mut self, max_height: Pixels) -> Self {
         self.max_height = max_height.max(px(0.0));
         self
@@ -840,7 +832,57 @@ impl CommandPalette {
     }
 }
 
+/// Colours of the palette: Melonmind's near-black glass in the dark modes, `surface_2` at 92 %
+/// in light mode (`command-search.css`).
+#[derive(Clone, Copy)]
+struct PaletteLook {
+    bg: Rgba,
+    text: Rgba,
+    muted: Rgba,
+    line: Rgba,
+    pill: Rgba,
+    mark: Rgba,
+    mark_bg: Rgba,
+}
+
+fn hex(v: u32, a: f32) -> Rgba {
+    Rgba { a, ..gpui::rgb(v) }
+}
+
+impl PaletteLook {
+    fn of(theme: &Theme) -> Self {
+        let c = theme.colors;
+        match theme.mode {
+            Mode::Light => Self {
+                bg: Rgba {
+                    a: c.surface_2.a * 0.92,
+                    ..c.surface_2
+                },
+                text: c.text,
+                muted: c.muted,
+                line: c.outline_soft,
+                pill: Rgba { a: 0.07, ..c.text },
+                mark: hex(0x8a_5a_00, 1.0),
+                mark_bg: hex(0xf5_d7_6e, 0.16),
+            },
+            Mode::Dark | Mode::Oled => Self {
+                bg: hex(0x0e_0f_11, 0.92),
+                text: hex(0xec_ee_f1, 1.0),
+                muted: hex(0x8b_91_9b, 1.0),
+                line: hex(0xff_ff_ff, 0.07),
+                pill: hex(0xff_ff_ff, 0.08),
+                mark: hex(0xf5_d7_6e, 1.0),
+                mark_bg: hex(0xf5_d7_6e, 0.16),
+            },
+        }
+    }
+}
+
 impl RenderOnce for CommandPalette {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one modal: state sync, field, rows, footer, morph"
+    )]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         crate::ensure_init(cx);
         bind_keys(cx);
@@ -872,9 +914,16 @@ impl RenderOnce for CommandPalette {
             })
         });
 
+        let at = motion::now();
+        let ids: Vec<SharedString> = entries
+            .iter()
+            .filter_map(|e| match e {
+                DisplayEntry::Item { item, .. } => Some(item.id.clone()),
+                DisplayEntry::Header(_) => None,
+            })
+            .collect();
         let currently_focused = window.focused(cx);
         let (
-            state_opened_at,
             highlighted,
             keyboard_nav,
             pending_confirm,
@@ -882,6 +931,10 @@ impl RenderOnce for CommandPalette {
             prev_focus_cell,
             scroll,
             pill,
+            morph,
+            backdrop,
+            rising,
+            rising_at,
         ) = state.update(cx, |s, cx| {
             s.open_flag.set(self.open);
             *s.active_input_focus.borrow_mut() = input_focus.clone();
@@ -896,13 +949,18 @@ impl RenderOnce for CommandPalette {
 
             if self.open && !s.was_open {
                 s.was_open = true;
-                s.opened_at = Some(motion::now());
+                s.opened_at = Some(at);
                 s.last_query = query.to_string();
                 s.highlighted = first_selectable(&entries);
                 s.keyboard_nav = false;
                 s.pending_confirm.set(None);
                 s.pill.select(None);
                 s.scroll.set_offset(point(px(0.0), px(0.0)));
+                s.morph.open_at(at);
+                s.backdrop.to_at(1.0, BACKDROP_IN, ease::SIGNATURE, at);
+                s.rising.clear();
+                s.rising_at = None;
+                s.shown_ids.clone_from(&ids);
 
                 let is_inside = currently_focused.as_ref().is_some_and(|h| {
                     h == &s.focus
@@ -917,34 +975,58 @@ impl RenderOnce for CommandPalette {
             } else if !self.open && s.was_open {
                 s.was_open = false;
                 s.opened_at = None;
-                s.highlighted = None;
                 s.keyboard_nav = false;
                 s.pending_confirm.set(None);
-                s.pill.select(None);
+                s.morph.close_at(at);
+                s.backdrop
+                    .to_at(0.0, BACKDROP_OUT, motion::Ease::Linear(LINEAR), at);
                 restore_focus_if_inside(
-                    Some(&s.focus),
-                    input_focus.as_ref(),
+                    &[Some(&s.focus), input_focus.as_ref()],
                     &s.prev_focus,
                     window,
                     cx,
                 );
             } else if self.open {
                 if query.as_ref() != s.last_query {
+                    // A new query starts again at the top, without an entrance.
                     s.last_query = query.to_string();
                     s.highlighted = first_selectable(&entries);
                     s.pending_confirm.set(None);
                     s.pill.select(None);
                     s.scroll.set_offset(point(px(0.0), px(0.0)));
-                } else if !s
-                    .highlighted
-                    .is_some_and(|ix| entries.get(ix).is_some_and(DisplayEntry::is_selectable))
-                {
-                    s.highlighted = first_selectable(&entries);
+                    s.rising.clear();
+                    s.rising_at = None;
+                } else {
+                    // Same query, other items (`setItems`): the active row stays by id and only
+                    // the rows that are new rise in.
+                    let fresh: Vec<&SharedString> =
+                        ids.iter().filter(|id| !s.shown_ids.contains(id)).collect();
+                    if !fresh.is_empty() && !s.shown_ids.is_empty() {
+                        s.rising = fresh
+                            .into_iter()
+                            .take(STAGGER_CAP)
+                            .enumerate()
+                            .map(|(order, id)| (id.clone(), order))
+                            .collect();
+                        s.rising_at = Some(at);
+                    }
+                    if !s
+                        .highlighted
+                        .is_some_and(|ix| entries.get(ix).is_some_and(DisplayEntry::is_selectable))
+                    {
+                        s.highlighted = first_selectable(&entries);
+                    }
                 }
+                s.shown_ids.clone_from(&ids);
+            }
+            if s.rising_at
+                .is_some_and(|t| ROWS_IN.is_done(at.saturating_duration_since(t), s.rising.len()))
+            {
+                s.rising.clear();
+                s.rising_at = None;
             }
 
             (
-                s.opened_at,
                 s.highlighted,
                 s.keyboard_nav,
                 s.pending_confirm.clone(),
@@ -952,63 +1034,52 @@ impl RenderOnce for CommandPalette {
                 s.prev_focus.clone(),
                 s.scroll.clone(),
                 s.pill.clone(),
+                s.morph,
+                s.backdrop,
+                s.rising.clone(),
+                s.rising_at,
             )
         });
 
+        let open = self.open;
+        let visible = open || morph.is_visible_at(at) || backdrop.is_running_at(at);
         #[cfg(test)]
-        crate::render_log::note(&base_id.to_string(), self.open);
-        if !self.open {
+        crate::render_log::note(&base_id.to_string(), visible);
+        if !visible {
             return div().into_any_element();
         }
+        // `opened_at(None)` turns the rising rows off.
+        let rising_at = match self.opened_at_override {
+            Some(None) => None,
+            _ => rising_at,
+        };
 
         // Window-level Esc interceptor while open.
-        let esc_id = ElementId::NamedChild(Box::new(base_id.clone()), "esc".into());
-        let watch = window.use_keyed_state(esc_id, cx, |_, cx| CommandEscWatch::new(cx));
-        let dismiss_esc = self.on_dismiss.clone();
-        let pf_esc = panel_focus.clone();
-        let inf_esc = input_focus.clone();
-        let prev_esc = prev_focus_cell.borrow().clone();
-        watch.update(cx, |w, _| {
-            *w.dismiss.borrow_mut() = dismiss_esc;
-            *w.panel_focus.borrow_mut() = Some(pf_esc);
-            *w.input_focus.borrow_mut() = inf_esc;
-            *w.prev_focus.borrow_mut() = prev_esc;
-        });
+        if open {
+            let dismiss = self.on_dismiss.clone();
+            let pf = panel_focus.clone();
+            let inf = input_focus.clone();
+            let prev = prev_focus_cell.clone();
+            let on_escape: EscFn = Rc::new(move |window, cx| {
+                restore_focus_if_inside(&[Some(&pf), inf.as_ref()], &prev, window, cx);
+                if let Some(f) = &dismiss {
+                    f(window, cx);
+                }
+            });
+            watch_escape(
+                ElementId::NamedChild(Box::new(base_id.clone()), "esc".into()),
+                Some(on_escape),
+                window,
+                cx,
+            );
+        }
 
         let theme = self.theme;
-        let c = theme.colors;
+        let look = PaletteLook::of(&theme);
         let ty = theme.typography;
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width);
         let vp_h = f32::from(vp.height);
-
-        let opened_at = match self.opened_at_override {
-            Some(ov) => ov,
-            None => state_opened_at,
-        };
-        let elapsed = opened_at.map(|t| motion::now().saturating_duration_since(t));
-        let panel_p = match elapsed {
-            Some(el) if !reduced_motion() && el < PANEL_OPEN_DURATION => {
-                let raw = (el.as_secs_f32() / PANEL_OPEN_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-                ease::POP.solve(raw)
-            }
-            _ => 1.0,
-        };
-        let scrim_alpha = c.scrim.a * panel_p.clamp(0.0, 1.0);
-        let panel_opacity = panel_p.clamp(0.0, 1.0);
-        let panel_dy = -PANEL_TRAVEL * (1.0 - panel_p);
-
-        let cmd_count = entries
-            .iter()
-            .filter(|e| matches!(e, DisplayEntry::Item { .. }))
-            .count();
-        let animated_rows = cmd_count.min(STAGGER_CAP);
-        let total_anim = if animated_rows > 0 {
-            Stagger::MENU.total(animated_rows).max(PANEL_OPEN_DURATION)
-        } else {
-            PANEL_OPEN_DURATION
-        };
-        let anim_running = !reduced_motion() && elapsed.is_some_and(|el| el < total_anim);
 
         // Shared callbacks for navigation, execution, and dismissal.
         let move_highlight = {
@@ -1052,7 +1123,7 @@ impl RenderOnce for CommandPalette {
                     cb(window, cx);
                 }
                 if window.focused(cx) == before_focus {
-                    restore_focus_if_inside(Some(&pf), inf.as_ref(), &prev, window, cx);
+                    restore_focus_if_inside(&[Some(&pf), inf.as_ref()], &prev, window, cx);
                 } else {
                     *prev.borrow_mut() = None;
                 }
@@ -1068,53 +1139,34 @@ impl RenderOnce for CommandPalette {
             let inf = input_focus.clone();
             let prev = prev_focus_cell;
             Rc::new(move |window, cx| {
-                restore_focus_if_inside(Some(&pf), inf.as_ref(), &prev, window, cx);
+                restore_focus_if_inside(&[Some(&pf), inf.as_ref()], &prev, window, cx);
                 if let Some(d) = &on_dismiss {
                     d(window, cx);
                 }
             })
         };
 
-        // Geometry: centered horizontally in the upper third of the viewport.
+        // Geometry: centred, 12 % of the window from the top (`margin: 12vh auto auto`).
         let panel_w = PANEL_MAX_WIDTH.min((vp_w - VIEWPORT_MARGIN).max(0.0));
-        let top_y = (vp_h * 0.14).clamp(16.0, 120.0);
-        let header_h = 48.0_f32;
-        let max_body_h = (vp_h - top_y - 16.0 - header_h - 8.0).max(72.0);
-        let max_list_h = f32::from(self.max_height).min(max_body_h);
-
-        // Search header: Icon::Search + TextField (or static query/placeholder) + "Esc" chip.
-        let esc_chip = div()
-            .id(ElementId::NamedChild(
-                Box::new(base_id.clone()),
-                "esc-chip".into(),
-            ))
-            .flex_none()
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(Radius::XS))
-            .bg(c.surface_3)
-            .border_1()
-            .border_color(c.outline_soft)
-            .font_family(ty.mono_family)
-            .text_size(px(11.0))
-            .line_height(px(16.0))
-            .text_color(c.muted)
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click({
-                let dismiss = dismiss_now.clone();
-                move |_, window, cx| dismiss(window, cx)
-            })
-            .child("Esc");
+        let top_y = (vp_h * 0.12).round();
+        let max_panel_h = f32::from(self.max_height)
+            .min((vp_h - VIEWPORT_V_MARGIN).max(0.0))
+            .min((vp_h - top_y - 8.0).max(0.0));
+        let field_h = FIELD_HEIGHT + FIELD_MARGIN * 2.0;
+        let max_list_h = (max_panel_h - field_h - FOOTER_HEIGHT).max(72.0);
 
         let input_slot: AnyElement = match self.input {
-            Some(tf) => div().flex_1().min_w_0().child(tf).into_any_element(),
+            Some(tf) => div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(16.0))
+                .child(tf)
+                .into_any_element(),
             None => {
                 let (text, color) = if query.is_empty() {
-                    (self.placeholder, c.muted)
+                    (self.placeholder, look.muted)
                 } else {
-                    (query, c.text)
+                    (query, look.text)
                 };
                 div()
                     .flex_1()
@@ -1123,70 +1175,80 @@ impl RenderOnce for CommandPalette {
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .font_family(ty.ui_family)
-                    .text_size(px(ty.ui_size_md))
-                    .line_height(px(20.0))
+                    .text_size(px(16.0))
+                    .line_height(px(22.0))
                     .text_color(color)
                     .child(text)
                     .into_any_element()
             }
         };
 
-        let header = div()
+        // The field: a 14 px-rounded well with a hairline ring.
+        let field = div()
             .flex_none()
-            .w_full()
-            .h(px(header_h))
-            .px(px(14.0))
+            .m(px(FIELD_MARGIN))
+            .h(px(FIELD_HEIGHT))
+            .px(px(13.6))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .border_b_1()
-            .border_color(c.outline_soft)
+            .gap(px(9.6))
+            .rounded(px(14.0))
+            .bg(Rgba {
+                a: 0.05,
+                ..look.text
+            })
+            .border_1()
+            .border_color(look.line)
             .child(
                 div()
-                    .size(px(16.0))
+                    .size(px(18.0))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(Icon::Search, 16.0, c.muted)),
+                    .child(icon(Icon::Search, 16.0, look.muted)),
             )
-            .child(input_slot)
-            .child(esc_chip);
+            .child(input_slot);
 
-        // Results area (ScrollArea with fade_edges) or EmptyState.
         let any_icon = entries
             .iter()
             .any(|e| matches!(e, DisplayEntry::Item { item, .. } if item.icon.is_some()));
         let hl_style = HighlightStyle {
-            color: Some(c.accent.into()),
-            font_weight: Some(FontWeight::SEMIBOLD),
+            color: Some(look.mark.into()),
+            background_color: Some(look.mark_bg.into()),
             ..Default::default()
         };
         let ring_color = theme.focus_ring();
         let has_input = input_focus.is_some();
+        let rows_running = rising_at
+            .is_some_and(|t| !ROWS_IN.is_done(at.saturating_duration_since(t), rising.len()));
 
-        let body: AnyElement = if entries.is_empty() {
-            let empty_box = div().w_full().px(px(8.0)).py(px(8.0)).child(
-                EmptyState::new(&theme, self.empty_label)
-                    .icon(Icon::Search)
-                    .padding_y(24.0),
-            );
-            layout_probe::mark(
-                empty_box,
-                BoxKind::Widget,
-                format!("{base_id}-empty"),
-                false,
+        let (body, list_h): (AnyElement, f32) = if entries.is_empty() {
+            let empty_box = div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(32.0))
+                .flex()
+                .justify_center()
+                .text_color(look.muted)
+                .text_size(px(ty.ui_size_md))
+                .whitespace_nowrap()
+                .child(self.empty_label);
+            (
+                layout_probe::mark(
+                    empty_box,
+                    BoxKind::Widget,
+                    format!("{base_id}-empty"),
+                    false,
+                )
+                .into_any_element(),
+                86.0,
             )
-            .into_any_element()
         } else {
-            let content_h: f32 =
-                entries.iter().map(DisplayEntry::height).sum::<f32>() + LIST_PAD_Y * 2.0;
+            let content_h: f32 = entries.iter().map(DisplayEntry::height).sum::<f32>() + LIST_PAD_Y;
             let list_h = content_h.min(max_list_h);
-            let cmd_count = entries
-                .iter()
-                .filter(|e| matches!(e, DisplayEntry::Item { .. }))
-                .count();
+            let cmd_count = ids.len();
             let selected_cmd_row_ix = highlighted.and_then(|sel_ix| match entries.get(sel_ix) {
                 Some(DisplayEntry::Item {
                     item, cmd_row_ix, ..
@@ -1200,19 +1262,23 @@ impl RenderOnce for CommandPalette {
             for (ix, entry) in entries.iter().enumerate() {
                 match entry {
                     DisplayEntry::Header(title) => {
-                        let header_el = div()
-                            .w_full()
-                            .h(px(GROUP_HEADER_HEIGHT))
-                            .flex_none()
-                            .px(px(10.0))
-                            .pt(px(6.0))
-                            .pb(px(2.0))
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(SectionLabel::new(&theme, title.clone()));
-                        children.push(header_el.into_any_element());
+                        children.push(
+                            div()
+                                .w_full()
+                                .h(px(GROUP_HEADER_HEIGHT))
+                                .flex_none()
+                                .px(px(10.4))
+                                .pt(px(12.0))
+                                .pb(px(5.6))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(look.muted)
+                                .child(title.clone())
+                                .into_any_element(),
+                        );
                     }
                     DisplayEntry::Item {
                         item,
@@ -1222,37 +1288,12 @@ impl RenderOnce for CommandPalette {
                         let enabled = !item.disabled;
                         let is_selected = enabled && highlighted == Some(ix);
                         let show_ring = is_selected && keyboard_nav && !has_input;
-
-                        let base_bg = if is_selected {
-                            theme.selected_fill()
-                        } else {
-                            c.surface_2
+                        let fg = look.text;
+                        let icon_fg = if is_selected { look.text } else { look.muted };
+                        let press_bg = Rgba {
+                            a: 0.12,
+                            ..look.text
                         };
-                        let fg = if is_selected {
-                            theme.on_selected()
-                        } else {
-                            c.text
-                        };
-                        let icon_fg = if is_selected {
-                            theme.on_selected()
-                        } else {
-                            c.muted
-                        };
-                        let desc_fg = if is_selected {
-                            Rgba {
-                                a: 0.82,
-                                ..theme.on_selected()
-                            }
-                        } else {
-                            c.muted
-                        };
-                        let shortcut_fg = if is_selected {
-                            theme.on_selected()
-                        } else {
-                            c.muted
-                        };
-                        let hover_bg = state_layer(fg, base_bg, Interaction::Hover);
-                        let press_bg = state_layer(fg, base_bg, Interaction::Press);
 
                         let row_id =
                             ElementId::NamedChild(Box::new(base_id.clone()), item.id.clone());
@@ -1295,9 +1336,9 @@ impl RenderOnce for CommandPalette {
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
-                                        .text_size(px(ty.ui_size_xs))
+                                        .text_size(px(12.0))
                                         .line_height(px(16.0))
-                                        .text_color(desc_fg)
+                                        .text_color(look.muted)
                                         .child(desc.clone()),
                                 )
                                 .into_any_element()
@@ -1318,22 +1359,21 @@ impl RenderOnce for CommandPalette {
                             .w_full()
                             .h(px(row_h))
                             .flex_none()
-                            .px(px(10.0))
+                            .px(px(10.4))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.0))
-                            .rounded(px(Radius::SM))
+                            .gap(px(9.6))
+                            .rounded(px(12.0))
                             .font_family(ty.ui_family)
-                            .text_size(px(ty.ui_size_md))
+                            .text_size(px(15.0))
                             .text_color(fg)
                             .when(!enabled, |d| d.opacity(DISABLED_OPACITY))
                             .child(pill.item(*cmd_row_ix))
-                            .when(enabled, |d| {
+                            .when(enabled && open, |d| {
                                 let state_hover = state.clone();
                                 let exec = execute_index.clone();
                                 d.cursor_pointer()
-                                    .when(!is_selected, |d| d.hover(move |s| s.bg(hover_bg)))
                                     .active(move |s| s.bg(press_bg))
                                     .on_hover(move |hovered, _, cx| {
                                         if *hovered {
@@ -1352,6 +1392,7 @@ impl RenderOnce for CommandPalette {
                                     .on_click(move |_, window, cx| exec(ix, window, cx))
                             })
                             .when(any_icon, |d| {
+                                // The active row's glyph steps 2 px right (`translate: 2px 0`).
                                 let icon_shift = if is_selected && !reduced_motion() {
                                     2.0
                                 } else {
@@ -1377,10 +1418,9 @@ impl RenderOnce for CommandPalette {
                                     div()
                                         .flex_none()
                                         .whitespace_nowrap()
-                                        .font_family(ty.mono_family)
-                                        .text_size(px(ty.ui_size_xs))
+                                        .text_size(px(12.0))
                                         .line_height(px(16.0))
-                                        .text_color(shortcut_fg)
+                                        .text_color(look.muted)
                                         .child(sc),
                                 )
                             });
@@ -1392,7 +1432,7 @@ impl RenderOnce for CommandPalette {
                                     move |bounds, (), window, _| {
                                         window.paint_quad(quad(
                                             bounds,
-                                            Corners::all(px(Radius::SM)),
+                                            Corners::all(px(12.0)),
                                             transparent_black(),
                                             Edges::all(px(2.0)),
                                             ring_color,
@@ -1407,78 +1447,140 @@ impl RenderOnce for CommandPalette {
                             );
                         }
 
-                        let animated_row: AnyElement =
-                            if *cmd_row_ix < STAGGER_CAP && elapsed.is_some() {
-                                motion::enter_with(
-                                    row,
-                                    Enter::Rise,
-                                    None,
-                                    *cmd_row_ix,
-                                    Stagger::MENU,
-                                    opened_at,
-                                )
-                                .w_full()
-                                .flex_none()
-                                .into_any_element()
-                            } else {
-                                row.into_any_element()
-                            };
+                        let rise = rising.get(&item.id).copied();
+                        let animated_row: AnyElement = match (rise, rising_at) {
+                            (Some(order), Some(t)) => {
+                                motion::enter_with(row, Enter::Rise, None, order, ROWS_IN, Some(t))
+                                    .w_full()
+                                    .flex_none()
+                                    .into_any_element()
+                            }
+                            _ => row.into_any_element(),
+                        };
                         children.push(animated_row);
                     }
                 }
             }
 
             let scroll_id = ElementId::NamedChild(Box::new(base_id.clone()), "scroll".into());
-            ScrollArea::new(scroll_id, &theme)
-                .track_scroll(scroll)
-                .fade_edges(true)
-                .fade_color(c.surface_2)
-                .w_full()
-                .h(px(list_h))
-                .px(px(6.0))
-                .py(px(LIST_PAD_Y))
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(pill.layer(theme.selected_fill(), px(Radius::SM)))
-                        .children(children),
-                )
-                .into_any_element()
+            (
+                ScrollArea::new(scroll_id, &theme)
+                    .track_scroll(scroll)
+                    .fade_edges(true)
+                    .fade_color(look.bg)
+                    .w_full()
+                    .h(px(list_h))
+                    .px(px(9.6))
+                    .pb(px(LIST_PAD_Y))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(pill.layer(look.pill, px(12.0)))
+                            .children(children),
+                    )
+                    .into_any_element(),
+                list_h,
+            )
         };
 
-        let panel_sel = base_id.to_string();
-        let left_x = ((vp_w - panel_w) * 0.5).max(0.0);
+        // Footer with the keys (`↑ ↓ Navegar ↵ Seleccionar`).
+        let kbd = |glyph: &'static str| {
+            div()
+                .flex_none()
+                .min_w(px(24.0))
+                .h(px(24.0))
+                .px(px(4.8))
+                .rounded(px(6.0))
+                .bg(Rgba {
+                    a: 0.07,
+                    ..look.text
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(look.text)
+                .text_size(px(12.0))
+                .child(glyph)
+        };
+        let footer = div()
+            .flex_none()
+            .h(px(FOOTER_HEIGHT))
+            .px(px(14.4))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.4))
+            .border_t_1()
+            .border_color(look.line)
+            .text_size(px(12.0))
+            .text_color(look.muted)
+            .whitespace_nowrap()
+            .child(kbd("↑"))
+            .child(kbd("↓"))
+            .child(div().mr(px(9.6)).child("Navegar"))
+            .child(kbd("↵"))
+            .child(div().child("Seleccionar"));
+
+        let panel_h = field_h + list_h + FOOTER_HEIGHT;
+        let left_x = ((vp_w - panel_w) * 0.5).max(0.0).round();
+        let final_bounds =
+            Bounds::new(point(px(left_x), px(top_y)), size(px(panel_w), px(panel_h)));
+        let frame = morph.surface_tick(window, self.origin, final_bounds);
+        let (rect, progress, face_opacity, surface_opacity, content_opacity) = match frame {
+            Some(f) => (
+                f.rect,
+                f.progress,
+                f.face_opacity,
+                f.surface_opacity,
+                f.content_opacity,
+            ),
+            None => (final_bounds, 1.0, 0.0, 1.0, 1.0),
+        };
+        let rect = Bounds::new(
+            point(rect.origin.x.round(), rect.origin.y.round()),
+            size(rect.size.width.round(), rect.size.height.round()),
+        );
+        let radii = morph_radii(
+            self.origin,
+            self.origin_radius,
+            PANEL_RADIUS,
+            progress,
+            rect.size,
+        );
+        let inner_origin = content_origin(self.origin, final_bounds, rect, progress);
+        let surface_bg = Rgba {
+            a: look.bg.a * surface_opacity,
+            ..look.bg
+        };
 
         let trap_target_next = input_focus.clone().unwrap_or_else(|| panel_focus.clone());
         let trap_target_prev = trap_target_next.clone();
         let trap_tf_next = trap_target_next.clone();
         let trap_tf_prev = trap_target_next.clone();
+        let panel_sel = base_id.to_string();
 
-        let mut panel = div()
+        // The content, at its final size, placed inside the travelling shape.
+        let content = div()
             .id(base_id.clone())
             .debug_selector(move || panel_sel)
             .absolute()
-            .top(px(top_y + panel_dy))
-            .left(px(left_x))
+            .left(inner_origin.x - rect.origin.x)
+            .top(inner_origin.y - rect.origin.y)
             .w(px(panel_w))
-            .bg(c.surface_2)
-            .rounded(px(Radius::MD))
-            .border_1()
-            .border_color(c.outline_soft)
-            .shadow(elevation::shadow(&theme))
-            .opacity(panel_opacity)
-            .overflow_hidden()
+            .h(px(panel_h))
+            .opacity(content_opacity)
             .flex()
             .flex_col()
             .font_family(ty.ui_family)
-            .text_color(c.text)
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .text_color(look.text)
             .key_context(CONTEXT)
             .track_focus(&panel_focus)
+            .when(open, |d| {
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             // Keep focus trapped inside the palette while open.
             .capture_action(move |_: &FocusNext, window, cx| {
                 window.focus(&trap_target_next);
@@ -1582,38 +1684,65 @@ impl RenderOnce for CommandPalette {
                 let dismiss = dismiss_now.clone();
                 move |_: &CommandCancel, window, cx| dismiss(window, cx)
             })
-            .child(header)
-            .child(body);
+            .child(field)
+            .child(body)
+            .child(footer);
 
-        if anim_running {
-            panel = panel.child(
+        let mut shape = div()
+            .absolute()
+            .left(rect.origin.x)
+            .top(rect.origin.y)
+            .w(rect.size.width)
+            .h(rect.size.height)
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_br(radii.bottom_right)
+            .rounded_bl(radii.bottom_left)
+            .bg(surface_bg)
+            .shadow(shadow::COMMAND.layers((progress * surface_opacity).clamp(0.0, 1.0)))
+            .overflow_hidden()
+            .occlude()
+            .child(content)
+            .when_some(
+                self.origin_color.filter(|_| face_opacity > 0.001),
+                |d, fc| {
+                    d.child(div().absolute().inset_0().bg(Rgba {
+                        a: fc.a * face_opacity * surface_opacity,
+                        ..fc
+                    }))
+                },
+            );
+        if rows_running {
+            shape = shape.child(
                 canvas(
                     |_, _, _| (),
                     |_, (), window, _| motion::request_frame(window),
                 )
                 .absolute()
-                .w(px(0.0))
-                .h(px(0.0)),
+                .size_0(),
             );
         }
+        let marked_panel = layout_probe::mark(shape, BoxKind::Region, base_id.to_string(), false);
 
-        let marked_panel = layout_probe::mark(panel, BoxKind::Region, base_id.to_string(), false);
-
+        // `::backdrop`: the scrim at 28 %.
+        let scrim_alpha = 0.28 * backdrop.tick(window).clamp(0.0, 1.0);
         let backdrop_id = ElementId::NamedChild(Box::new(base_id), "backdrop".into());
         let backdrop_sel = backdrop_id.to_string();
-        let backdrop = div()
+        let backdrop_el = div()
             .id(backdrop_id)
             .debug_selector(move || backdrop_sel)
             .absolute()
             .inset_0()
             .bg(Rgba {
                 a: scrim_alpha,
-                ..c.scrim
+                ..theme.colors.scrim
             })
-            .occlude()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                dismiss_now(window, cx);
-                cx.stop_propagation();
+            .when(open, |d| {
+                d.occlude()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        dismiss_now(window, cx);
+                        cx.stop_propagation();
+                    })
             });
 
         let overlay = div()
@@ -1622,7 +1751,7 @@ impl RenderOnce for CommandPalette {
             .left_0()
             .w(vp.width)
             .h(vp.height)
-            .child(backdrop)
+            .child(backdrop_el)
             .child(marked_panel);
 
         deferred(
@@ -1635,6 +1764,9 @@ impl RenderOnce for CommandPalette {
         .into_any_element()
     }
 }
+
+/// Linear progress (the backdrop's 300 ms fade out).
+const LINEAR: motion::LinearEase = motion::LinearEase::new(&[(0.0, 0.0), (1.0, 1.0)]);
 
 // ---------------------------------------------------------------------------------------------
 // Tests
@@ -1850,6 +1982,10 @@ mod tests {
         );
         assert!(!view.read_with(vcx, |v, _| v.open));
         assert!(testing::is_focused(vcx, &trigger_focus));
+        // The panel folds back into its trigger before it unmounts (web `morphClose`).
+        assert!(crate::render_log::visible("cmd-pal"), "still folding");
+        settle(vcx);
+        assert!(!crate::render_log::visible("cmd-pal"), "gone once folded");
         assert_idle(vcx);
 
         // Re-open, navigate Home/Up (wraps to "terminal"), then Esc -> no execution, focus restored.
@@ -1863,6 +1999,7 @@ mod tests {
             vec!["terminal"]
         );
         assert!(testing::is_focused(vcx, &trigger_focus));
+        settle(vcx);
         assert_idle(vcx);
     }
 
@@ -2038,6 +2175,7 @@ mod tests {
 
         assert_eq!(*hits.borrow(), vec![15]);
         assert!(!open_flag.get());
+        settle(vcx);
         assert_idle(vcx);
     }
 

@@ -96,10 +96,13 @@ mod meter;
 pub mod motion;
 pub mod notification_bell;
 pub mod number_stepper;
+mod overlay;
 pub mod pagination;
+mod paint;
 mod pill;
 mod popover;
 pub mod positioner;
+mod press_wiring;
 pub mod progress;
 pub mod radial_meter;
 pub mod resizable;
@@ -166,7 +169,9 @@ pub use activity_feed::{
     ACTIVITY_LIVE_HIGHLIGHT_DURATION, ActivityFeed, ActivityItem, activity_live_highlight_at,
     actor_avatar_color, actor_avatar_ink, actor_initials, group_activities_by_day,
 };
-pub use animated_check::{ANIMATED_CHECK_DURATION, AnimatedCheck, animated_check_done_at};
+pub use animated_check::{
+    ANIMATED_CHECK_DELAY, ANIMATED_CHECK_DURATION, AnimatedCheck, animated_check_done_at,
+};
 pub use async_state::{ASYNC_TRANSITION_DURATION, AsyncPhase, AsyncState, async_transition_at};
 pub use breadcrumb::{Breadcrumb, BreadcrumbItem, BreadcrumbSlot, collapse_breadcrumb_indices};
 pub use button::{Button, ButtonKind, ButtonSize, ButtonVariant, GhostButton, IconButton};
@@ -208,10 +213,9 @@ pub use fade_in::{FadeIn, fade_in_done_at};
 pub use field::Field;
 pub use file_explorer::{
     FileChange, FileEntry, FileExplorer, FileFamily, FileSortDir, FileSortKey, FileViewMode,
-    create_folder_in, delete_entries_in, delete_shrink_at, entry_highlight_at, file_dirs_to_tree,
-    file_entries_to_tree, file_extension, file_family, folder_leaving_at, folder_transition_at,
-    is_file_name_taken, item_press_at, move_entries_to, rename_entry_in, sort_file_entries,
-    unique_file_name, view_switch_item_at,
+    create_folder_in, delete_entries_in, file_dirs_to_tree, file_entries_to_tree, file_extension,
+    file_family, is_file_name_taken, move_entries_to, rename_entry_in, sort_file_entries,
+    unique_file_name,
 };
 pub use focus::{FocusNext, FocusPrev, InputModality, debug_force_focus_ring, input_modality};
 pub use heatmap::{Heatmap, HeatmapDay, HeatmapPalette, heatmap_level, heatmap_level_color};
@@ -246,7 +250,7 @@ pub use positioner::{
     effective_viewport, resolve_position, resolve_side, side_origin,
 };
 pub use progress::{
-    PROGRESS_INDETERMINATE_PERIOD_MS, PROGRESS_VALUE_DURATION, Progress, ProgressKind,
+    PROGRESS_SLIDE_PERIOD, PROGRESS_SPIN_PERIOD, PROGRESS_VALUE_DURATION, Progress, ProgressKind,
     ProgressTone, progress_indeterminate_bar_at, progress_indeterminate_ring_at,
 };
 pub use radial_meter::{
@@ -274,7 +278,8 @@ pub use sidebar_toggle::{
     burger_bars_at, crossfade_at,
 };
 pub use skeleton::{
-    SKELETON_SHIMMER_PERIOD_MS, Skeleton, SkeletonAnimation, SkeletonKind, skeleton_shimmer_at,
+    SKELETON_PERIOD, Skeleton, SkeletonAnimation, SkeletonKind, skeleton_pulse_at,
+    skeleton_shimmer_at,
 };
 pub use slider::{RangeSlider, Slider};
 pub use sparkline::{
@@ -284,8 +289,8 @@ pub use split_view::SplitView;
 pub use stat_card::{StatCard, TrendDirection};
 pub use status::{STATUS_PULSE_PERIOD_MS, StatusDot, StatusPill, StatusTone, status_pulse_at};
 pub use steps::{
-    STEP_TRANSITION_DURATION, StepDirection, StepIndicator, StepItem, StepLayout, StepState, Steps,
-    step_connector_progress_at, step_slide_offset_at,
+    STEP_CHANGE_DURATION, STEP_TRANSITION_DURATION, StepDirection, StepIndicator, StepItem,
+    StepLayout, StepState, Steps, step_connector_progress_at, step_flow_pose_at,
 };
 pub use surface::{Card, CardTone, SectionLabel, glass_hover, glass_selected, glass_tint};
 pub use swatch::{SwatchRow, contrast};

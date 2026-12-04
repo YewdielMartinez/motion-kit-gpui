@@ -1,8 +1,11 @@
 //! command-palette page.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, HighlightStyle, SharedString, StyledText, Window, div,
-    prelude::*, px,
+    AnyElement, Bounds, Context, Entity, FontWeight, HighlightStyle, Pixels, SharedString,
+    StyledText, Window, canvas, div, prelude::*, px,
 };
 use mk_theme::Theme;
 use mk_ui::command_palette::{CommandGroup, CommandItem, CommandPalette, fuzzy_match};
@@ -17,6 +20,8 @@ pub struct CommandPalettePageState {
     input: Option<Entity<TextField>>,
     input_theme: Option<Theme>,
     last_command: Option<SharedString>,
+    /// Where the open button was painted: the palette grows out of it.
+    origin: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 fn ensure_input(
@@ -128,10 +133,10 @@ pub fn render(
     let this = &p.this;
     let placeholder = p.tr("Buscar comando…", "Search command…");
 
-    let (is_open, tf, last_command) = {
+    let (is_open, tf, last_command, origin) = {
         let st = g.state::<CommandPalettePageState>();
         let tf = ensure_input(st, *t, placeholder, cx);
-        (st.open, tf, st.last_command.clone())
+        (st.open, tf, st.last_command.clone(), st.origin.clone())
     };
 
     let pick = |label: &'static str| {
@@ -172,6 +177,8 @@ pub fn render(
 
     let palette = CommandPalette::new("gallery-command-palette", t)
         .open(is_open)
+        .origin(origin.get())
+        .origin_color(Some(t.colors.accent_strong))
         .input(tf)
         .empty_label(p.tr("Sin resultados", "No results"))
         .on_dismiss({
@@ -249,7 +256,16 @@ pub fn render(
         .child(
             p.row(16.0)
                 .items_center()
-                .child(open_btn)
+                .child({
+                    let track = origin;
+                    div().relative().child(open_btn).child(
+                        canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
+                })
                 .child(p.caption(status_note)),
         )
         .child(palette);
@@ -289,12 +305,12 @@ pub fn render(
         .line_height(px(20.0))
         .text_color(c.muted)
         .child(p.tr(
-            "• Web usa <dialog>, backdrop-filter: blur(24px) y morph desde el botón; GPUI usa scrim + surface_2 con elevation::shadow y entrada POP (250 ms) más filas escalonadas con Enter::Rise + Stagger::MENU (hasta 12 filas).",
-            "• Web uses <dialog>, backdrop-filter: blur(24px) and button morph; GPUI uses scrim + surface_2 with elevation::shadow and a 250 ms POP entrance plus Enter::Rise + Stagger::MENU rows (up to 12 rows).",
+            "• Como en el web, el panel crece desde el botón que lo abre (0,7 s) y se pliega de vuelta al cerrar (0,5 s); las filas crecen con el panel y solo las filas nuevas suben (350 ms, 25 ms entre filas). Cristal casi negro en oscuro, surface_2 al 92 % en claro; GPUI no tiene backdrop-filter.",
+            "• As on the web, the panel grows out of the button that opens it (0.7 s) and folds back on close (0.5 s); rows grow with the panel and only new rows rise in (350 ms, 25 ms apart). Near-black glass in dark, surface_2 at 92 % in light; GPUI has no backdrop-filter.",
         ))
         .child(p.tr(
-            "• Las coincidencias de fuzzy_match se resaltan con StyledText en c.accent (SemiBold) y la fila activa usa theme.selected_fill() + theme.on_selected().",
-            "• fuzzy_match hits highlight via StyledText in c.accent (SemiBold) and the active row uses theme.selected_fill() + theme.on_selected().",
+            "• Las letras que coinciden se marcan en ámbar (<mark> del web) y una píldora se desliza bajo la fila activa (300 ms, swatch).",
+            "• Matched letters are marked in amber (the web's <mark>) and a pill glides under the active row (300 ms, swatch).",
         ));
 
     p.section_page(

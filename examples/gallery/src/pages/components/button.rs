@@ -123,8 +123,8 @@ pub fn render(
         );
     p.section_page(
         p.tr(
-            "Botón en seis pesos más la variante roll, en tres tamaños (28 / 32 / 40 px) con capa de estado Material y press_squash al pulsar. Cada botón es una parada de Tab con anillo de foco solo para teclado.",
-            "Button in six weights plus the roll variant, in three sizes (28 / 32 / 40 px) with Material state layers and press_squash on press. Every button is a Tab stop with a keyboard-only focus ring.",
+            "Botón en seis pesos más la variante roll, en tres tamaños (28 / 32 / 40 px) con capa de estado Material, escala 0.97 mientras se mantiene y press_squash al pulsar con el puntero. Primary es accent / on_accent como en el web. Cada botón es una parada de Tab con anillo de foco solo para teclado.",
+            "Button in six weights plus the roll variant, in three sizes (28 / 32 / 40 px) with Material state layers, a 0.97 hold scale and press_squash on pointer presses. Primary is accent / on_accent like the web. Every button is a Tab stop with a keyboard-only focus ring.",
         ),
         vec![
             p.example(p.tr("Variantes", "Variants"), None, variants, Some("button-variants")),

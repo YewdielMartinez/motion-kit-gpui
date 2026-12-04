@@ -224,8 +224,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Árbol virtualizado sobre VirtualList con píldora deslizante de selección (300 ms), entrada escalonada de ramas (25 ms por fila), resaltado de coincidencias de búsqueda, casillas de tres estados (desmarcado/parcial/marcado) y teclado completo (flechas, Inicio/Fin, Enter/Espacio). Paridad: filas de 28 px en escritorio frente a 36 px táctiles en el kit web.",
-            "Virtualized tree built on VirtualList with a sliding selection pill (300 ms), staggered branch entrance (25 ms per row), search match highlighting, 3-state checkboxes, and full keyboard navigation. Parity: 28 px desktop rows vs 36 px touch targets in the web kit.",
+            "Árbol virtualizado sobre VirtualList con píldora deslizante de selección (300 ms), rama que crece (320 ms) y se pliega (240 ms, power2.in), filas que entran desde −6 px (300 ms, 25 ms por fila), chevron SWATCH de 300 ms, resaltado de coincidencias de búsqueda, casillas de tres estados (desmarcado/parcial/marcado) y teclado completo (flechas, Inicio/Fin, Enter/Espacio). Filas de 36 px como en el kit web.",
+            "Virtualized tree built on VirtualList with a sliding selection pill (300 ms), branches that grow (320 ms) and fold (240 ms, power2.in), rows sliding in from −6 px (300 ms, 25 ms apart), a 300 ms SWATCH chevron, search match highlighting, 3-state checkboxes, and full keyboard navigation. 36 px rows as in the web kit.",
         ),
         vec![
             p.example(

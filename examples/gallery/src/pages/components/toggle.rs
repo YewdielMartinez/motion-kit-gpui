@@ -94,8 +94,8 @@ pub fn render(
             p.example(
                 p.tr("Estados", "States"),
                 Some(p.tr(
-                    "Pista 40 × 24 px con borde de 2 px en apagado, capa hover al 8 %, pulgar de 20 px al pulsar y transición SIGNATURE de 300 ms.",
-                    "40 × 24 px track with a 2 px border when off, 8 % hover state layer, 20 px thumb press expansion, and 300 ms SIGNATURE transition.",
+                    "Pista 40 × 24 px con borde de 2 px en apagado, sin tinte al pasar (como el web), pulgar de 20 px al pulsar y transición SIGNATURE de 300 ms también al crecer.",
+                    "40 × 24 px track with a 2 px border when off, no hover tint (like the web), 20 px thumb press expansion, and the same 300 ms SIGNATURE transition for the growth.",
                 )),
                 states,
                 Some("toggle"),

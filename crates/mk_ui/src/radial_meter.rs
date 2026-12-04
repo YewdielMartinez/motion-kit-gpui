@@ -23,20 +23,21 @@
 //! ```
 
 use std::cell::Cell;
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClickEvent, Div, ElementId, FontWeight, IntoElement, KeyDownEvent, MouseMoveEvent,
-    ParentElement, PathBuilder, Pixels, Point, RenderOnce, SharedString, StyleRefinement, Styled,
-    Window, canvas, div, point, prelude::*, px,
+    ParentElement, Pixels, Point, RenderOnce, SharedString, StyleRefinement, Styled, Window,
+    canvas, div, prelude::*, px,
 };
 use mk_theme::{Rgba, Theme, rgb};
 
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
 use crate::motion::{self, Interaction, NumberFormat, Tween, TweenNumber, ease, state_layer};
+use crate::paint::paint_arc;
 
 /// Default sweep animation duration (`700 ms`, `duration::SLOW` / `ease::SIGNATURE`).
 pub const RADIAL_SWEEP_DURATION: Duration = Duration::from_millis(700);
@@ -45,8 +46,6 @@ const DEFAULT_SIZE: f32 = 160.0;
 const DEFAULT_STROKE: f32 = 12.0;
 const DEFAULT_SWEEP_DEGREES: f32 = 270.0;
 const DEFAULT_RING_GAP: f32 = 4.0;
-const RING_SEGMENTS: usize = 72;
-const CAP_STEPS: usize = 10;
 
 type RingSelectFn = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
 
@@ -217,80 +216,6 @@ fn default_ring_color(theme: &Theme, index: usize) -> Rgba {
         rgb(theme.terminal.ansi[3]),
     ];
     palette[index % palette.len()]
-}
-
-fn circle_point(centre: Point<Pixels>, radius: f32, angle_rad: f32) -> Point<Pixels> {
-    let (sin, cos) = angle_rad.sin_cos();
-    point(centre.x + px(radius * cos), centre.y + px(radius * sin))
-}
-
-fn paint_rounded_arc(
-    window: &mut Window,
-    centre: Point<Pixels>,
-    radius: f32,
-    stroke_w: f32,
-    start_rad: f32,
-    sweep_rad: f32,
-    color: Rgba,
-) {
-    if sweep_rad <= 1e-4 || radius <= 0.5 || stroke_w <= 0.5 || color.a <= 0.001 {
-        return;
-    }
-
-    if sweep_rad >= TAU - 1e-4 {
-        let mut builder = PathBuilder::stroke(px(stroke_w));
-        for i in 0..RING_SEGMENTS {
-            let angle = start_rad + TAU * (i as f32 / RING_SEGMENTS as f32);
-            let pt = circle_point(centre, radius, angle);
-            if i == 0 {
-                builder.move_to(pt);
-            } else {
-                builder.line_to(pt);
-            }
-        }
-        builder.close();
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, color);
-        }
-        return;
-    }
-
-    let half_w = stroke_w * 0.5;
-    let outer_r = radius + half_w;
-    let inner_r = (radius - half_w).max(0.5);
-    let arc_steps = ((sweep_rad / TAU) * RING_SEGMENTS as f32).ceil().max(6.0) as usize;
-    let a0 = start_rad;
-    let a1 = start_rad + sweep_rad;
-
-    // Single closed polygon with semicircular end caps prevents alpha double-blending when dimmed.
-    let mut builder = PathBuilder::fill();
-    builder.move_to(circle_point(centre, outer_r, a0));
-    for i in 1..=arc_steps {
-        let angle = a0 + sweep_rad * (i as f32 / arc_steps as f32);
-        builder.line_to(circle_point(centre, outer_r, angle));
-    }
-
-    let end_cap_center = circle_point(centre, radius, a1);
-    for j in 1..=CAP_STEPS {
-        let cap_angle = a1 + PI * (j as f32 / CAP_STEPS as f32);
-        builder.line_to(circle_point(end_cap_center, half_w, cap_angle));
-    }
-
-    for i in 1..=arc_steps {
-        let angle = a1 - sweep_rad * (i as f32 / arc_steps as f32);
-        builder.line_to(circle_point(centre, inner_r, angle));
-    }
-
-    let start_cap_center = circle_point(centre, radius, a0);
-    for j in 1..=CAP_STEPS {
-        let cap_angle = a0 + PI + PI * (j as f32 / CAP_STEPS as f32);
-        builder.line_to(circle_point(start_cap_center, half_w, cap_angle));
-    }
-
-    builder.close();
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
 }
 
 fn hit_test_ring(
@@ -826,7 +751,7 @@ impl RenderOnce for RadialMeter {
                         a: track_color.a * trk_alpha_k,
                         ..track_color
                     };
-                    paint_rounded_arc(window, centre, radius, sw, start_rad, sweep_rad, trk_c);
+                    paint_arc(window, centre, radius, sw, start_rad, sweep_rad, trk_c);
 
                     let ratio = paint_ratios.get(i).copied().unwrap_or(0.0);
                     let fill_sweep = sweep_rad * ratio;
@@ -835,7 +760,7 @@ impl RenderOnce for RadialMeter {
                         a: base_c.a * dim_k,
                         ..base_c
                     };
-                    paint_rounded_arc(window, centre, radius, sw, start_rad, fill_sweep, fill_c);
+                    paint_arc(window, centre, radius, sw, start_rad, fill_sweep, fill_c);
                 }
             },
         )
@@ -1244,12 +1169,12 @@ mod tests {
         assert!((2.0..=12.0).contains(&stroke) && gap >= 1.0);
 
         let (s270, sw270) = radial_start_angle(270.0);
-        assert!((sw270 - 1.5 * PI).abs() < 1e-5);
-        assert!((s270 + FRAC_PI_2 + 0.75 * PI).abs() < 1e-5);
+        assert!((sw270 - 1.5 * std::f32::consts::PI).abs() < 1e-5);
+        assert!((s270 + FRAC_PI_2 + 0.75 * std::f32::consts::PI).abs() < 1e-5);
 
         let (s360, sw360) = radial_start_angle(360.0);
         assert!((s360 + FRAC_PI_2).abs() < 1e-5);
-        assert!((sw360 - TAU).abs() < 1e-5);
+        assert!((sw360 - std::f32::consts::TAU).abs() < 1e-5);
     }
 
     struct RadialHost {

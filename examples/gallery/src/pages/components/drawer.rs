@@ -111,8 +111,8 @@ pub fn render(
         .dividers(dividers)
         .title(p.tr("Panel de filtros", "Filter panel"))
         .description(p.tr(
-            "Entra desde su borde con SHEET (560 ms); los paneles laterales cierran con power3.in (448 ms) y Bottom con SHEET (560 ms).",
-            "Slides in from its edge with SHEET (560 ms); side panels exit with power3.in (448 ms) and Bottom exits with SHEET (560 ms).",
+            "Entra desde su borde con SHEET (720 ms); los paneles laterales cierran con power3.in (576 ms) y Bottom con SHEET (720 ms).",
+            "Slides in from its edge with SHEET (720 ms); side panels exit with power3.in (576 ms) and Bottom exits with SHEET (720 ms).",
         ))
         .on_close(move |_, cx| {
             this_close.update(cx, |g, cx| {

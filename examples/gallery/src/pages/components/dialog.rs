@@ -222,8 +222,8 @@ pub fn render(
                     "Focus is trapped inside the dialog (Tab and Shift+Tab wrap). Esc or backdrop click close and restore focus to the trigger.",
                 ))
                 .child(p.tr(
-                    "Tamaños disponibles: Sm (360 px), Md (440 px), Lg (640 px) y Xl (900 px), limitados al ancho de la ventana.",
-                    "Available sizes: Sm (360 px), Md (440 px), Lg (640 px), and Xl (900 px), clamped to viewport width.",
+                    "Tamaños disponibles: Sm (360 px), Md (400 px), Lg (640 px) y Xl (960 px), limitados al ancho de la ventana.",
+                    "Available sizes: Sm (360 px), Md (400 px), Lg (640 px), and Xl (960 px), clamped to viewport width.",
                 )),
         );
 

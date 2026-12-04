@@ -209,8 +209,8 @@ pub fn render(
         ));
 
     let parity = p.caption(p.tr(
-        "Paridad web: el kit web desliza una píldora de acento bajo la página activa y anima los números que entran desde blur. En GPUI se adapta con botones cuadrados de 30×30 px (radio 8 px), relleno selected_fill/on_selected para la página activa, capas de estado Material y press_squash en cada botón, modos show_edges (iconos ToTop rotados) y compact (\"3 / 12\"), 0 frames en reposo y actualización instantánea bajo movimiento reducido.",
-        "Web parity: the web kit glides an accent pill under the active page and pops new numbers in from a blur. GPUI adapts this with 30×30 px rounded (8 px) buttons, selected_fill/on_selected for the active page, Material state layers and press_squash per button, show_edges (rotated ToTop icons) and compact (\"3 / 12\") modes, 0 frames at rest, and instant updates under reduced motion.",
+        "Paridad web: el kit web desliza una píldora de acento bajo la página activa y anima los números que entran desde blur. Botones redondos de 40 px como en el web, píldora selected_fill que se desliza en 400 ms (SWATCH), números que entran con pop 0.6 → 1 (300 ms, POP), capas de estado Material y press_squash en cada botón, modos show_edges (iconos ToTop rotados) y compact (\"3 / 12\"), 0 frames en reposo y actualización instantánea bajo movimiento reducido.",
+        "Web parity: the web kit glides an accent pill under the active page and pops new numbers in from a blur. 40 px round buttons as on the web, a selected_fill pill gliding in 400 ms (SWATCH), new numbers popping 0.6 → 1 (300 ms, POP), Material state layers and press_squash per button, show_edges (rotated ToTop icons) and compact (\"3 / 12\") modes, 0 frames at rest, and instant updates under reduced motion.",
     ));
 
     p.section_page(

@@ -3,7 +3,7 @@
 //!
 //! Parity with web `save-status` (`@yewdiel21/motion-kit`):
 //! - Five phases: `Idle` (`Icon::CheckCircle` muted), `Dirty` (8 px warning dot), `Saving`
-//!   (`Spinner` in `accent`), `Saved` (`AnimatedCheck` in `success`), and `Error` (`Icon::Alert` +
+//!   (an upload icon pulsing in `accent`), `Saved` (`AnimatedCheck` in `success`), and `Error` (`Icon::Alert` +
 //!   optional retry pill button).
 //! - Soft 300 ms label entrance (`Enter::Soft`) driven by `changed_at` (`None` or under
 //!   [`reduced_motion`](crate::reduced_motion) renders at rest immediately).
@@ -31,17 +31,33 @@ use crate::animated_check::AnimatedCheck;
 use crate::button::{ClickFn, finalize_button, is_squashing, press_state};
 use crate::focus;
 use crate::layout_probe::{self, BoxKind};
-use crate::list::Spinner;
 use crate::motion::{
     self, DISABLED_OPACITY, Enter, Interaction, RollAlign, RollingText, SHAKE_AMPLITUDE, Stagger,
-    enter_with, ring_pulse, shake, state_layer,
+    ease, enter_with, ring_pulse, shake, state_layer,
 };
+use crate::paint::rgba_bits;
 
 const PILL_HEIGHT: f32 = 30.0;
 const RETRY_HEIGHT: f32 = 22.0;
 const ICON_SIZE: f32 = 16.0;
 const DIRTY_DOT_SIZE: f32 = 8.0;
 const TIME_ROLL_DURATION: Duration = Duration::from_millis(400);
+/// The saving pulse loop (`save-status/engine.ts:356`: two 0.5 s `sine.inOut` legs).
+const SAVING_PULSE_PERIOD: Duration = Duration::from_millis(1000);
+/// The saved icon pop (`engine.ts:361`).
+const SAVED_POP_DURATION: Duration = Duration::from_millis(500);
+
+/// `(opacity, scale)` of the saving icon at `phase` (`0..1`) of its pulse: `.4 -> 1` and
+/// `1 -> 1.1` on `sine.inOut`, then back.
+fn saving_pulse_at(phase: f32) -> (f32, f32) {
+    let leg = if phase < 0.5 {
+        phase * 2.0
+    } else {
+        2.0 - phase * 2.0
+    };
+    let e = (1.0 - (std::f32::consts::PI * leg.clamp(0.0, 1.0)).cos()) * 0.5;
+    (0.4 + 0.6 * e, 1.0 + 0.1 * e)
+}
 const SAVE_ENTER_STAGGER: Stagger =
     Stagger::new(Duration::from_millis(300), Duration::ZERO, Duration::ZERO);
 const RETRY_ENTER_STAGGER: Stagger =
@@ -52,14 +68,6 @@ struct SaveTimeState {
     last_phase_saved: bool,
     color_bits: u32,
     size_bits: u32,
-}
-
-fn rgba_bits(c: Rgba) -> u32 {
-    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
-    (r << 24) | (g << 16) | (b << 8) | a
 }
 
 fn make_time_rolling(text: &str, family: &'static str, text_size: f32, color: Rgba) -> RollingText {
@@ -292,11 +300,50 @@ impl RenderOnce for SaveStatus {
                 .justify_center()
                 .child(div().size(px(DIRTY_DOT_SIZE)).rounded_full().bg(c.warning))
                 .into_any_element(),
-            SavePhase::Saving => Spinner::new(c.accent).into_any_element(),
-            SavePhase::Saved(_) => AnimatedCheck::new(c.success.into())
-                .size(px(ICON_SIZE))
-                .animate_from(self.changed_at)
-                .into_any_element(),
+            SavePhase::Saving => {
+                // The web's loading icon: opacity .4 <-> 1 with a 1.1 scale, 1 s loop
+                // (`save-status/engine.ts:356`). An activity loop: frames while it is shown.
+                let (opacity, scale) = if motion::reduced_motion() {
+                    (1.0, 1.0)
+                } else {
+                    motion::request_frame(window);
+                    saving_pulse_at(motion::loop_phase(SAVING_PULSE_PERIOD))
+                };
+                div()
+                    .size(px(ICON_SIZE))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(opacity)
+                    .child(icon(Icon::Upload, ICON_SIZE * scale, c.accent))
+                    .into_any_element()
+            }
+            SavePhase::Saved(_) => {
+                // The saved icon pops `scale .6 -> 1` in 500 ms `POP` (`engine.ts:361`).
+                let scale = match self.changed_at {
+                    Some(start) => {
+                        let t = motion::progress(start, SAVED_POP_DURATION, motion::now());
+                        if t < 1.0 {
+                            motion::request_frame(window);
+                        }
+                        0.6 + 0.4 * ease::POP.solve(t)
+                    }
+                    None => 1.0,
+                };
+                div()
+                    .size(px(ICON_SIZE))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        AnimatedCheck::new(c.success.into())
+                            .size(px(ICON_SIZE * scale))
+                            .animate_from(self.changed_at),
+                    )
+                    .into_any_element()
+            }
             SavePhase::Error(_) => div()
                 .size(px(ICON_SIZE))
                 .flex_none()
@@ -575,6 +622,14 @@ mod tests {
                 false,
             )
         }
+    }
+
+    #[test]
+    fn saving_pulse_follows_the_engine() {
+        assert_eq!(saving_pulse_at(0.0), (0.4, 1.0));
+        let (o, s) = saving_pulse_at(0.5);
+        assert!((o - 1.0).abs() < 1e-5 && (s - 1.1).abs() < 1e-5);
+        assert!((saving_pulse_at(0.25).0 - saving_pulse_at(0.75).0).abs() < 1e-5);
     }
 
     #[test]

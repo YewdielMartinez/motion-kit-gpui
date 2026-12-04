@@ -21,16 +21,28 @@ use mk_theme::{Rgba, Theme};
 
 use crate::color_math::composite_over;
 use crate::layout_probe::{self, BoxKind};
-use crate::motion::{self, DrawPath, Enter, Stagger, enter_with};
+use crate::motion::{self, CubicBezier, DrawPath, Enter, Stagger, enter_with};
 
-/// Duration of the vertical line draw-in animation (`500 ms`).
-pub const TIMELINE_DRAW_DURATION: Duration = Duration::from_millis(500);
-/// Duration of the newly-added node pop animation (`300 ms`, `ease::POP`).
-pub const TIMELINE_POP_DURATION: Duration = Duration::from_millis(300);
+/// Duration of the vertical rail draw-in: `800 ms` `ease::WIPE` (`timeline/engine.ts:230`).
+pub const TIMELINE_DRAW_DURATION: Duration = Duration::from_millis(800);
+/// Duration of the newly-added node pop: `scale 0 -> 1`, `400 ms` `ease::POP`
+/// (`timeline/engine.ts:271`), after [`TIMELINE_POP_DELAY`].
+pub const TIMELINE_POP_DURATION: Duration = Duration::from_millis(400);
+/// Delay before a newly-added node pops (`120 ms`, `timeline/engine.ts:271`).
+pub const TIMELINE_POP_DELAY: Duration = Duration::from_millis(120);
+/// The events cascade in `60 ms` apart (`blurIn(.., { stagger: 0.06 })`, `timeline/engine.ts:231`).
+const TIMELINE_ENTER_STAGGER: Stagger = Stagger::new(
+    Duration::from_millis(500),
+    Duration::from_millis(60),
+    Duration::ZERO,
+);
 /// Duration of the soft `accent_soft` highlight flash behind a newly-added item (`700 ms`).
 pub const TIMELINE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(700);
-/// Period of the subtle pulsing halo on `TimelineTone::Accent` nodes when `.pulse(true)` is enabled.
-const TIMELINE_PULSE_PERIOD_MS: f32 = 1600.0;
+/// Period of the breathing ring on `TimelineTone::Accent` nodes when `.pulse(true)` is enabled:
+/// `mk-tl-breathe 2.2s ease-in-out infinite` (`timeline.css:80`).
+const TIMELINE_PULSE_PERIOD_MS: f32 = 2200.0;
+/// CSS `ease-in-out`, the curve of each half of the breath.
+const CSS_EASE_IN_OUT: CubicBezier = CubicBezier::new(0.42, 0.0, 0.58, 1.0);
 
 static PULSE_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -39,11 +51,14 @@ fn pulse_elapsed_ms(at: Instant) -> f32 {
     at.saturating_duration_since(epoch).as_secs_f32() * 1000.0
 }
 
-/// Computes `(scale, opacity)` of the pulsing ring around an active `Accent` node.
+/// `(spread_px, opacity)` of the breathing ring around an active `Accent` node, `elapsed_ms` into
+/// the loop: `mk-tl-breathe` grows the accent ring from `4 px` (45 %) to `9 px` (0 %) at half
+/// time and back, each half on `ease-in-out`, every `2.2 s` (`timeline.css:95-104`).
 pub fn timeline_pulse_at(elapsed_ms: f32) -> (f32, f32) {
     let t = elapsed_ms.rem_euclid(TIMELINE_PULSE_PERIOD_MS) / TIMELINE_PULSE_PERIOD_MS;
-    let ease_out = 1.0 - (1.0 - t).powi(3);
-    (1.0 + 1.0 * ease_out, 0.45 * (1.0 - ease_out))
+    let half = if t < 0.5 { t * 2.0 } else { 2.0 - t * 2.0 };
+    let e = CSS_EASE_IN_OUT.solve(half);
+    (4.0 + 5.0 * e, 0.45 * (1.0 - e))
 }
 
 /// Visual semantic tone for timeline and activity nodes.
@@ -88,7 +103,7 @@ pub fn timeline_line_progress_at(entered_at: Option<Instant>, at: Instant) -> f3
         return 1.0;
     };
     let linear = motion::progress(start, TIMELINE_DRAW_DURATION, at);
-    motion::ease::SIGNATURE.solve(linear).clamp(0.0, 1.0)
+    motion::ease::WIPE.solve(linear).clamp(0.0, 1.0)
 }
 
 /// Index of the last completed (`Success`) or active (`Accent`) item that the accent rail reaches.
@@ -98,7 +113,8 @@ pub fn timeline_reached_index(items: &[TimelineItem]) -> Option<usize> {
         .rposition(|item| matches!(item.tone, TimelineTone::Accent | TimelineTone::Success))
 }
 
-/// Scale factor of a newly-added timeline node popping in on `ease::POP` (`300 ms`).
+/// Scale factor of a newly-added timeline node: `0` for [`TIMELINE_POP_DELAY`], then `0 -> 1` on
+/// `ease::POP` (overshoot included) in [`TIMELINE_POP_DURATION`] (`timeline/engine.ts:271`).
 pub fn timeline_node_pop_scale_at(added_at: Option<Instant>, at: Instant) -> f32 {
     if motion::reduced_motion() {
         return 1.0;
@@ -106,12 +122,11 @@ pub fn timeline_node_pop_scale_at(added_at: Option<Instant>, at: Instant) -> f32
     let Some(start) = added_at else {
         return 1.0;
     };
-    let p = motion::progress(start, TIMELINE_POP_DURATION, at);
+    let p = motion::progress(start + TIMELINE_POP_DELAY, TIMELINE_POP_DURATION, at);
     if p >= 1.0 {
         return 1.0;
     }
-    let e = motion::ease::POP.solve(p);
-    (0.4 + 0.6 * e).max(0.1)
+    motion::ease::POP.solve(p).max(0.0)
 }
 
 /// Alpha (`0.0..=1.0`) of the `accent_soft` flash behind a newly-added timeline item (`700 ms`).
@@ -212,7 +227,7 @@ impl Timeline {
             entered_at: None,
             added_at: None,
             added_index: None,
-            stagger: Stagger::FLOW,
+            stagger: TIMELINE_ENTER_STAGGER,
             compact: false,
             grouped: false,
             pulse: false,
@@ -224,7 +239,8 @@ impl Timeline {
         self
     }
 
-    /// Triggers a `300 ms` `ease::POP` scale pop on the node at `index` plus a soft `accent_soft`
+    /// Triggers a `400 ms` `ease::POP` scale pop (`0 -> 1`, after `120 ms`) on the node at `index`
+    /// plus a soft `accent_soft`
     /// highlight flash that fades cleanly to 0 frames.
     pub fn added_at(mut self, at: Option<Instant>, index: Option<usize>) -> Self {
         self.added_at = at;
@@ -404,17 +420,9 @@ fn render_node(
                         move |bounds, (), window, _| {
                             let centre = bounds.center();
                             let static_d = (dot_d + 6.0).min(node_size + 4.0);
-                            window.paint_quad(quad(
-                                Bounds::centered_at(centre, size(px(static_d), px(static_d))),
-                                px(static_d * 0.5),
-                                halo_color,
-                                px(0.0),
-                                transparent_black(),
-                                BorderStyle::default(),
-                            ));
                             if animate_pulse {
-                                let (scale, alpha) = timeline_pulse_at(pulse_elapsed_ms(at));
-                                let pulse_d = dot_d * scale;
+                                let (spread, alpha) = timeline_pulse_at(pulse_elapsed_ms(at));
+                                let pulse_d = dot_d + 2.0 * spread;
                                 let pulse_col = Rgba {
                                     a: c.accent.a * alpha,
                                     ..c.accent
@@ -429,6 +437,15 @@ fn render_node(
                                 ));
                                 motion::request_frame(window);
                             }
+                            // The static halo sits over the breathing ring (`timeline.css:98`).
+                            window.paint_quad(quad(
+                                Bounds::centered_at(centre, size(px(static_d), px(static_d))),
+                                px(static_d * 0.5),
+                                halo_color,
+                                px(0.0),
+                                transparent_black(),
+                                BorderStyle::default(),
+                            ));
                         },
                     )
                     .absolute()
@@ -566,11 +583,7 @@ impl RenderOnce for Timeline {
             .polyline(&LINE_POINTS[..])
             .width(px(1.5))
             .round_caps(false)
-            .animate(
-                self.entered_at,
-                TIMELINE_DRAW_DURATION,
-                motion::ease::SIGNATURE,
-            );
+            .animate(self.entered_at, TIMELINE_DRAW_DURATION, motion::ease::WIPE);
         let line_progress = timeline_line_progress_at(self.entered_at, at);
         let line_running = draw_path.is_running_at(at);
         let _visible_points = draw_path.visible(line_progress);
@@ -695,7 +708,8 @@ impl RenderOnce for Timeline {
             let flash_alpha = timeline_highlight_alpha_at(item_added_at, at);
             if let Some(added_at) = item_added_at
                 && !motion::reduced_motion()
-                && (motion::progress(added_at, TIMELINE_POP_DURATION, at) < 1.0
+                && (motion::progress(added_at, TIMELINE_POP_DELAY + TIMELINE_POP_DURATION, at)
+                    < 1.0
                     || flash_alpha > 0.0)
             {
                 motion::request_frame(window);
@@ -874,13 +888,15 @@ mod tests {
     use crate::testing::open_window;
 
     #[test]
-    fn timeline_line_progress_tracks_500ms_and_reduced_motion() {
+    fn timeline_line_progress_tracks_800ms_wipe_and_reduced_motion() {
         let _r = reduced_motion_override(false);
         let t0 = Instant::now();
         assert_eq!(timeline_line_progress_at(None, t0), 1.0);
         assert_eq!(timeline_line_progress_at(Some(t0), t0), 0.0);
-        let mid = timeline_line_progress_at(Some(t0), t0 + Duration::from_millis(250));
+        let mid = timeline_line_progress_at(Some(t0), t0 + Duration::from_millis(400));
         assert!(mid > 0.0 && mid < 1.0, "mid={mid}");
+        assert!((mid - motion::ease::WIPE.solve(0.5)).abs() < 1e-5);
+        assert_eq!(TIMELINE_DRAW_DURATION.as_millis(), 800);
         assert_eq!(
             timeline_line_progress_at(Some(t0), t0 + TIMELINE_DRAW_DURATION),
             1.0
@@ -888,6 +904,17 @@ mod tests {
 
         let _r2 = reduced_motion_override(true);
         assert_eq!(timeline_line_progress_at(Some(t0), t0), 1.0);
+    }
+
+    #[test]
+    fn breathing_ring_grows_4_to_9px_and_back_every_2_2s() {
+        assert_eq!(timeline_pulse_at(0.0), (4.0, 0.45));
+        let (spread, alpha) = timeline_pulse_at(1100.0);
+        assert!((spread - 9.0).abs() < 1e-3 && alpha.abs() < 1e-3);
+        let (a, _) = timeline_pulse_at(550.0);
+        let (b, _) = timeline_pulse_at(1650.0);
+        assert!((a - b).abs() < 1e-3, "symmetric breath");
+        assert_eq!(timeline_pulse_at(2200.0), timeline_pulse_at(0.0));
     }
 
     #[test]
@@ -912,14 +939,19 @@ mod tests {
         let _r = reduced_motion_override(false);
         let t0 = Instant::now();
         assert_eq!(timeline_node_pop_scale_at(None, t0), 1.0);
-        assert!((timeline_node_pop_scale_at(Some(t0), t0) - 0.4).abs() < 1e-4);
-        let peak = (0..=300)
+        // Nothing for 120 ms, then 0 -> 1 in 400 ms on POP.
+        assert_eq!(timeline_node_pop_scale_at(Some(t0), t0), 0.0);
+        assert_eq!(
+            timeline_node_pop_scale_at(Some(t0), t0 + Duration::from_millis(100)),
+            0.0
+        );
+        let peak = (120..=520)
             .step_by(10)
             .map(|ms| timeline_node_pop_scale_at(Some(t0), t0 + Duration::from_millis(ms)))
             .fold(0.0_f32, f32::max);
         assert!(peak > 1.0, "POP curve must overshoot 1.0, peak={peak}");
         assert_eq!(
-            timeline_node_pop_scale_at(Some(t0), t0 + TIMELINE_POP_DURATION),
+            timeline_node_pop_scale_at(Some(t0), t0 + TIMELINE_POP_DELAY + TIMELINE_POP_DURATION),
             1.0
         );
 

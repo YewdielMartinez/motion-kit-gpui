@@ -156,8 +156,8 @@ pub fn render(
         .rounded(px(12.0))
         .bg(c.bg)
         .child(p.caption(p.tr(
-            "Paridad web (save-status): píldora tonal surface_3 con icono por fase (Icon::CheckCircle apagado en Idle, punto 8 px warning en Dirty, Spinner en Saving, AnimatedCheck 300 ms en Saved e Icon::Alert + botón compacto de reintento con focus::wire y press_squash en Error). Entrada suave Enter::Soft de 300 ms dirigida por changed_at y 0 frames en reposo (en Saving también 0 frames bajo movimiento reducido).",
-            "Web parity (save-status): surface_3 tonal pill with per-phase icon (muted Icon::CheckCircle for Idle, 8 px warning dot for Dirty, Spinner for Saving, 300 ms AnimatedCheck for Saved, and Icon::Alert + compact retry pill with focus::wire and press_squash for Error). Soft 300 ms Enter::Soft transition driven by changed_at and 0 idle frames at rest (Saving also requests 0 frames under reduced motion).",
+            "Paridad web (save-status): píldora tonal surface_3 con icono por fase (Icon::CheckCircle apagado en Idle, punto 8 px warning en Dirty, icono que late (opacidad .4↔1, escala 1,1, 1 s) en Saving, AnimatedCheck con pop .6→1 en Saved e Icon::Alert + botón compacto de reintento con focus::wire y press_squash en Error). Entrada suave Enter::Soft de 300 ms dirigida por changed_at y 0 frames en reposo (en Saving también 0 frames bajo movimiento reducido).",
+            "Web parity (save-status): surface_3 tonal pill with per-phase icon (muted Icon::CheckCircle for Idle, 8 px warning dot for Dirty, a pulsing icon (opacity .4↔1, scale 1.1, 1 s) for Saving, an AnimatedCheck popping .6→1 for Saved, and Icon::Alert + compact retry pill with focus::wire and press_squash for Error). Soft 300 ms Enter::Soft transition driven by changed_at and 0 idle frames at rest (Saving also requests 0 frames under reduced motion).",
         )));
 
     p.section_page(

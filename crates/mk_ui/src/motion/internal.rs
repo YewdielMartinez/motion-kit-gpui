@@ -6,27 +6,28 @@ use std::time::{Duration, Instant};
 
 use gpui::{Div, IntoElement, ParentElement, Pixels, Size, Styled, canvas, div, px};
 
+use mk_theme::motion::gsap;
+
 use super::{progress, request_frame};
 
 /// GSAP `power2.out` (a cubic ease-out): `1 - (1 - t)^3`.
 pub(super) fn power2_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+    gsap::POWER2_OUT.solve(t)
 }
 
 /// GSAP `power2.in` (a cubic ease-in): `t^3`.
 pub(super) fn power2_in(t: f32) -> f32 {
-    t.clamp(0.0, 1.0).powi(3)
+    gsap::POWER2_IN.solve(t)
+}
+
+/// GSAP `power3.out` (a quartic ease-out): `1 - (1 - t)^4`.
+pub(super) fn power3_out(t: f32) -> f32 {
+    gsap::POWER3_OUT.solve(t)
 }
 
 /// GSAP `power1.inOut` (a quadratic ease-in-out).
 pub(super) fn power1_in_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        2.0 * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
-    }
+    gsap::POWER1_IN_OUT.solve(t)
 }
 
 /// Linear progress of an event-started effect that is **still running** at `at`: `None` when it

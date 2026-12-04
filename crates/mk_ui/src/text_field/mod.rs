@@ -52,6 +52,9 @@ pub(crate) use element::{Laid, SingleLayout};
 use crate::motion::{Tween, duration, ease};
 use crate::undo_history::{EditIntent, UndoHistory};
 
+/// The focus ring fade (`transition: box-shadow 0.2s ease`, `field.css:38-40`).
+const RING_FADE: Duration = Duration::from_millis(200);
+
 /// The mask drawn for each char of a password field.
 pub(crate) const MASK: char = '\u{2022}';
 
@@ -1278,13 +1281,8 @@ impl Render for TextField {
         } else {
             c.text
         };
-        let target_border = if invalid {
-            c.error
-        } else if focused {
-            ring
-        } else {
-            target_bg
-        };
+        // Invalid is only the `error-soft` fill (`field.css:74-77`); the focus ring still shows.
+        let target_border = if focused { ring } else { target_bg };
         let (bg, border_color) = if !self.chrome {
             self.visual_init = true;
             (target_bg, target_border)
@@ -1295,8 +1293,7 @@ impl Render for TextField {
             (target_bg, target_border)
         } else {
             self.bg_tween.to(target_bg, duration::FAST, ease::FLOW);
-            self.ring_tween
-                .to(target_border, Duration::from_millis(200), ease::FLOW);
+            self.ring_tween.to(target_border, RING_FADE, ease::FLOW);
             (self.bg_tween.tick(window), self.ring_tween.tick(window))
         };
 

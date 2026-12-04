@@ -48,6 +48,7 @@ use crate::layout_probe::{BoxKind, mark};
 use crate::motion::{
     self, DISABLED_OPACITY, Enter, Interaction, RollAlign, RollingText, elevation,
 };
+use crate::paint::rgba_bits;
 use crate::tooltip::Tooltip;
 
 /// Total duration of the bell swing and concentric ripple animation (`900 ms`).
@@ -74,14 +75,6 @@ fn format_badge_count(count: usize) -> SharedString {
     } else {
         count.to_string().into()
     }
-}
-
-fn rgba_bits(c: Rgba) -> u32 {
-    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
-    (r << 24) | (g << 16) | (b << 8) | a
 }
 
 /// Returns the damped pendulum swing angle of [`Icon::Bell`] in radians at `at`.

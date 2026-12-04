@@ -1,5 +1,6 @@
 //! `ActivityFeed`: day-grouped chronological activity stream with deterministic actor avatars,
-//! action badges, live `is_live` `900 ms` `accent_soft` highlight fade, floating "↑ N novedades"
+//! action badges, live `is_live` `2.4 s` `accent_soft` highlight fade (`mk-af-fresh 2.4s ease-out`,
+//! `activity-feed.css:152`), floating "↑ N novedades"
 //! pill (`RollingText` + `Enter::Pop`), and "Cargar más" footer.
 //!
 //! ```ignore
@@ -15,7 +16,7 @@ use gpui::{
     px,
 };
 use mk_icons::{Icon, icon};
-use mk_theme::{Theme, motion::ease};
+use mk_theme::Theme;
 
 use crate::color_math::{composite_over, hsla_to_rgba, relative_luminance};
 use crate::empty_state::EmptyState;
@@ -28,8 +29,18 @@ use crate::motion::{
 use crate::surface::SectionLabel;
 use crate::timeline::TimelineTone;
 
-/// Duration of the `accent_soft` background highlight fade on live/newly-entered items (`900 ms`).
-pub const ACTIVITY_LIVE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(900);
+/// Duration of the `accent_soft` background highlight fade on live/newly-entered items: `2.4 s`
+/// `ease-out` (`activity-feed.css:152`).
+pub const ACTIVITY_LIVE_HIGHLIGHT_DURATION: Duration = Duration::from_millis(2400);
+/// CSS `ease-out`, the curve of the fresh-entry fade.
+const CSS_EASE_OUT: motion::Ease =
+    motion::Ease::Cubic(motion::CubicBezier::new(0.0, 0.0, 0.58, 1.0));
+/// Entries arrive `450 ms` `power2.out`, `50 ms` apart (`activity-feed/engine.ts:342`).
+const ACTIVITY_ENTER_STAGGER: Stagger = Stagger::new(
+    Duration::from_millis(450),
+    Duration::from_millis(50),
+    Duration::ZERO,
+);
 
 type ActionFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
@@ -108,7 +119,7 @@ pub fn activity_live_highlight_at(started: Option<Instant>, at: Instant) -> f32 
     if p >= 1.0 {
         return 0.0;
     }
-    (1.0 - ease::FLOW.solve(p)).clamp(0.0, 1.0)
+    (1.0 - CSS_EASE_OUT.solve(p)).clamp(0.0, 1.0)
 }
 
 /// One activity entry in an [`ActivityFeed`].
@@ -185,7 +196,7 @@ impl ActivityItem {
     }
 
     /// Marks this item as a live arrival so it keeps an `accent_soft` background highlight that
-    /// fades out smoothly over `900 ms`.
+    /// fades out smoothly over `2.4 s` (`ease-out`).
     pub fn is_live(mut self, is_live: bool) -> Self {
         self.is_live = is_live;
         self
@@ -278,7 +289,7 @@ impl ActivityFeed {
             id: id.into(),
             theme: *theme,
             items,
-            stagger: Stagger::FLOW,
+            stagger: ACTIVITY_ENTER_STAGGER,
             feed_entered_at: None,
             compact: false,
             empty_label: SharedString::new_static("Sin actividad reciente"),
@@ -756,7 +767,7 @@ impl RenderOnce for ActivityFeed {
                                 s.highlight.to_at(
                                     0.0,
                                     ACTIVITY_LIVE_HIGHLIGHT_DURATION,
-                                    ease::FLOW,
+                                    CSS_EASE_OUT,
                                     at,
                                 );
                             }
@@ -769,7 +780,7 @@ impl RenderOnce for ActivityFeed {
                                 s.highlight.to_at(
                                     0.0,
                                     ACTIVITY_LIVE_HIGHLIGHT_DURATION,
-                                    ease::FLOW,
+                                    CSS_EASE_OUT,
                                     t0,
                                 );
                             }
@@ -1025,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn live_highlight_fades_over_900ms_and_skips_reduced_motion() {
+    fn live_highlight_fades_over_2400ms_and_skips_reduced_motion() {
         let _r = reduced_motion_override(false);
         let t0 = Instant::now();
         assert_eq!(activity_live_highlight_at(None, t0), 0.0);
@@ -1104,16 +1115,16 @@ mod tests {
         ];
         let (_, vcx) = open_window(cx, move |_, _| FeedHarness::new(items));
 
-        // 800 ms is still within the 900 ms live highlight fade.
-        advance(Duration::from_millis(800));
+        // 2.3 s is still within the 2.4 s live highlight fade (`activity-feed.css:152`).
+        advance(Duration::from_millis(2300));
         let probe = FrameProbe::start();
         render_frame(vcx);
         assert!(
             probe.requested() > 0,
-            "live highlight still fading at 800ms"
+            "live highlight still fading at 2.3 s"
         );
 
-        advance(Duration::from_millis(300));
+        advance(Duration::from_millis(200));
         assert_idle(vcx);
 
         let frame = measure(vcx, 560.0, 320.0);

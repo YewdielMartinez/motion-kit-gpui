@@ -49,7 +49,8 @@ use crate::menu::{
     HighlightFn, MenuDensity, MenuDismissFn, MenuItem, MenuList, MorphMenuElement, RowEnv,
     SelectIndexFn, menu_item_row,
 };
-use crate::motion::{self, Enter, Morph, Pose, Stagger, Tween, ease, enter_pose, reduced_motion};
+use crate::motion::{self, Morph, Pose, Tween, ease, reduced_motion};
+use crate::overlay::entrance;
 use crate::positioner::{Align, Side};
 use mk_icons::{Icon, icon};
 
@@ -90,6 +91,11 @@ actions!(
 
 /// Key context of the trigger.
 pub(crate) const CONTEXT: &str = "MkSelect";
+
+/// The trigger radius (`--mk-select-radius, 12px`, `select.css:31`).
+const TRIGGER_RADIUS: f32 = 12.0;
+/// `color-mix(in srgb, bg 80%, text 8%)` normalised: `text` at 8 / 88 of the mix.
+const TRIGGER_HOVER_MIX: f32 = 0.08 / 0.88;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     use gpui::KeyBinding;
@@ -573,6 +579,7 @@ impl Render for Select {
             }
             None => (0.0, 1.0),
         };
+        let trigger_hover = motion::lerp(c.surface_2, c.text, TRIGGER_HOVER_MIX);
         let track = self.trigger_w.clone();
         let track_bounds = self.trigger_bounds.clone();
         let handle = self.focus.clone();
@@ -646,8 +653,14 @@ impl Render for Select {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .rounded(px(Radius::PILL))
-            .bg(if self.open { c.surface_3 } else { c.surface_2 })
+            // `select.css:31,44-46`: radius 12; hover / open mix `text` 8 % into the fill.
+            .rounded(px(TRIGGER_RADIUS))
+            .bg(if self.open {
+                trigger_hover
+            } else {
+                c.surface_2
+            })
+            .when(!self.disabled, |d| d.hover(move |s| s.bg(trigger_hover)))
             .font_family(ty.ui_family)
             .text_size(px(ty.ui_size_md))
             .text_color(if is_placeholder { c.outline } else { c.text })
@@ -683,7 +696,7 @@ impl Render for Select {
             .child(focus::ring_element(
                 handle,
                 trigger_id.to_string(),
-                Radius::PILL,
+                TRIGGER_RADIUS,
                 theme.focus_ring(),
             ));
         let trigger = crate::layout_probe::mark(
@@ -746,10 +759,12 @@ impl Render for Select {
                 let on_hl = self.open.then_some(on_highlight);
                 let on_sel = self.open.then_some(on_select);
                 let elapsed = self.opened_at.map(|s| at.saturating_duration_since(s));
-                let resolved_side = self.resolved_side.get();
-                let total_anim = Stagger::MENU.total(n.min(10));
-                let anim_running =
-                    self.open && !reduced_motion() && elapsed.is_some_and(|el| el < total_anim);
+                // Web `flowInMenu` over the rows that fit in the list (the virtual list builds
+                // only those), last row first.
+                let visible = ((list_h / ROW_H).ceil() as usize).clamp(1, n.max(1));
+                let anim_running = self.open
+                    && !reduced_motion()
+                    && elapsed.is_some_and(|el| entrance::items_running(visible, el));
                 let vpanel = div()
                     .id(panel_id)
                     .w(px(width))
@@ -778,16 +793,10 @@ impl Render for Select {
                                 range
                                     .clone()
                                     .map(|ix| {
-                                        let stagger_ix = if resolved_side == Side::Top {
-                                            range.end.saturating_sub(1).saturating_sub(ix).min(9)
-                                        } else {
-                                            ix.min(9)
-                                        };
                                         let pose = match elapsed {
-                                            Some(el) => enter_pose(
-                                                Enter::Pop,
-                                                stagger_ix,
-                                                Stagger::MENU,
+                                            Some(el) => entrance::item_pose(
+                                                ix.saturating_sub(range.start),
+                                                visible,
                                                 el,
                                             ),
                                             None => Pose::REST,

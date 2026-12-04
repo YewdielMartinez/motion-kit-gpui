@@ -1,51 +1,150 @@
 //! Async action button with [`LoadingState`] transitions (`Idle` -> `Loading` -> `Success` /
-//! `Error`), smooth width easing, [`AnimatedCheck`] draw-in on success, and 300 ms
-//! [`motion::shake_with`] + [`DrawPath`] cross on error.
+//! `Error`), the web `loading-button` (`components/loading-button/engine.ts`): the width glides
+//! between contents (400 ms `SWATCH`), the state icon pops in (scale .6 -> 1, 300 ms `POP`), the
+//! check / cross draw themselves (350 ms `WIPE` after 50 ms), an error shakes the button (±4 px,
+//! 500 ms), the entering text rises 4 px (250 ms `power2.out`), the colours fade in 250 ms and,
+//! with [`LoadingButton::on_reset`], it goes back to `Idle` after [`LOADING_RESET_AFTER`].
+//!
+//! # Differences from the web
+//!
+//! The icon's `blur(4px)` / text's `blur(6px)` entrance has no GPUI equivalent; only the scale,
+//! opacity and offset run.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, IntoElement, MouseButton,
-    ParentElement, RenderOnce, Rgba, SharedString, Stateful, Styled, TextRun, Window, canvas, div,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, Div, ElementId, IntoElement, ParentElement, RenderOnce, Rgba,
+    SharedString, Stateful, Styled, Window, canvas, div, prelude::*, px,
 };
-use mk_icons::{Icon, icon};
-use mk_theme::{Radius, Theme, motion::ease, rgb, tokens};
+use mk_theme::{Radius, Theme, rgb};
 
 use crate::animated_check::AnimatedCheck;
-use crate::button::{ButtonKind, ButtonSize, ButtonVariant, ClickFn, is_squashing, press_state};
+use crate::button::{
+    ButtonKind, ButtonSize, ButtonVariant, ClickFn, button_typography, kind_colors, label_width,
+    state_bg_pair,
+};
 use crate::focus;
 use crate::layout_probe::{BoxKind, mark};
-use crate::list::Spinner;
-use crate::motion::{self, DrawPath, Interaction, Tween};
+use crate::motion::{self, DrawPath, PathPoint, Tween, ease, gsap};
+use crate::press_wiring::{BUTTON_HOLD_SCALE, Press};
 
-/// Duration of the smooth width transition between states (`250 ms`, `ease::SIGNATURE`).
-pub const LOADING_WIDTH_DURATION: Duration = motion::duration::FAST;
+/// The width glide between contents (`duration: 0.4, ease: EASE.swatch`, `engine.ts:155`).
+pub const LOADING_WIDTH_DURATION: Duration = Duration::from_millis(400);
 
-/// Duration of the error shake (`300 ms`, matching form-field shake so rest settles in 300 ms).
-pub const ERROR_SHAKE_DURATION: Duration = motion::SHAKE_FIELD_DURATION;
+/// The error shake: the web `shake()` (±4 px, 500 ms, `motion/micro.ts`).
+pub const ERROR_SHAKE_DURATION: Duration = motion::SHAKE_DURATION;
 
-const ERROR_CROSS_L1: [[f32; 2]; 2] = [[7.5, 7.5], [16.5, 16.5]];
-const ERROR_CROSS_L2: [[f32; 2]; 2] = [[16.5, 7.5], [7.5, 16.5]];
+/// The state icon's pop (`scale .6 -> 1`, `duration: 0.3, ease: EASE.pop`, `engine.ts:120`).
+pub const LOADING_ICON_POP: Duration = Duration::from_millis(300);
 
-fn animated_error_cross(fg: Rgba, started: Option<Instant>, at: Instant) -> AnyElement {
-    let drawing = !motion::reduced_motion()
-        && started.is_some_and(|s| at.saturating_duration_since(s) < ERROR_SHAKE_DURATION);
-    if drawing {
-        return div()
-            .relative()
-            .flex_none()
-            .size(px(16.0))
-            .child(
-                DrawPath::new(24.0, 24.0, fg)
-                    .polyline(&ERROR_CROSS_L1[..])
-                    .polyline(&ERROR_CROSS_L2[..])
-                    .width(px(2.0))
-                    .animate(started, ERROR_SHAKE_DURATION, ease::WIPE),
-            )
-            .into_any_element();
+/// The entering text's rise (`y: 4 -> 0`, `duration: 0.25, ease: 'power2.out'`, `engine.ts:157`).
+pub const LOADING_CONTENT_IN: Duration = Duration::from_millis(250);
+
+/// Time in `Success` / `Error` before [`LoadingButton::on_reset`] fires (`resetAfter`, 1800 ms).
+pub const LOADING_RESET_AFTER: Duration = Duration::from_millis(1800);
+
+/// The cross draws like the check: 350 ms `WIPE` after 50 ms (`engine.ts:124`).
+const DRAW_DURATION: Duration = crate::animated_check::ANIMATED_CHECK_DURATION;
+const DRAW_DELAY: Duration = crate::animated_check::ANIMATED_CHECK_DELAY;
+/// Colour transition (`background-color 0.25s ease, color 0.25s ease`, `loading-button.css:19`).
+const COLOR_DURATION: Duration = motion::duration::FAST;
+/// One turn of the spinner (`mk-loading-spin 0.8s linear infinite`, `loading-button.css:72`).
+const SPIN_PERIOD: Duration = Duration::from_millis(800);
+/// The state icon's box (`width: 20px; height: 20px`, `loading-button.css:56-57`).
+const ICON_BOX: f32 = 20.0;
+/// Gap between the icon and the state's text (`gap: 0.5rem`, `loading-button.css:16`).
+const GAP: f32 = 8.0;
+/// `--mk-loading-success` (`loading-button.css:6`), with a white label.
+const SUCCESS_BG: u32 = 0x1F9D5B;
+/// `stroke-width: 2.5` in the 24 px view box, drawn in the 20 px box.
+const ICON_STROKE: f32 = 2.0;
+
+const ERROR_CROSS_L1: [PathPoint; 2] = [[7.5, 7.5], [16.5, 16.5]];
+const ERROR_CROSS_L2: [PathPoint; 2] = [[16.5, 7.5], [7.5, 16.5]];
+
+type ResetFn = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
+
+/// The icon's pop at `at`: `(scale, opacity)` (`scale .6 -> 1`, `opacity 0 -> 1`, `POP`).
+pub(crate) fn icon_pop_at(started: Option<Instant>, at: Instant) -> (f32, f32) {
+    let Some(start) = started else {
+        return (1.0, 1.0);
+    };
+    let t = motion::progress(start, LOADING_ICON_POP, at);
+    let e = ease::POP.solve(t);
+    (0.6 + 0.4 * e, e.clamp(0.0, 1.0))
+}
+
+/// The entering text at `at`: `(y offset px, opacity)` (`y 4 -> 0`, `power2.out`).
+pub(crate) fn content_in_at(started: Option<Instant>, at: Instant) -> (f32, f32) {
+    let Some(start) = started else {
+        return (0.0, 1.0);
+    };
+    let t = motion::progress(start, LOADING_CONTENT_IN, at);
+    let e = gsap::POWER2_OUT.solve(t);
+    (4.0 * (1.0 - e), e)
+}
+
+/// The spinner's arc (`r = 8.5`, `stroke-dasharray: 40 14`) turned by `angle` radians.
+fn spinner_arc(angle: f32) -> Vec<PathPoint> {
+    const R: f32 = 8.5;
+    const STEPS: usize = 28;
+    let circumference = std::f32::consts::TAU * R;
+    let sweep = std::f32::consts::TAU * (40.0 / circumference).min(1.0);
+    (0..=STEPS)
+        .map(|i| {
+            let a = angle + sweep * i as f32 / STEPS as f32;
+            [12.0 + R * a.cos(), 12.0 + R * a.sin()]
+        })
+        .collect()
+}
+
+/// A fixed origin for the spinner's phase, so every spinner turns together.
+fn spin_epoch() -> Instant {
+    thread_local! {
+        static EPOCH: Instant = motion::now();
     }
-    icon(Icon::Close, 16.0, fg).into_any_element()
+    EPOCH.with(|e| *e)
+}
+
+fn spinner(fg: Rgba, window: &Window) -> AnyElement {
+    let angle = if motion::reduced_motion() {
+        // Without motion the ring stands still (`loading-button.css:84`).
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        // An endless spin while loading (`animation: ... infinite`): frames only in this state.
+        motion::request_frame(window);
+        let period = SPIN_PERIOD.as_millis();
+        let ms = motion::now()
+            .saturating_duration_since(spin_epoch())
+            .as_millis();
+        std::f32::consts::TAU * (ms % period) as f32 / period as f32
+    };
+    div()
+        .relative()
+        .size_full()
+        .child(
+            DrawPath::new(24.0, 24.0, fg)
+                .polyline(spinner_arc(angle))
+                .width(px(ICON_STROKE))
+                .progress(1.0),
+        )
+        .into_any_element()
+}
+
+fn error_cross(fg: Rgba, started: Option<Instant>, at: Instant) -> AnyElement {
+    let path = DrawPath::new(24.0, 24.0, fg)
+        .polyline(&ERROR_CROSS_L1[..])
+        .polyline(&ERROR_CROSS_L2[..])
+        .width(px(ICON_STROKE));
+    let drawing = started.is_some_and(|s| {
+        !motion::reduced_motion() && at.saturating_duration_since(s) < DRAW_DELAY + DRAW_DURATION
+    });
+    let path = match started {
+        Some(s) if drawing => path.animate(Some(s + DRAW_DELAY), DRAW_DURATION, ease::WIPE),
+        _ => path.progress(1.0),
+    };
+    div().relative().size_full().child(path).into_any_element()
 }
 
 /// Lifecycle state of a [`LoadingButton`].
@@ -58,21 +157,23 @@ pub enum LoadingState {
     Error,
 }
 
-#[derive(Clone)]
-struct WidthState {
-    last_key: (LoadingState, SharedString),
-    settled_width: Option<f32>,
-    tween: Tween<f32>,
+impl LoadingState {
+    fn working(self) -> bool {
+        self != LoadingState::Idle
+    }
 }
 
-impl WidthState {
-    fn new(state: LoadingState, label: SharedString, initial_width: f32) -> Self {
-        Self {
-            last_key: (state, label),
-            settled_width: None,
-            tween: Tween::new(initial_width),
-        }
-    }
+/// What the button keeps across frames: the width glide, the colour fades and the pending reset.
+struct LbState {
+    last_key: (LoadingState, SharedString),
+    settled_width: Option<f32>,
+    width: Tween<f32>,
+    bg: Tween<Rgba>,
+    fg: Tween<Rgba>,
+    /// The `Success` / `Error` entry whose reset timer is armed.
+    reset_for: Option<Instant>,
+    /// The state entry painted last (the timer only resets if it is still current).
+    changed_at: Option<Instant>,
 }
 
 /// Button that tracks an asynchronous operation across [`LoadingState::Idle`],
@@ -85,6 +186,7 @@ impl WidthState {
 ///     .loading_label("Guardando…")
 ///     .success_label("Listo")
 ///     .error_label("Error")
+///     .on_reset(|window, cx| { /* state = Idle */ })
 ///     .on_click(|_, _, _| {})
 /// ```
 #[derive(IntoElement)]
@@ -99,13 +201,16 @@ pub struct LoadingButton {
     state_changed_at: Option<Instant>,
     variant: ButtonVariant,
     size: ButtonSize,
+    compact: bool,
     disabled: bool,
     focusable: bool,
     on_click: Option<ClickFn>,
+    on_reset: Option<ResetFn>,
 }
 
 impl LoadingButton {
-    /// Creates a [`LoadingButton`] in [`LoadingState::Idle`] with `Primary` variant and `Md` size.
+    /// Creates a [`LoadingButton`] in [`LoadingState::Idle`] with `Primary` variant, `Md` size and
+    /// the web's `compact` look (icon only while working).
     pub fn new(id: impl Into<ElementId>, theme: &Theme, label: impl Into<SharedString>) -> Self {
         Self {
             id: id.into(),
@@ -118,9 +223,11 @@ impl LoadingButton {
             state_changed_at: None,
             variant: ButtonVariant::Primary,
             size: ButtonSize::Md,
+            compact: true,
             disabled: false,
             focusable: true,
             on_click: None,
+            on_reset: None,
         }
     }
 
@@ -131,8 +238,8 @@ impl LoadingButton {
         self
     }
 
-    /// Timestamp of the last state transition (drives [`AnimatedCheck`] on `Success`,
-    /// [`motion::shake_with`] on `Error`, and width easing).
+    /// Timestamp of the last state transition (drives the icon pop, the check / cross draw, the
+    /// error shake, the text rise, the width glide and the reset timer).
     #[must_use]
     pub fn state_changed_at(mut self, at: impl Into<Option<Instant>>) -> Self {
         self.state_changed_at = at.into();
@@ -153,24 +260,30 @@ impl LoadingButton {
         self
     }
 
-    /// Label shown alongside the [`Spinner`] during [`LoadingState::Loading`] (falls back to the
-    /// idle `label`).
+    /// Icon only while working (default `true`, the web `compact`); `false` also shows the
+    /// state's text beside the icon.
+    #[must_use]
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    /// Text of [`LoadingState::Loading`] (shown when not [`compact`](Self::compact); falls back
+    /// to `"Cargando…"`).
     #[must_use]
     pub fn loading_label(mut self, label: impl Into<SharedString>) -> Self {
         self.loading_label = Some(label.into());
         self
     }
 
-    /// Label shown alongside [`AnimatedCheck`] during [`LoadingState::Success`] (falls back to
-    /// `"Listo"` when omitted).
+    /// Text of [`LoadingState::Success`] (shown when not compact; falls back to `"Listo"`).
     #[must_use]
     pub fn success_label(mut self, label: impl Into<SharedString>) -> Self {
         self.success_label = Some(label.into());
         self
     }
 
-    /// Label shown alongside [`Icon::Close`] during [`LoadingState::Error`] (falls back to
-    /// `"Error"` when omitted).
+    /// Text of [`LoadingState::Error`] (shown when not compact; falls back to `"Error"`).
     #[must_use]
     pub fn error_label(mut self, label: impl Into<SharedString>) -> Self {
         self.error_label = Some(label.into());
@@ -198,53 +311,28 @@ impl LoadingButton {
         self
     }
 
+    /// Called [`LOADING_RESET_AFTER`] after entering `Success` or `Error` (the web `resetAfter`):
+    /// set the state back to [`LoadingState::Idle`] there. Not called if the state changed since.
+    #[must_use]
+    pub fn on_reset(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_reset = Some(Rc::new(f));
+        self
+    }
+
+    /// The text shown next to the icon (or the label when idle); empty when compact and working.
     fn active_label(&self) -> SharedString {
+        let text = |custom: &Option<SharedString>, fallback: &'static str| {
+            custom
+                .clone()
+                .unwrap_or_else(|| SharedString::new_static(fallback))
+        };
         match self.state {
             LoadingState::Idle => self.label.clone(),
-            LoadingState::Loading => self
-                .loading_label
-                .clone()
-                .unwrap_or_else(|| self.label.clone()),
-            LoadingState::Success => self
-                .success_label
-                .clone()
-                .unwrap_or_else(|| SharedString::new_static("Listo")),
-            LoadingState::Error => self
-                .error_label
-                .clone()
-                .unwrap_or_else(|| SharedString::new_static("Error")),
+            _ if self.compact => SharedString::default(),
+            LoadingState::Loading => text(&self.loading_label, "Cargando…"),
+            LoadingState::Success => text(&self.success_label, "Listo"),
+            LoadingState::Error => text(&self.error_label, "Error"),
         }
-    }
-}
-
-fn state_bg_pair(fg: Rgba, bg: Option<Rgba>) -> (Rgba, Rgba) {
-    match bg {
-        Some(bg) => (
-            motion::state_layer(fg, bg, Interaction::Hover),
-            motion::state_layer(fg, bg, Interaction::Press),
-        ),
-        None => (
-            Rgba {
-                a: motion::HOVER_LAYER,
-                ..fg
-            },
-            Rgba {
-                a: motion::PRESS_LAYER,
-                ..fg
-            },
-        ),
-    }
-}
-
-fn button_typography(theme: &Theme, size: ButtonSize) -> (f32, FontWeight) {
-    let ty = theme.typography;
-    match size {
-        ButtonSize::Sm => (ty.ui_size_sm, FontWeight::MEDIUM),
-        ButtonSize::Md => (ty.ui_size_md, FontWeight::MEDIUM),
-        ButtonSize::Lg => (
-            tokens::type_scale::LABEL_LARGE.size,
-            tokens::type_scale::LABEL_LARGE.font_weight(),
-        ),
     }
 }
 
@@ -257,36 +345,36 @@ fn measure_button_width(
     has_icon: bool,
     label: &SharedString,
 ) -> f32 {
-    let (text_size, weight) = button_typography(theme, size);
-    let mut style = window.text_style();
-    style.font_family = theme.typography.ui_family.into();
-    style.font_weight = weight;
-    let text_w = if label.is_empty() {
-        0.0
-    } else {
-        let run = [TextRun {
-            len: label.len(),
-            font: style.font(),
-            color: gpui::black(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-        f32::from(
-            window
-                .text_system()
-                .shape_line(label.clone(), px(text_size), &run, None)
-                .width,
-        )
-    };
-    let icon_w = if has_icon { 16.0 } else { 0.0 };
+    let text_w = label_width(window, theme, size, label);
+    let icon_w = if has_icon { ICON_BOX } else { 0.0 };
     let gap_w = if has_icon && !label.is_empty() {
-        6.0
+        GAP
     } else {
         0.0
     };
     let border_w = if has_border { 2.0 } else { 0.0 };
     (pad_x * 2.0 + icon_w + gap_w + text_w + border_w).ceil()
+}
+
+/// Arms the one-shot reset timer for the `Success` / `Error` entry at `entered`.
+fn arm_reset(
+    window: &Window,
+    cx: &App,
+    state: gpui::Entity<LbState>,
+    entered: Instant,
+    on_reset: ResetFn,
+) {
+    let wait = (entered + LOADING_RESET_AFTER).saturating_duration_since(motion::now());
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = cx.update(|window, cx| {
+                if state.read(cx).changed_at == Some(entered) {
+                    on_reset(window, cx);
+                }
+            });
+        })
+        .detach();
 }
 
 impl RenderOnce for LoadingButton {
@@ -298,11 +386,11 @@ impl RenderOnce for LoadingButton {
         let busy = self.state == LoadingState::Loading;
         let interactive = enabled && !busy;
         let id = self.id.clone();
+        let at = motion::now();
 
         let (text_size, weight) = button_typography(&self.theme, self.size);
-        let pad_x = if self.variant == ButtonKind::Text
-            && matches!(self.state, LoadingState::Idle | LoadingState::Loading)
-        {
+        let idle_look = matches!(self.state, LoadingState::Idle | LoadingState::Loading);
+        let pad_x = if self.variant == ButtonKind::Text && idle_look {
             12.0
         } else {
             self.size.padding_x()
@@ -314,33 +402,17 @@ impl RenderOnce for LoadingButton {
         };
 
         let (bg, fg, border): (Option<Rgba>, Rgba, Option<Rgba>) = match self.state {
-            LoadingState::Success => (Some(c.success), c.on_success, None),
-            LoadingState::Error => (Some(c.error), rgb(roles.on_error), None),
-            LoadingState::Idle | LoadingState::Loading => match self.variant {
-                ButtonKind::Primary => (Some(c.text), c.bg, None),
-                ButtonKind::Tonal => (
-                    Some(rgb(roles.secondary_soft)),
-                    rgb(roles.on_secondary_soft),
-                    None,
-                ),
-                ButtonKind::Secondary => (
-                    Some(self.theme.selected_fill()),
-                    self.theme.on_selected(),
-                    None,
-                ),
-                ButtonKind::Outlined => (None, self.theme.focus_ring(), Some(c.outline_soft)),
-                ButtonKind::Text => (None, self.theme.focus_ring(), None),
-                ButtonKind::Ghost => (None, c.muted, None),
-            },
+            LoadingState::Success => (Some(rgb(SUCCESS_BG)), rgb(0xFFFFFF), None),
+            LoadingState::Error => (Some(rgb(roles.error)), rgb(roles.on_error), None),
+            LoadingState::Idle | LoadingState::Loading => kind_colors(&self.theme, self.variant),
         };
-
-        let is_ghost = self.variant == ButtonKind::Ghost
-            && matches!(self.state, LoadingState::Idle | LoadingState::Loading);
+        let is_ghost = self.variant == ButtonKind::Ghost && idle_look;
         let state_fg = if is_ghost { c.text } else { fg };
         let (hover_bg, press_bg) = state_bg_pair(state_fg, bg);
+        let bg_target = bg.unwrap_or(Rgba { a: 0.0, ..fg });
 
         let active_label = self.active_label();
-        let has_icon = self.state != LoadingState::Idle;
+        let has_icon = self.state.working();
         let natural_width = measure_button_width(
             window,
             &self.theme,
@@ -351,70 +423,108 @@ impl RenderOnce for LoadingButton {
             &active_label,
         );
 
-        let width_entity = window.use_keyed_state(
-            ElementId::NamedChild(Box::new(id.clone()), "lb-width".into()),
+        let state_entity = window.use_keyed_state(
+            ElementId::NamedChild(Box::new(id.clone()), "lb-state".into()),
             cx,
-            |_, _| WidthState::new(self.state, active_label.clone(), natural_width),
+            |_, _| LbState {
+                last_key: (self.state, active_label.clone()),
+                settled_width: None,
+                width: Tween::new(natural_width),
+                bg: Tween::new(bg_target),
+                fg: Tween::new(fg),
+                reset_for: None,
+                changed_at: self.state_changed_at,
+            },
         );
         let state_changed_at = self.state_changed_at;
-        let cur_state = self.state;
-        let cur_key = (cur_state, active_label.clone());
-        let animated_width: Option<f32> = width_entity.update(cx, |ws, _| {
-            let at = motion::now();
+        let finished = matches!(self.state, LoadingState::Success | LoadingState::Error);
+        let wants_reset = self.on_reset.is_some();
+        let cur_key = (self.state, active_label.clone());
+        let (animated_width, bg_now, fg_now, arm) = state_entity.update(cx, |ws, _| {
             if ws.last_key != cur_key {
-                let from = if ws.tween.is_running_at(at) {
-                    ws.tween.value_at(at)
+                let from = if ws.width.is_running_at(at) {
+                    ws.width.value_at(at)
                 } else {
                     ws.settled_width.unwrap_or(natural_width)
                 };
                 ws.last_key = cur_key;
                 let start_at = state_changed_at.unwrap_or(at);
-                if !motion::reduced_motion() && (natural_width - from).abs() > 0.5 {
-                    ws.tween.set(from);
-                    ws.tween.to_at(
+                if !motion::reduced_motion() && (natural_width - from).abs() > 1.0 {
+                    ws.width.set(from);
+                    ws.width.to_at(
                         natural_width,
                         LOADING_WIDTH_DURATION,
-                        ease::SIGNATURE,
+                        ease::SWATCH,
                         start_at,
                     );
                 } else {
-                    ws.tween.set(natural_width);
+                    ws.width.set(natural_width);
                 }
-            } else if motion::reduced_motion() && ws.tween.is_running_at(at) {
-                ws.tween.set(natural_width);
+            } else if motion::reduced_motion() && ws.width.is_running_at(at) {
+                ws.width.set(natural_width);
             }
-
-            if ws.tween.is_running_at(at) {
-                Some(ws.tween.tick(window).max(0.0))
-            } else {
-                None
-            }
+            ws.bg.to(bg_target, COLOR_DURATION, ease::FLOW);
+            ws.fg.to(fg, COLOR_DURATION, ease::FLOW);
+            ws.changed_at = state_changed_at;
+            let arm = match state_changed_at {
+                Some(t) if finished && wants_reset && ws.reset_for != Some(t) => {
+                    ws.reset_for = Some(t);
+                    Some(t)
+                }
+                _ => None,
+            };
+            let width = ws
+                .width
+                .is_running_at(at)
+                .then(|| ws.width.tick(window).max(0.0));
+            (width, ws.bg.tick(window), ws.fg.tick(window), arm)
         });
+        if let (Some(entered), Some(on_reset)) = (arm, self.on_reset.clone()) {
+            arm_reset(window, cx, state_entity.clone(), entered, on_reset);
+        }
 
         let focus = (enabled && self.focusable).then(|| focus::handle(window, cx, &id));
-        let ps_entity = press_state(window, cx, &id);
-        let ps_val = *ps_entity.read(cx);
-        let squashing = if animated_width.is_some() {
-            None
-        } else {
-            is_squashing(ps_val, interactive)
-        };
+        // The press squash sizes the root too: it waits while the width glides.
+        let press = Press::new(window, cx, &id, interactive && animated_width.is_none())
+            .hold(BUTTON_HOLD_SCALE);
+        let squashing = press.squashing();
 
-        let glyph: Option<AnyElement> = match self.state {
-            LoadingState::Idle => None,
-            LoadingState::Loading => Some(Spinner::new(fg).into_any_element()),
-            LoadingState::Success => Some(
-                AnimatedCheck::new(fg.into())
-                    .size(px(16.0))
-                    .animate_from(self.state_changed_at)
+        // The state icon (popping in) and the entering text (rising in).
+        let (icon_scale, icon_alpha) = icon_pop_at(state_changed_at, at);
+        let (text_dy, text_alpha) = content_in_at(state_changed_at, at);
+        let entering = state_changed_at.is_some_and(|s| {
+            !motion::reduced_motion()
+                && at.saturating_duration_since(s) < LOADING_ICON_POP.max(LOADING_CONTENT_IN)
+        });
+        if entering {
+            motion::request_frame(window);
+        }
+        let glyph: Option<AnyElement> = has_icon.then(|| {
+            let edge = ICON_BOX * icon_scale;
+            let inner = match self.state {
+                LoadingState::Loading => spinner(fg_now, window),
+                LoadingState::Success => AnimatedCheck::new(fg_now.into())
+                    .size(px(edge))
+                    .stroke_width(px(ICON_STROKE))
+                    .animate_from(state_changed_at)
                     .into_any_element(),
-            ),
-            LoadingState::Error => Some(animated_error_cross(
-                fg,
-                self.state_changed_at,
-                motion::now(),
-            )),
-        };
+                _ => error_cross(fg_now, state_changed_at, at),
+            };
+            div()
+                .size(px(ICON_BOX))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(edge))
+                        .opacity(icon_alpha)
+                        .child(inner),
+                )
+                .into_any_element()
+        });
 
         let probe_label = if active_label.is_empty() {
             SharedString::from(id.to_string())
@@ -438,14 +548,14 @@ impl RenderOnce for LoadingButton {
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
+            .gap(px(GAP))
             .when(radius >= Radius::FULL, |d| d.rounded_full())
             .when(radius < Radius::FULL, |d| d.rounded(px(radius)))
             .font_family(ty.ui_family)
             .text_size(px(text_size))
             .font_weight(weight)
-            .text_color(fg)
-            .when_some(bg, |d, bg| d.bg(bg))
+            .text_color(fg_now)
+            .when(bg_now.a > 0.0, |d| d.bg(bg_now))
             .when_some(border, |d, b| d.border_1().border_color(b))
             .when(self.disabled, |d| d.opacity(crate::DISABLED_OPACITY))
             .when(interactive, |d| {
@@ -461,7 +571,14 @@ impl RenderOnce for LoadingButton {
             })
             .children(glyph)
             .when(!active_label.is_empty(), |d| {
-                d.child(div().whitespace_nowrap().child(active_label))
+                d.child(
+                    div()
+                        .relative()
+                        .top(px(text_dy))
+                        .opacity(text_alpha)
+                        .whitespace_nowrap()
+                        .child(active_label),
+                )
             });
 
         el = mark(el, BoxKind::Widget, probe_label, false);
@@ -470,49 +587,28 @@ impl RenderOnce for LoadingButton {
             el = el.on_click(move |e, w, cx| f(e, w, cx));
         }
 
-        if interactive {
-            let ps = ps_entity.clone();
-            el = el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                ps.update(cx, |s, _| s.pressed_at = Some(motion::now()));
-                window.refresh();
-            });
-        }
-
-        if squashing.is_none() {
-            let ps = ps_entity;
-            let we = width_entity;
-            let record_settled = animated_width.is_none();
-            let measure = canvas(
-                move |bounds, _, cx| {
-                    if record_settled {
-                        we.update(cx, |ws, _| {
+        // The settled width (the glide's start point for the next change).
+        if animated_width.is_none() && squashing.is_none() {
+            let st = state_entity;
+            el = el.child(
+                canvas(
+                    move |bounds, _, cx| {
+                        st.update(cx, |ws, _| {
                             ws.settled_width = Some(f32::from(bounds.size.width));
                         });
-                        ps.update(cx, |s, _| s.last_size = Some(bounds.size));
-                    }
-                },
-                |_, (), _, _| {},
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full();
-            el = el.child(measure);
-            if interactive
-                && animated_width.is_none()
-                && !motion::reduced_motion()
-                && motion::squash_running(ps_val.pressed_at, motion::now())
-            {
-                motion::request_frame(window);
-            }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
         }
 
+        let el = press.attach(el, window);
         let wired = focus::wire(el, focus, &id, ring_radius, self.theme.focus_ring());
-        let finalized = if let Some(sz) = squashing {
-            motion::press_squash(wired, sz, ps_val.pressed_at).into_any_element()
-        } else {
-            wired.into_any_element()
-        };
+        let finalized = press.wrap(wired, window);
 
         if self.state == LoadingState::Error {
             motion::shake_with(
@@ -536,7 +632,7 @@ mod tests {
     use gpui::{Context, Render, TestAppContext};
 
     use super::*;
-    use crate::animated_check::ANIMATED_CHECK_DURATION;
+    use crate::animated_check::{ANIMATED_CHECK_DELAY, ANIMATED_CHECK_DURATION};
     use crate::layout_audit::{audit_scene, check_texts, measure};
     use crate::motion::testing::{
         FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
@@ -605,7 +701,7 @@ mod tests {
         let idle_bounds = bounds_of(vcx, "lb-main").expect("idle bounds");
         assert!((f32::from(idle_bounds.size.height) - 32.0).abs() < 0.5);
 
-        // Transition to Loading: width eases smoothly over 250 ms and settles.
+        // Transition to Loading: the width glides over 400 ms; the spinner keeps turning.
         let t0 = motion::now();
         view.update(vcx, |h, cx| {
             h.state = LoadingState::Loading;
@@ -619,10 +715,11 @@ mod tests {
             "width transition should request frames"
         );
         advance(LOADING_WIDTH_DURATION);
+        let probe = FrameProbe::start();
         render_frame(vcx);
-        assert_idle(vcx);
+        assert!(probe.requested() > 0, "the spinner turns while loading");
 
-        // Transition to Success: AnimatedCheck (300 ms) + width (250 ms), idle at 300 ms.
+        // Transition to Success: check (50 + 350 ms) + width (400 ms), idle at 400 ms.
         let t1 = motion::now();
         view.update(vcx, |h, cx| {
             h.state = LoadingState::Success;
@@ -632,11 +729,11 @@ mod tests {
         let probe = FrameProbe::start();
         render_frame(vcx);
         assert!(probe.requested() > 0);
-        advance(ANIMATED_CHECK_DURATION);
+        advance(ANIMATED_CHECK_DELAY + ANIMATED_CHECK_DURATION);
         render_frame(vcx);
         assert_idle(vcx);
 
-        // Transition to Error: shake (300 ms) + width (250 ms), idle at 300 ms.
+        // Transition to Error: shake (500 ms) + cross (400 ms), idle at 500 ms.
         let t2 = motion::now();
         view.update(vcx, |h, cx| {
             h.state = LoadingState::Error;
@@ -694,7 +791,8 @@ mod tests {
             h.changed_at = Some(motion::now());
             cx.notify();
         });
-        settle(vcx);
+        advance(LOADING_WIDTH_DURATION);
+        render_frame(vcx);
 
         click_id(vcx, "lb-main");
         press(vcx, "enter space");
@@ -801,5 +899,60 @@ mod tests {
                 "layout_audit failed ({state:?}, {variant:?}, {size:?}): {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn icon_pops_from_60_percent_and_text_rises_4px() {
+        let _r = reduced_motion_override(false);
+        let t0 = motion::now();
+        assert_eq!(icon_pop_at(None, t0), (1.0, 1.0));
+        let (s, a) = icon_pop_at(Some(t0), t0);
+        assert!((s - 0.6).abs() < 1e-4 && a.abs() < 1e-4, "{s} {a}");
+        assert_eq!(icon_pop_at(Some(t0), t0 + LOADING_ICON_POP), (1.0, 1.0));
+        let (dy, a) = content_in_at(Some(t0), t0);
+        assert!((dy - 4.0).abs() < 1e-4 && a.abs() < 1e-4);
+        assert_eq!(content_in_at(Some(t0), t0 + LOADING_CONTENT_IN), (0.0, 1.0));
+        assert_eq!(LOADING_WIDTH_DURATION, Duration::from_millis(400));
+        assert_eq!(ERROR_SHAKE_DURATION, Duration::from_millis(500));
+        assert_eq!(LOADING_RESET_AFTER, Duration::from_millis(1800));
+    }
+
+    struct ResetHost {
+        state: LoadingState,
+        changed_at: Option<Instant>,
+    }
+
+    impl Render for ResetHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let this = cx.entity();
+            div().child(
+                LoadingButton::new("lb-reset", &Theme::dark(), "Guardar")
+                    .state(self.state)
+                    .state_changed_at(self.changed_at)
+                    .on_reset(move |_, cx| {
+                        this.update(cx, |h, cx| {
+                            h.state = LoadingState::Idle;
+                            h.changed_at = Some(motion::now());
+                            cx.notify();
+                        });
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn success_goes_back_to_idle_after_1800_ms(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let (view, vcx) = open_window(cx, |_, _| ResetHost {
+            state: LoadingState::Success,
+            changed_at: Some(motion::now()),
+        });
+        render_frame(vcx);
+        vcx.executor().advance_clock(Duration::from_millis(1700));
+        vcx.run_until_parked();
+        assert_eq!(view.read_with(vcx, |h, _| h.state), LoadingState::Success);
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        vcx.run_until_parked();
+        assert_eq!(view.read_with(vcx, |h, _| h.state), LoadingState::Idle);
     }
 }

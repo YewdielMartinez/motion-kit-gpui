@@ -10,8 +10,8 @@
 //! - Keyboard navigation follows the WAI-ARIA window splitter model (`ArrowLeft`/`ArrowRight` in
 //!   horizontal, `ArrowUp`/`ArrowDown` in vertical, `Home`/`End`, and `Enter`/`Space` to collapse
 //!   or expand an adjacent collapsible pane).
-//! - Collapsing/expanding animates over `collapse_duration` (default `320 ms`) with
-//!   [`ease::SHEET`](mk_theme::motion::ease::SHEET), snaps under [`reduced_motion`](crate::reduced_motion),
+//! - Collapsing/expanding animates over `collapse_duration` (default `300 ms`) with
+//!   [`ease::SWATCH`](mk_theme::motion::ease::SWATCH) (`resizable-panel/engine.ts:315`), snaps under [`reduced_motion`](crate::reduced_motion),
 //!   and asks for zero animation frames at rest.
 
 use std::rc::Rc;
@@ -35,7 +35,8 @@ const DEFAULT_MIN_RATIO: f32 = 0.15;
 const DEFAULT_MAX_RATIO: f32 = 0.85;
 const DEFAULT_STEP_RATIO: f32 = 0.05;
 const DEFAULT_HANDLE_SIZE: f32 = 8.0;
-const DEFAULT_COLLAPSE_MS: u64 = 320;
+/// Collapse / expand: `300 ms` `SWATCH` (`resizable-panel/engine.ts:315`).
+const DEFAULT_COLLAPSE_MS: u64 = 300;
 const COLLAPSED_EPSILON: f32 = 0.001;
 const GRIP_REST_LEN: f32 = 28.0;
 const GRIP_HOVER_LEN: f32 = 40.0;
@@ -473,7 +474,7 @@ impl Resizable {
         self
     }
 
-    /// Duration of the collapse/expand animation on [`ease::SHEET`] (default `320 ms`).
+    /// Duration of the collapse/expand animation on [`ease::SWATCH`] (default `300 ms`).
     pub fn collapse_duration(mut self, duration: Duration) -> Self {
         self.collapse_duration = duration;
         self
@@ -844,7 +845,7 @@ impl RenderOnce for Resizable {
                     pm.open_tween.to(
                         if c { 0.0 } else { 1.0 },
                         self.collapse_duration,
-                        ease::SHEET,
+                        ease::SWATCH,
                     );
                 }
                 factors.push(pm.open_tween.tick(window));
@@ -871,13 +872,15 @@ impl RenderOnce for Resizable {
             let active_drag_handle = st.drag.as_ref().map(|d| d.handle_ix);
             let drag_moved = st.drag.as_ref().is_some_and(|d| d.moved);
             if drag_moved {
-                st.bubble_alpha.to(1.0, BUBBLE_FADE_IN_DUR, ease::FLOW);
+                st.bubble_alpha
+                    .to(1.0, BUBBLE_FADE_IN_DUR, motion::gsap::POWER1_OUT);
                 if let Some(d) = &st.drag {
                     st.last_bubble_handle = d.handle_ix;
                     st.last_bubble_pos = d.pointer_local;
                 }
             } else {
-                st.bubble_alpha.to(0.0, BUBBLE_FADE_OUT_DUR, ease::FLOW);
+                st.bubble_alpha
+                    .to(0.0, BUBBLE_FADE_OUT_DUR, motion::gsap::POWER1_IN);
             }
             let bubble_alpha = st.bubble_alpha.tick(window).clamp(0.0, 1.0);
 

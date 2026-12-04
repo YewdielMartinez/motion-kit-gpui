@@ -249,8 +249,8 @@ pub fn render(
 
     p.section_page(
         p.tr(
-            "Gráfica vectorial en canvas (Line, Area con bandas lower_values, Bar, StackedBar y Composed) con huecos None, animación Tween (600 ms) y navegación por puntero o teclado.",
-            "Vector canvas chart (Line, Area with lower_values bands, Bar, StackedBar, and Composed) with None gaps, 600 ms Tween entry, and pointer/keyboard navigation.",
+            "Gráfica vectorial en canvas (Line, Area con bandas lower_values, Bar, StackedBar y Composed) con huecos None, entrada al aparecer (barrido WIPE de 700 ms en líneas, barras de 700 ms escalonadas), datos que se deslizan 600 ms y navegación por puntero o teclado.",
+            "Vector canvas chart (Line, Area with lower_values bands, Bar, StackedBar, and Composed) with None gaps, an entrance on first appearance (700 ms WIPE on lines, staggered 700 ms bars), a 600 ms data glide, and pointer/keyboard navigation.",
         ),
         vec![
             p.example(

@@ -383,8 +383,8 @@ pub fn render(
         .rounded(px(12.0))
         .bg(c.bg)
         .child(p.caption(p.tr(
-            "Paridad web (stepper / steps): cuatro layouts (Horizontal, Vertical, Compact y Dots con cápsula activa de 20 px frente a 8 px), AnimatedCheck de 300 ms al completar un paso, conectores animados de 300 ms y transición lateral de contenido de ±24 px en 250 ms (SIGNATURE) según Forward/Backward. En modo busy bloquea avance/retroceso y muestra Spinner en el botón primario. Cero frames en reposo y salto instantáneo bajo movimiento reducido.",
-            "Web parity (stepper / steps): four layouts (Horizontal, Vertical, Compact, and Dots with 20 px active capsule vs 8 px idle dots), 300 ms AnimatedCheck on step completion, 300 ms animated connectors, and ±24 px lateral content slide over 250 ms (SIGNATURE) matching Forward/Backward. Busy mode locks navigation and renders Spinner inside the primary action button. Zero frames at rest and instant state under reduced motion.",
+            "Paridad web (stepper / steps): cuatro layouts (Horizontal, Vertical, Compact y Dots con cápsula activa de 20 px frente a 8 px), AnimatedCheck de 300 ms al completar un paso, conectores animados de 300 ms y el contenido del paso nuevo cae desde −20 px (flowIn: 500 ms, curva FLOW, 50 ms entre elementos). En modo busy bloquea avance/retroceso y muestra Spinner en el botón primario. Cero frames en reposo y salto instantáneo bajo movimiento reducido.",
+            "Web parity (stepper / steps): four layouts (Horizontal, Vertical, Compact, and Dots with 20 px active capsule vs 8 px idle dots), 300 ms AnimatedCheck on step completion, 300 ms animated connectors, and the new step's content drops in from −20 px (flowIn: 500 ms FLOW, 50 ms between items). Busy mode locks navigation and renders Spinner inside the primary action button. Zero frames at rest and instant state under reduced motion.",
         )));
 
     p.section_page(

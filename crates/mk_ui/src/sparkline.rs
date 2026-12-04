@@ -1,5 +1,13 @@
-//! `Sparkline`: compact inline area/line chart in `canvas` using `PathBuilder` and
-//! [`trim_polyline`](crate::motion::draw_path::trim_polyline) for optional `450 ms` draw-in.
+//! `Sparkline`: compact inline area/line chart in `canvas` (the stat card's sparkline,
+//! `stat-card/engine.ts`).
+//!
+//! Motion (web `stat-card/engine.ts:181-185,234-236`):
+//! - **Entrance** (from [`Sparkline::animate_from`]): the line draws itself in 900 ms `WIPE`
+//!   (`stroke-dashoffset`), the area fades in 500 ms `power1.out` after 400 ms, and the end dot
+//!   pops `scale 0 -> 1` in 300 ms `POP` after 850 ms.
+//! - **New data** of the same length: the points morph from where they are drawn to the new ones
+//!   in 600 ms `SWATCH`. Another length is drawn at once.
+//! - Reduced motion: the final state at once; nothing asks for frames at rest.
 //!
 //! ```ignore
 //! Sparkline::new(&theme, vec![12.0, 18.0, 14.0, 26.0, 31.0])
@@ -15,40 +23,48 @@ use gpui::{
 };
 use mk_theme::{Rgba, Theme};
 
-use crate::motion::{self, ease, polyline_length, trim_polyline};
+use crate::motion::{self, ease, gsap, polyline_length, trim_polyline};
+use crate::paint::paint_disc;
 
-/// Default draw-in duration (`450 ms`).
-pub const SPARKLINE_DRAW_DURATION: Duration = Duration::from_millis(450);
+/// Line draw-in of the entrance (`900 ms`, `WIPE`, `stat-card/engine.ts:234`).
+pub const SPARKLINE_DRAW_DURATION: Duration = Duration::from_millis(900);
 
-/// End-dot pop/bounce duration (`300 ms`) with `ease::POP` once the stroke reaches `progress >= 0.99`.
+/// End-dot pop (`300 ms`, `POP`, after 850 ms, `stat-card/engine.ts:236`).
 pub const SPARKLINE_DOT_POP_DURATION: Duration = Duration::from_millis(300);
 
-const SPARKLINE_DOT_REST_RADIUS: f32 = 3.5;
-const SPARKLINE_DOT_START_RADIUS: f32 = 2.5;
-const SPARKLINE_DOT_PEAK_RADIUS: f32 = 5.5;
-/// Linear progress fraction at which `ease::SIGNATURE` reaches `0.99`.
-const SIGNATURE_T99: f32 = 0.6625;
+/// Area fade (`500 ms` `power1.out` after `400 ms`, `stat-card/engine.ts:235`).
+const AREA_FADE: Duration = Duration::from_millis(500);
+const AREA_DELAY: Duration = Duration::from_millis(400);
+const DOT_DELAY: Duration = Duration::from_millis(850);
+/// Point morph on new data (`600 ms`, `SWATCH`, `stat-card/engine.ts:181-185`).
+const MORPH_DURATION: Duration = Duration::from_millis(600);
+const DOT_RADIUS: f32 = 3.5;
 
-/// Computes `(dot_radius_px, halo_alpha)` for a `0.0..=1.0` dot-pop progress.
-///
-/// The radius bounces `2.5 -> 5.5 -> 3.5 px` using `ease::POP`, accompanied by a soft halo
-/// that fades cleanly to `0.0` at rest.
-pub(crate) fn end_dot_pose(dot_t: f32) -> (f32, f32) {
-    let t = dot_t.clamp(0.0, 1.0);
-    if t >= 1.0 {
-        return (SPARKLINE_DOT_REST_RADIUS, 0.0);
-    }
-    let radius = if t < 0.5 {
-        let u = t * 2.0;
-        SPARKLINE_DOT_START_RADIUS
-            + (SPARKLINE_DOT_PEAK_RADIUS - SPARKLINE_DOT_START_RADIUS) * ease::POP.solve(u)
-    } else {
-        let u = (t - 0.5) * 2.0;
-        SPARKLINE_DOT_PEAK_RADIUS
-            - (SPARKLINE_DOT_PEAK_RADIUS - SPARKLINE_DOT_REST_RADIUS) * ease::POP.solve(u)
+/// `(line, area opacity, dot scale)` of the entrance `elapsed` after it started, for a draw-in
+/// of `draw` (900 ms by default).
+fn entrance_at(elapsed: Duration, draw: Duration) -> (f32, f32, f32) {
+    let share = |e: Duration, total: Duration| {
+        if total.is_zero() {
+            1.0
+        } else {
+            (e.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
+        }
     };
-    let halo_alpha = 0.28 * (1.0 - t);
-    (radius.max(0.5), halo_alpha.max(0.0))
+    let line = ease::WIPE.solve(share(elapsed, draw)).clamp(0.0, 1.0);
+    let area = gsap::POWER1_OUT.solve(share(elapsed.saturating_sub(AREA_DELAY), AREA_FADE));
+    let dot = ease::POP
+        .solve(share(
+            elapsed.saturating_sub(DOT_DELAY),
+            SPARKLINE_DOT_POP_DURATION,
+        ))
+        .max(0.0);
+    (line, area, dot)
+}
+
+/// Length of the whole entrance (the latest of line, area and dot).
+fn entrance_len(draw: Duration) -> Duration {
+    draw.max(AREA_DELAY + AREA_FADE)
+        .max(DOT_DELAY + SPARKLINE_DOT_POP_DURATION)
 }
 
 /// Normalizes `values` into `[x, y]` canvas points inside `[pad..=width-pad, pad..=height-pad]`.
@@ -92,25 +108,9 @@ pub fn sparkline_points(values: &[f32], width: f32, height: f32, pad: f32) -> Ve
         .collect()
 }
 
-fn paint_circle(window: &mut Window, cx_p: f32, cy_p: f32, r: f32, color: Hsla) {
-    if r <= 0.0 {
-        return;
-    }
-    let mut dot = PathBuilder::fill();
-    let steps = 16;
-    for s in 0..steps {
-        let a = (s as f32 / steps as f32) * std::f32::consts::TAU;
-        let p = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
-        if s == 0 {
-            dot.move_to(p);
-        } else {
-            dot.line_to(p);
-        }
-    }
-    dot.close();
-    if let Ok(path) = dot.build() {
-        window.paint_path(path, color);
-    }
+/// Points of `values` normalised to the unit box (`sparkline_points` with no padding).
+fn unit_points(values: &[f32]) -> Vec<[f32; 2]> {
+    sparkline_points(values, 1.0, 1.0, 0.0)
 }
 
 struct SparklineState {
@@ -118,7 +118,18 @@ struct SparklineState {
     prev_prev_values: Vec<f32>,
     colliding: bool,
     last_animate_from: Option<Instant>,
-    effective_animate_from: Option<Instant>,
+    entered_at: Option<Instant>,
+    /// The unit points drawn when the data changed, and when (the morph's start).
+    morph: Option<(Vec<[f32; 2]>, Instant)>,
+}
+
+/// What one frame of a sparkline paints besides its values.
+#[derive(Clone, Copy)]
+struct SparkFrame {
+    line: f32,
+    area: f32,
+    dot: f32,
+    morph: f32,
 }
 
 /// Compact inline trend line / area sparkline.
@@ -187,18 +198,20 @@ impl Sparkline {
         self
     }
 
-    /// Shows or hides the final point dot (bounces `2.5 -> 5.5 -> 3.5 px` with `ease::POP` when
-    /// draw-in completes). Enabled by default.
+    /// Shows or hides the final point dot (it pops `scale 0 -> 1` at the end of the entrance).
+    /// Enabled by default.
     pub fn show_end_dot(mut self, show: bool) -> Self {
         self.show_last_dot = show;
         self
     }
 
+    /// Plays the entrance from `started` (a new instant replays it).
     pub fn animate_from(mut self, started: Option<Instant>) -> Self {
         self.animate_from = started;
         self
     }
 
+    /// Length of the line draw-in (default [`SPARKLINE_DRAW_DURATION`]).
     pub fn duration(mut self, dur: Duration) -> Self {
         self.duration = dur.max(Duration::from_millis(1));
         self
@@ -208,6 +221,7 @@ impl Sparkline {
 impl RenderOnce for Sparkline {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let at = motion::now();
+        let reduced = motion::reduced_motion();
         let has_explicit_id = self.id.is_some();
         let state_key = match self.id {
             Some(id) => {
@@ -216,86 +230,102 @@ impl RenderOnce for Sparkline {
             None => ElementId::Name(SharedString::new_static("mk-sparkline-state")),
         };
 
-        let init_values = self.values.clone();
         let init_anim = self.animate_from;
         let state = window.use_keyed_state(state_key, cx, |_, _| SparklineState {
-            prev_values: init_values.clone(),
-            prev_prev_values: init_values,
+            prev_values: self.values.clone(),
+            prev_prev_values: self.values.clone(),
             colliding: false,
             last_animate_from: init_anim,
-            effective_animate_from: if motion::reduced_motion() {
-                None
-            } else {
-                init_anim
-            },
+            entered_at: init_anim.filter(|_| !reduced),
+            morph: None,
         });
 
-        let effective_start = state.update(cx, |st, _| {
+        let draw = self.duration;
+        let (frame, morph_from) = state.update(cx, |st, _| {
             if self.animate_from != st.last_animate_from {
                 st.last_animate_from = self.animate_from;
-                st.effective_animate_from = if motion::reduced_motion() {
-                    None
-                } else {
-                    self.animate_from
-                };
-                st.prev_values = self.values.clone();
-                st.prev_prev_values = self.values.clone();
+                st.entered_at = self.animate_from.filter(|_| !reduced);
+                st.morph = None;
+                st.prev_values.clone_from(&self.values);
+                st.prev_prev_values.clone_from(&self.values);
             } else if st.prev_values != self.values {
                 if !has_explicit_id && self.values == st.prev_prev_values {
                     st.colliding = true;
                 }
+                // Morph from what is drawn now (mid-morph included) when the length holds.
+                let from = (!reduced && !st.colliding && st.prev_values.len() == self.values.len())
+                    .then(|| {
+                        let target = unit_points(&st.prev_values);
+                        match &st.morph {
+                            Some((from, start)) => {
+                                let k = ease::SWATCH.solve(motion::progress(
+                                    *start,
+                                    MORPH_DURATION,
+                                    at,
+                                ));
+                                from.iter()
+                                    .zip(&target)
+                                    .map(|(a, b)| {
+                                        [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
+                                    })
+                                    .collect()
+                            }
+                            None => target,
+                        }
+                    });
+                st.morph = from.map(|f| (f, at));
                 st.prev_prev_values = std::mem::replace(&mut st.prev_values, self.values.clone());
-                if motion::reduced_motion() {
-                    st.effective_animate_from = None;
-                } else if !st.colliding {
-                    st.effective_animate_from = Some(at);
-                }
-            } else {
-                st.prev_prev_values = st.prev_values.clone();
+            } else if st.prev_prev_values != st.prev_values {
+                st.prev_prev_values.clone_from(&st.prev_values);
             }
-            st.effective_animate_from
-        });
 
-        let reduced = motion::reduced_motion();
-        let show_dot = self.show_last_dot;
-        let (progress, draw_running, dot_radius, halo_alpha, dot_running) =
-            match (effective_start, reduced) {
-                (_, true) | (None, false) => {
-                    let r = if show_dot {
-                        SPARKLINE_DOT_REST_RADIUS
-                    } else {
-                        0.0
-                    };
-                    (1.0, false, r, 0.0, false)
+            let (line, area, dot) = match st.entered_at {
+                Some(start)
+                    if !reduced && at.saturating_duration_since(start) < entrance_len(draw) =>
+                {
+                    entrance_at(at.saturating_duration_since(start), draw)
                 }
-                (Some(start), false) => {
-                    let linear = motion::progress(start, self.duration, at);
-                    let eased = ease::SIGNATURE.solve(linear).clamp(0.0, 1.0);
-                    let draw_run = linear < 1.0;
-                    if show_dot && eased >= 0.99 {
-                        let dot_start = start + self.duration.mul_f32(SIGNATURE_T99);
-                        let dot_t = motion::progress(dot_start, SPARKLINE_DOT_POP_DURATION, at);
-                        let (r, halo) = end_dot_pose(dot_t);
-                        (eased, draw_run, r, halo, dot_t < 1.0)
-                    } else {
-                        (eased, draw_run, 0.0, 0.0, false)
-                    }
+                _ => {
+                    st.entered_at = None;
+                    (1.0, 1.0, 1.0)
                 }
             };
-        if draw_running || dot_running {
+            let morph = match &st.morph {
+                Some((_, start)) if !reduced => {
+                    let p = motion::progress(*start, MORPH_DURATION, at);
+                    if p >= 1.0 {
+                        st.morph = None;
+                        1.0
+                    } else {
+                        ease::SWATCH.solve(p)
+                    }
+                }
+                _ => {
+                    st.morph = None;
+                    1.0
+                }
+            };
+            let from = st.morph.as_ref().map(|(f, _)| f.clone());
+            (
+                SparkFrame {
+                    line,
+                    area,
+                    dot,
+                    morph,
+                },
+                from,
+            )
+        });
+        if frame.line < 1.0 || frame.area < 1.0 || frame.dot != 1.0 || morph_from.is_some() {
             motion::request_frame(window);
         }
 
         let values = self.values;
+        let show_dot = self.show_last_dot;
         let stroke_w = self.stroke_width;
         let stroke_hsla: Hsla = self.color.into();
         let fill_hsla: Hsla = gpui::Rgba {
-            a: self.color.a * 0.16,
-            ..self.color
-        }
-        .into();
-        let halo_hsla: Hsla = gpui::Rgba {
-            a: self.color.a * halo_alpha,
+            a: self.color.a * 0.16 * frame.area,
             ..self.color
         }
         .into();
@@ -307,33 +337,35 @@ impl RenderOnce for Sparkline {
             move |bounds: Bounds<Pixels>, (), window: &mut Window, _cx: &mut App| {
                 let w = f32::from(bounds.size.width);
                 let h = f32::from(bounds.size.height);
-                let pts = sparkline_points(&values, w, h, pad);
+                let mut pts = sparkline_points(&values, w, h, pad);
                 if pts.len() < 2 {
                     return;
                 }
-                let total_len = polyline_length(&pts);
-                let vis_len = total_len * progress;
-                if vis_len <= 0.0 {
-                    return;
+                if let Some(from) = &morph_from
+                    && from.len() == pts.len()
+                {
+                    let uw = (w - pad * 2.0).max(1.0);
+                    let uh = (h - pad * 2.0).max(1.0);
+                    for (p, f) in pts.iter_mut().zip(from) {
+                        let fx = pad + f[0] * uw;
+                        let fy = pad + f[1] * uh;
+                        p[0] = fx + (p[0] - fx) * frame.morph;
+                        p[1] = fy + (p[1] - fy) * frame.morph;
+                    }
                 }
                 let ox = f32::from(bounds.origin.x);
                 let oy = f32::from(bounds.origin.y);
                 let map = |p: [f32; 2]| point(px(ox + p[0]), px(oy + p[1]));
 
-                let mut visible_pts = Vec::new();
-                trim_polyline(&pts, vis_len, |p| visible_pts.push(p));
-                if visible_pts.len() < 2 {
-                    return;
-                }
-
-                if fill_area {
+                // The area is the whole shape, fading in on its own (not clipped by the draw).
+                if fill_area && frame.area > 0.001 {
                     let mut area = PathBuilder::fill();
                     let baseline_y = oy + h - pad * 0.5;
-                    area.move_to(point(px(ox + visible_pts[0][0]), px(baseline_y)));
-                    for p in &visible_pts {
+                    area.move_to(point(px(ox + pts[0][0]), px(baseline_y)));
+                    for p in &pts {
                         area.line_to(map(*p));
                     }
-                    if let Some(last) = visible_pts.last() {
+                    if let Some(last) = pts.last() {
                         area.line_to(point(px(ox + last[0]), px(baseline_y)));
                     }
                     area.close();
@@ -343,25 +375,38 @@ impl RenderOnce for Sparkline {
                 }
 
                 let mut stroke = PathBuilder::stroke(stroke_w);
-                stroke.move_to(map(visible_pts[0]));
-                for p in &visible_pts[1..] {
-                    stroke.line_to(map(*p));
+                if frame.line >= 1.0 {
+                    stroke.move_to(map(pts[0]));
+                    for p in &pts[1..] {
+                        stroke.line_to(map(*p));
+                    }
+                } else {
+                    let vis_len = polyline_length(&pts) * frame.line;
+                    let mut first = true;
+                    trim_polyline(&pts, vis_len, |p| {
+                        if first {
+                            stroke.move_to(map(p));
+                            first = false;
+                        } else {
+                            stroke.line_to(map(p));
+                        }
+                    });
                 }
                 if let Ok(path) = stroke.build() {
                     window.paint_path(path, stroke_hsla);
                 }
 
                 if show_dot
-                    && progress >= 0.99
-                    && dot_radius > 0.0
+                    && frame.dot > 0.0
                     && let Some(last) = pts.last()
                 {
-                    let cx_p = ox + last[0];
-                    let cy_p = oy + last[1];
-                    if halo_alpha > 0.001 {
-                        paint_circle(window, cx_p, cy_p, dot_radius + 3.5, halo_hsla);
-                    }
-                    paint_circle(window, cx_p, cy_p, dot_radius, stroke_hsla);
+                    paint_disc(
+                        window,
+                        ox + last[0],
+                        oy + last[1],
+                        DOT_RADIUS * frame.dot,
+                        stroke_hsla,
+                    );
                 }
             },
         )
@@ -400,18 +445,18 @@ mod tests {
     }
 
     #[test]
-    fn end_dot_pose_bounces_from_2_5_to_5_5_to_3_5_and_fades_halo() {
-        let (r0, h0) = end_dot_pose(0.0);
-        assert!((r0 - 2.5).abs() < 1e-4, "start radius {r0}");
-        assert!(h0 > 0.2, "initial halo {h0}");
-
-        let (r_peak, h_mid) = end_dot_pose(0.5);
-        assert!((r_peak - 5.5).abs() < 1e-4, "peak radius {r_peak}");
-        assert!(h_mid > 0.0 && h_mid < h0);
-
-        let (r_end, h_end) = end_dot_pose(1.0);
-        assert!((r_end - 3.5).abs() < 1e-4, "rest radius {r_end}");
-        assert_eq!(h_end, 0.0);
+    fn entrance_follows_the_stat_card_engine() {
+        // stat-card/engine.ts:234-236.
+        let ms = Duration::from_millis;
+        let draw = SPARKLINE_DRAW_DURATION;
+        assert_eq!(draw.as_millis(), 900);
+        assert_eq!(entrance_at(ms(0), draw), (0.0, 0.0, 0.0));
+        let (line, area, dot) = entrance_at(ms(400), draw);
+        assert!(line > 0.0 && line < 1.0 && area == 0.0 && dot == 0.0);
+        let (_, area, dot) = entrance_at(ms(850), draw);
+        assert!(area > 0.5 && dot == 0.0);
+        assert_eq!(entrance_at(ms(1150), draw), (1.0, 1.0, 1.0));
+        assert_eq!(entrance_len(draw).as_millis(), 1150);
     }
 
     struct SparkHarness {
@@ -451,17 +496,17 @@ mod tests {
             show_end_dot: true,
         });
 
-        // At 450 ms the stroke finished drawing, and the 300 ms end-dot pop is still running.
-        advance(Duration::from_millis(450));
+        // At 900 ms the stroke has drawn, and the end-dot pop (850 + 300 ms) still runs.
+        advance(Duration::from_millis(900));
         let mid_probe = FrameProbe::start();
         render_frame(vcx);
         assert!(
             mid_probe.requested() > 0,
-            "end-dot bounce should still request frames at 450 ms"
+            "end-dot pop should still request frames at 900 ms"
         );
 
-        // Once the bounce finishes (~600 ms total), it settles cleanly to 0 frames.
-        advance(Duration::from_millis(250));
+        // Once the pop finishes (1150 ms total), it settles cleanly to 0 frames.
+        advance(Duration::from_millis(260));
         assert_idle(vcx);
 
         let frame = measure(vcx, 320.0, 120.0);
@@ -500,10 +545,7 @@ mod tests {
         });
         let probe = FrameProbe::start();
         render_frame(vcx);
-        assert!(
-            probe.requested() > 0,
-            "data change should trigger draw + end-dot bounce"
-        );
+        assert!(probe.requested() > 0, "data change should morph the points");
         settle(vcx);
         assert_idle(vcx);
 
