@@ -330,9 +330,28 @@ fn web_curves(g: &mut Gallery, p: &P) -> AnyElement {
                 *r += 1;
             }
         }));
-    let cards = ease::ALL.iter().enumerate().map(|(i, (name, e))| {
-        let e = *e;
-        let range = range_of(|x| e.solve(x));
+    // The 29 CSS-sampled curves plus the exact GSAP `elastic.out(1, .45)` the web uses by name
+    // (`core/gsap.ts:9`), whose overshoot differs from `ease::ELASTIC` (the `--mk-ease-elastic`).
+    type Curve = std::rc::Rc<dyn Fn(f32) -> f32>;
+    let gsap_entry: (String, String, Curve) = (
+        "motion::ELASTIC_WEB".to_string(),
+        "GSAP elastic.out(1, 0.45)".to_string(),
+        std::rc::Rc::new(|x: f32| mk_ui::motion::ELASTIC_WEB.solve(x)),
+    );
+    let entries = ease::ALL
+        .iter()
+        .map(|(name, e)| {
+            let e = *e;
+            let curve: Curve = std::rc::Rc::new(move |x: f32| e.solve(x));
+            (
+                format!("ease::{}", name.to_uppercase()),
+                describe(&e),
+                curve,
+            )
+        })
+        .chain(std::iter::once(gsap_entry));
+    let cards = entries.enumerate().map(|(i, (name, desc, e))| {
+        let range = range_of(|x| e(x));
         let inner = w - 24.0;
         // The ball overshoots up to 1.4 times its travel without leaving the track.
         let travel = ((inner - 14.0) / 1.45).floor();
@@ -343,22 +362,18 @@ fn web_curves(g: &mut Gallery, p: &P) -> AnyElement {
                 s.web_runs[i] += 1;
             }));
         card(p, w)
-            .child(plot(p, inner, 72.0, range, |x| e.solve(x)))
+            .child(plot(p, inner, 72.0, range, |x| e(x)))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(
-                        mono(p, 12.0)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(format!("ease::{}", name.to_uppercase())),
-                    )
+                    .child(mono(p, 12.0).font_weight(FontWeight::MEDIUM).child(name))
                     .child(
                         mono(p, 10.5)
                             .text_color(c.muted)
                             .overflow_hidden()
-                            .child(describe(&e)),
+                            .child(desc),
                     ),
             )
             .child(track(
@@ -368,7 +383,7 @@ fn web_curves(g: &mut Gallery, p: &P) -> AnyElement {
                 travel,
                 runs[i],
                 dur,
-                move |x| e.solve(x),
+                move |x| e(x),
             ))
             .child(div().flex().child(play))
     });
@@ -396,10 +411,10 @@ fn web_curves(g: &mut Gallery, p: &P) -> AnyElement {
                 .children(cards),
         );
     p.example(
-        p.tr("Curvas del kit web (29)", "Web kit curves (29)"),
+        p.tr("Curvas del kit web (29 + GSAP)", "Web kit curves (29 + GSAP)"),
         Some(p.tr(
-            "mk_theme::motion::ease::ALL: las curvas de motion-kit, generadas desde tokens.css. Las que se pasan de 1 (elastic, click, pop...) sobrepasan el destino en la bola y en la gráfica; la duración es la del selector.",
-            "mk_theme::motion::ease::ALL: the motion-kit curves, generated from tokens.css. The ones that go past 1 (elastic, click, pop...) overshoot the target in the ball and in the plot; the duration is the one of the selector.",
+            "mk_theme::motion::ease::ALL: las curvas de motion-kit, generadas desde tokens.css, y `motion::ELASTIC_WEB` (el `elastic.out(1, .45)` exacto de GSAP, distinto de `ease::ELASTIC`, que es la variable CSS). Las que se pasan de 1 (elastic, click, pop...) sobrepasan el destino en la bola y en la gráfica; la duración es la del selector.",
+            "mk_theme::motion::ease::ALL: the motion-kit curves, generated from tokens.css, plus `motion::ELASTIC_WEB` (the exact GSAP `elastic.out(1, .45)`, not the same as `ease::ELASTIC`, which is the CSS variable). The ones that go past 1 (elastic, click, pop...) overshoot the target in the ball and in the plot; the duration is the one of the selector.",
         )),
         stage,
         Some("motion-web-curves"),

@@ -14,7 +14,8 @@ use gpui::{
 };
 use mk_theme::Theme;
 use mk_ui::{
-    Gap, IconButton, Segments, Select, SelectOption, SelectionGroup, TextArea, TextField,
+    Gap, IconButton, MultiSelect, MultiSelectOption, MultiSelectSize, MultiSelectVariant, Segments,
+    Select, SelectOption, SelectionGroup, TagInput, TagInputSize, TextArea, TextField,
     TextFieldEvent,
 };
 
@@ -99,6 +100,18 @@ pub struct Demo {
     pub select_disabled: Entity<Select>,
     pub select_long: Entity<Select>,
     pub select_focus: Entity<Select>,
+    pub multi: Entity<MultiSelect>,
+    pub multi_empty: Entity<MultiSelect>,
+    pub multi_disabled: Entity<MultiSelect>,
+    pub multi_max: Entity<MultiSelect>,
+    pub multi_sm: Entity<MultiSelect>,
+    pub multi_lg: Entity<MultiSelect>,
+    pub multi_outlined: Entity<MultiSelect>,
+    pub tags: Entity<TagInput>,
+    pub tags_suggest: Entity<TagInput>,
+    pub tags_disabled: Entity<TagInput>,
+    pub tags_max: Entity<TagInput>,
+    pub tags_lg: Entity<TagInput>,
     pub selection: SelectionGroup,
     pub selection_lang: Option<Lang>,
     pub tab: usize,
@@ -236,6 +249,115 @@ impl Demo {
             select_long.clone(),
         ]);
 
+        let multi_options = || {
+            vec![
+                MultiSelectOption::new("design", "Diseño").group("Disciplinas"),
+                MultiSelectOption::new("motion", "Movimiento").group("Disciplinas"),
+                MultiSelectOption::new("frontend", "Frontend").group("Ingeniería"),
+                MultiSelectOption::new("backend", "Backend").group("Ingeniería"),
+                MultiSelectOption::new("rust", "Rust").group("Lenguajes"),
+                MultiSelectOption::new("gpui", "GPUI").group("Lenguajes"),
+                MultiSelectOption::new("docs", "Documentación").group("Otros"),
+                MultiSelectOption::new("qa", "QA")
+                    .group("Otros")
+                    .hint("pruebas"),
+                MultiSelectOption::new("legacy", "Legacy").disabled(true),
+            ]
+        };
+        let multi = cx.new(|cx| {
+            MultiSelect::new("ms-basic", t, cx)
+                .options(multi_options())
+                .value(["design", "motion", "rust"])
+                .max(5)
+                .width(340.0)
+        });
+        let multi_empty = cx.new(|cx| {
+            MultiSelect::new("ms-empty", t, cx)
+                .options(multi_options())
+                .placeholder("Buscar disciplinas…")
+                .width(340.0)
+        });
+        let multi_disabled = cx.new(|cx| {
+            MultiSelect::new("ms-off", t, cx)
+                .options(multi_options())
+                .value(["rust"])
+                .disabled(true)
+                .width(340.0)
+        });
+        let multi_max = cx.new(|cx| {
+            MultiSelect::new("ms-max", t, cx)
+                .options(multi_options())
+                .value(["design", "motion"])
+                .max(3)
+                .width(340.0)
+        });
+        let multi_sm = cx.new(|cx| {
+            MultiSelect::new("ms-sm", t, cx)
+                .options(multi_options())
+                .value(["rust"])
+                .size(MultiSelectSize::Sm)
+                .width(300.0)
+        });
+        let multi_lg = cx.new(|cx| {
+            MultiSelect::new("ms-lg", t, cx)
+                .options(multi_options())
+                .value(["rust", "gpui"])
+                .size(MultiSelectSize::Lg)
+                .width(340.0)
+        });
+        let multi_outlined = cx.new(|cx| {
+            MultiSelect::new("ms-outlined", t, cx)
+                .options(multi_options())
+                .value(["design"])
+                .variant(MultiSelectVariant::Outlined)
+                .width(340.0)
+        });
+        let tag_suggestions = || {
+            [
+                "rust",
+                "gpui",
+                "motion-kit",
+                "desktop",
+                "accesible",
+                "windows",
+                "rendimiento",
+            ]
+        };
+        let tags = cx.new(|cx| {
+            TagInput::new("tag-basic", t, cx)
+                .suggestions(tag_suggestions())
+                .value(["rust", "gpui"])
+                .max(6)
+                .width(340.0)
+        });
+        let tags_suggest = cx.new(|cx| {
+            TagInput::new("tag-suggest", t, cx)
+                .suggestions(tag_suggestions())
+                .placeholder("Escribe para ver sugerencias…")
+                .width(340.0)
+        });
+        let tags_disabled = cx.new(|cx| {
+            TagInput::new("tag-off", t, cx)
+                .suggestions(tag_suggestions())
+                .value(["rust"])
+                .disabled(true)
+                .width(340.0)
+        });
+        let tags_max = cx.new(|cx| {
+            TagInput::new("tag-max", t, cx)
+                .suggestions(tag_suggestions())
+                .value(["uno", "dos"])
+                .max(2)
+                .width(340.0)
+        });
+        let tags_lg = cx.new(|cx| {
+            TagInput::new("tag-lg", t, cx)
+                .suggestions(tag_suggestions())
+                .value(["rust", "gpui"])
+                .size(TagInputSize::Lg)
+                .width(340.0)
+        });
+
         let selection = SelectionGroup::new(cx);
         Self {
             tf_name,
@@ -252,6 +374,18 @@ impl Demo {
             select_disabled,
             select_long,
             select_focus,
+            multi,
+            multi_empty,
+            multi_disabled,
+            multi_max,
+            multi_sm,
+            multi_lg,
+            multi_outlined,
+            tags,
+            tags_suggest,
+            tags_disabled,
+            tags_max,
+            tags_lg,
             selection,
             selection_lang: None,
             tab: 0,

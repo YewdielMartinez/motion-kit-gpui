@@ -24,8 +24,25 @@ fn motion_web_curves() -> impl IntoElement {
 
     div().size(px(12.0)).with_animation(
         "dot",
+        // `ease::ELASTIC` es la variable CSS `--mk-ease-elastic` (muestreada).
         Animation::new(web::BASE).with_easing(|t| ease::ELASTIC.solve(t)),
         |dot, t| dot.ml(px(240.0 * t)), // t pasa de 1.0: el rebote
+    )
+    // [/]
+}
+
+fn motion_gsap_elastic() -> impl IntoElement {
+    // [motion-gsap-elastic]
+    use gpui::{Animation, AnimationExt as _};
+    use mk_theme::motion::duration::web;
+    use mk_ui::motion::ELASTIC_WEB;
+
+    // `ELASTIC_WEB` es el `elastic.out(1, .45)` exacto de GSAP (`core/gsap.ts`): pico ~1.24,
+    // no el ~1.03 de `ease::ELASTIC`. Para otros parámetros: `elastic_out(a, p)` y `back_out(o)`.
+    div().size(px(12.0)).with_animation(
+        "dot",
+        Animation::new(web::BASE).with_easing(|t| ELASTIC_WEB.solve(t)),
+        |dot, t| dot.ml(px(240.0 * t)),
     )
     // [/]
 }

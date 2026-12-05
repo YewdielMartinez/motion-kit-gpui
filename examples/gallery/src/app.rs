@@ -12,8 +12,8 @@ use gpui::{
 };
 use mk_theme::{Mode, Theme, parse_hex, rgb};
 use mk_ui::{
-    Icon, IconButton, Pill, Placement, Popover, ScrollArea, SectionLabel, SegmentedControl, Select,
-    SwatchRow, TextField, TextFieldEvent, icon,
+    Icon, IconButton, MultiSelect, Pill, Placement, Popover, ScrollArea, SectionLabel,
+    SegmentedControl, Select, SwatchRow, TagInput, TextField, TextFieldEvent, icon,
 };
 
 use crate::i18n::Lang;
@@ -72,6 +72,8 @@ pub struct Gallery {
     pub fields: Vec<Entity<TextField>>,
     pub selects: Vec<Entity<Select>>,
     pub demo: Demo,
+    pub multi_selects: Vec<Entity<MultiSelect>>,
+    pub tag_inputs: Vec<Entity<TagInput>>,
     pub panels: PanelsDemo,
     /// Per-page state that does not need the theme (see [`Gallery::state`]).
     page_state: HashMap<TypeId, Box<dyn Any>>,
@@ -109,6 +111,22 @@ impl Gallery {
         let mut fields = vec![accent_field.clone()];
         let mut selects = Vec::new();
         let demo = Demo::new(theme, &mut fields, &mut selects, cx);
+        let multi_selects = vec![
+            demo.multi.clone(),
+            demo.multi_empty.clone(),
+            demo.multi_disabled.clone(),
+            demo.multi_max.clone(),
+            demo.multi_sm.clone(),
+            demo.multi_lg.clone(),
+            demo.multi_outlined.clone(),
+        ];
+        let tag_inputs = vec![
+            demo.tags.clone(),
+            demo.tags_suggest.clone(),
+            demo.tags_disabled.clone(),
+            demo.tags_max.clone(),
+            demo.tags_lg.clone(),
+        ];
         let panels = PanelsDemo::new(theme, cx);
         let focus = cx.focus_handle();
         window.focus(&focus);
@@ -130,6 +148,8 @@ impl Gallery {
             fields,
             selects,
             demo,
+            multi_selects,
+            tag_inputs,
             panels,
             page_state: HashMap::new(),
         }
@@ -173,6 +193,12 @@ impl Gallery {
         }
         for s in &self.selects {
             s.update(cx, |s, cx| s.set_theme(t, cx));
+        }
+        for m in &self.multi_selects {
+            m.update(cx, |m, cx| m.set_theme(t, cx));
+        }
+        for tag in &self.tag_inputs {
+            tag.update(cx, |tag, cx| tag.set_theme(t, cx));
         }
         self.panels.set_theme(t, cx);
         cx.notify();

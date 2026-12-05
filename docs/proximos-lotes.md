@@ -8,6 +8,18 @@ Ya cubiertos con otro nombre: `stepper` (StepIndicator), `quantity` (NumberStepp
 `command-search` (CommandPalette), `radio-group` (+RadioCards), `fade-content` (FadeIn),
 `resizable-panel`, `virtual-list`, `radial-chart` (RadialMeter), `heatmap-chart`.
 
+## Estado (2026-12-04)
+
+- **Primitivas 1–6 hechas**: `motion::FlowIn` (`flow_in.rs`), `motion::chips` (`chips.rs`), `segment_field.rs`, `dates.rs`,
+  curvas GSAP exactas `elastic_out` / `back_out` / `ELASTIC_WEB` (`motion/gsap_curves.rs`), `motion::HoverIntent`
+  (Tooltip ya lo usa). Hallazgo: el token CSS `ease::ELASTIC` **no** es `elastic.out(1, .45)` de GSAP (pico ≈1.03 frente a
+  ≈1.237); NotificationBell y Toolbar ya usan la curva GSAP.
+- **Lote 9 hecho**: MultiSelect, TagInput (con `combo_panel.rs` compartido), TimeField, Calendar, RangeCalendar, HoverCard,
+  PasswordField, Attachments, con página en la galería. Sin probar a mano con ratón/teclado (solo tests de gpui).
+- Paridad revisada además: Progress (`bar`/`ring` en 0–100 como el web; `bar_ratio`/`ring_ratio` para 0–1), Chip,
+  Disclosure/Accordion, StepIndicator/Steps (flowOut).
+- Siguiente: lote 10.
+
 ## Primitivas que hay que portar antes
 
 1. **Presets `flowIn`**: `flowInMenu` / `flowInForm` / `flowInPalette` (`motion/entrances.ts:9-18`):

@@ -188,6 +188,15 @@ pub enum TextFieldAlt {
     BackTab,
 }
 
+/// Boundary keys a host uses to extend the field (tag / multi-select chips). A separate event
+/// type so [`TextFieldEvent`] and [`Nav`] stay closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextFieldBoundary {
+    /// `Backspace` with an empty text and no selection: nothing was deleted, so the parent may
+    /// remove its last chip (and arm it on the first press).
+    BackspaceEmpty,
+}
+
 /// What `Enter` does in a [`TextArea`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EnterMode {
@@ -278,6 +287,7 @@ pub struct TextField {
 
 impl EventEmitter<TextFieldEvent> for TextField {}
 impl EventEmitter<TextFieldAlt> for TextField {}
+impl EventEmitter<TextFieldBoundary> for TextField {}
 
 impl Focusable for TextField {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -808,6 +818,7 @@ impl TextField {
         let range = if was_empty_sel {
             let caret = self.buf.cursor();
             if caret == 0 {
+                cx.emit(TextFieldBoundary::BackspaceEmpty);
                 return;
             }
             self.buf.prev_boundary(caret)..caret

@@ -73,6 +73,7 @@ pub mod color_field;
 pub mod color_math;
 pub mod color_picker;
 pub mod color_slider;
+mod combo_panel;
 pub mod command_palette;
 pub mod context_menu;
 pub mod copy_button;
@@ -98,6 +99,7 @@ mod measure;
 pub mod menu;
 mod meter;
 pub mod motion;
+pub mod multi_select;
 pub mod notification_bell;
 pub mod number_stepper;
 mod overlay;
@@ -131,6 +133,7 @@ pub mod steps;
 mod surface;
 mod swatch;
 mod tabs;
+pub mod tag_input;
 pub mod text_field;
 pub mod theme_picker;
 pub mod time_field;
@@ -203,7 +206,7 @@ pub use chart_tooltip::{
     compute_share_pct, default_format_value, format_delta,
 };
 pub use checkbox::{Checkbox, RadioCard, RadioCards, RadioGroup};
-pub use chip::{Chip, ChipKind};
+pub use chip::{Chip, ChipKind, ChipTagSize};
 pub use code_block::CodeBlock;
 pub use color_area::ColorArea;
 pub use color_field::{ColorField, SwatchSide};
@@ -266,6 +269,10 @@ pub use motion::{
     SpringValue, Stagger, Tween, TweenNumber, chip_exit_pose_at, collapse, elevation, enter, exit,
     press_squash, reduced_motion, reflow_container, reflow_item, ring_pulse, set_motion_preference,
     set_reduced_motion, shake, state_layer,
+};
+pub use multi_select::{
+    MultiSelect, MultiSelectEvent, MultiSelectLabels, MultiSelectOption, MultiSelectSize,
+    MultiSelectVariant,
 };
 pub use notification_bell::{
     BELL_RING_DURATION, NotificationBell, bell_angle_radians_at, bell_ripple_at,
@@ -337,9 +344,10 @@ pub use steps::{
 pub use surface::{Card, CardTone, SectionLabel, glass_hover, glass_selected, glass_tint};
 pub use swatch::{SwatchRow, contrast};
 pub use tabs::{TabItem, Tabs, TabsVariant};
+pub use tag_input::{TagInput, TagInputEvent, TagInputLabels, TagInputSize, TagInputVariant};
 pub use text_field::{
     EnterMode, FieldSize, Nav, TextArea, TextBuf, TextChange, TextField, TextFieldAlt,
-    TextFieldEvent,
+    TextFieldBoundary, TextFieldEvent,
 };
 pub use theme_picker::{RADIUS_HOVER, ThemePicker};
 pub use time_field::{TimeField, TimeFieldState, out_of_range};

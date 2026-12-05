@@ -230,6 +230,23 @@ pub static REGISTRY: &[PageDef] = &[
     .snippets(&["select"])
     .on_open(components::select::open),
     PageDef::new(
+        "multi-select",
+        Components,
+        same("MultiSelect"),
+        components::multi_select::render,
+    )
+    .aliases(&["multiselect", "multi_select"])
+    .snippets(&["multi-select"])
+    .on_open(components::multi_select::open),
+    PageDef::new(
+        "tag-input",
+        Components,
+        same("TagInput"),
+        components::tag_input::render,
+    )
+    .aliases(&["taginput", "tag_input", "tags"])
+    .snippets(&["tag-input"]),
+    PageDef::new(
         "text-field",
         Components,
         same("TextField · TextArea"),

@@ -94,21 +94,13 @@ impl ToolbarItem {
     }
 }
 
-/// GSAP `elastic.out(amplitude, period)` at `t` (`0..=1`), as GSAP's `_configElastic` computes it:
-/// `a · 2^(-10t) · sin((t - s) · 2π / p) + 1`, with `s = p / 2π · asin(1 / a)` and `p` divided by
-/// the amplitude when it is below 1. Overshoots and rings around 1 before settling.
+/// GSAP `elastic.out(amplitude, period)` at `t` (`0..=1`): the shared exact curve of
+/// `motion::elastic_out`. Overshoots and rings around 1 before settling.
 pub(crate) fn elastic_out(amplitude: f32, period: f32, t: f32) -> f32 {
-    use std::f32::consts::TAU;
     if t <= 0.0 {
         return 0.0;
     }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    let a = amplitude.max(1.0);
-    let p = period / amplitude.min(1.0);
-    let s = p / TAU * (1.0 / a).asin();
-    a * 2f32.powf(-10.0 * t) * ((t - s) * TAU / p).sin() + 1.0
+    crate::motion::elastic_out(amplitude, period).solve(t)
 }
 
 /// Computes the `(min, max)` coordinates along the toolbar axis during a 3-stage slime
@@ -1083,6 +1075,21 @@ mod tests {
         settle,
     };
     use crate::testing::{self, press};
+
+    #[test]
+    fn elastic_out_is_the_shared_gsap_curve() {
+        for i in 0..=20 {
+            let t = i as f32 / 20.0;
+            assert!(
+                (elastic_out(1.0, 0.45, t) - crate::motion::ELASTIC_WEB.solve(t)).abs() < 1e-6,
+                "t={t}"
+            );
+        }
+        let peak = (1..100)
+            .map(|i| elastic_out(1.0, 0.45, i as f32 / 100.0))
+            .fold(f32::MIN, f32::max);
+        assert!((peak - 1.237).abs() < 0.01, "peak {peak}");
+    }
 
     #[test]
     fn elastic_out_matches_gsap_samples() {

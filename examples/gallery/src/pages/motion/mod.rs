@@ -39,6 +39,7 @@ use crate::app::Gallery;
 pub const SNIPPETS: &[&str] = &[
     "motion",
     "motion-web-curves",
+    "motion-gsap-elastic",
     "motion-springs",
     "motion-reduced",
     "motion-tween",
@@ -71,7 +72,7 @@ pub struct State {
     runs: [usize; 5],
     /// Playback speed of the web curves and springs (index into `curves::WEB_SPEEDS`).
     web_speed: usize,
-    web_runs: [usize; 29],
+    web_runs: [usize; 30],
     spring_runs: [usize; 9],
     basics: basics::Demo,
     elements: elements::Demo,
@@ -90,7 +91,7 @@ impl Default for State {
             speed: 3,
             runs: [0; 5],
             web_speed: 1,
-            web_runs: [0; 29],
+            web_runs: [0; 30],
             spring_runs: [0; 9],
             basics: basics::Demo::default(),
             elements: elements::Demo::default(),

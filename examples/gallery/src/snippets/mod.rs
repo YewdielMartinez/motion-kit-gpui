@@ -66,6 +66,8 @@ snippet_modules! {
     checkbox,
     disclosure,
     select,
+    multi_select,
+    tag_input,
     text_field,
     time_field,
     password_field,

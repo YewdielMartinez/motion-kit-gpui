@@ -44,7 +44,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\shot.ps1 -Exe ta
 
 `shots/` está en `.gitignore`. Capturas que se publican: `docs/screenshots/`.
 
-## Estado (2026-11-30)
+## Estado (2026-12-04)
+
+- Lotes 2–9 hechos (ver `docs/proximos-lotes.md`, sección Estado). Siguiente: lote 10 de `docs/proximos-lotes.md`.
+
+### Histórico (2026-11-30)
 
 - ✅ Extracción desde Selachi (`theme`, `ui_kit`, `panel_api`, iconos, gpui parcheado).
 - ✅ Fase 0: teoría, tokens generados, inventario, plan.

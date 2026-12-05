@@ -40,7 +40,7 @@ use gpui::{
 };
 use mk_icons::{Icon, icon};
 use mk_theme::palette::GLASS_INVERSE_ALPHA;
-use mk_theme::{Theme, motion::ease, rgb};
+use mk_theme::{Theme, rgb};
 
 use crate::button::{ClickFn, finalize_button, is_squashing, press_state};
 use crate::focus;
@@ -54,7 +54,7 @@ use crate::tooltip::Tooltip;
 /// Total duration of the bell swing and concentric ripple animation (`900 ms`).
 pub const BELL_RING_DURATION: Duration = Duration::from_millis(900);
 
-const BADGE_POP_DURATION: Duration = Duration::from_millis(500);
+const BADGE_POP_DURATION: Duration = Duration::from_millis(800);
 const BADGE_ROLL_DURATION: Duration = Duration::from_millis(400);
 const WAVE_DURATION: Duration = Duration::from_millis(720);
 const WAVE_STAGGER: Duration = Duration::from_millis(180);
@@ -148,7 +148,7 @@ fn badge_pop_offset_at(pop_at: Option<Instant>, at: Instant) -> f32 {
         return 0.0;
     }
     let p = motion::progress(start, BADGE_POP_DURATION, at);
-    let eased = ease::ELASTIC.solve(p);
+    let eased = motion::ELASTIC_WEB.solve(p);
     4.0 * (1.0 - eased)
 }
 
@@ -524,6 +524,24 @@ mod tests {
         FrameProbe, advance, assert_idle, freeze_clock, reduced_motion_override, render_frame,
     };
     use crate::testing::{bounds_of, click_id, open_window, press};
+
+    #[test]
+    fn badge_pop_uses_gsap_elastic_and_web_duration() {
+        // Web: `gsap.fromTo(badge, { scale: 0 }, { scale: 1, duration: 0.8, ease: ELASTIC })`
+        // (`notification-bell/engine.ts:120`, ELASTIC = `elastic.out(1, 0.45)`): peak ~1.237.
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+        assert_eq!(BADGE_POP_DURATION, ms(800));
+        let start = motion::now();
+        let mut min_offset = f32::MAX;
+        for i in 1..800 {
+            let at = start + ms(i);
+            min_offset = min_offset.min(badge_pop_offset_at(Some(start), at));
+        }
+        // offset = 4 * (1 - eased): the lowest value is 4 * (1 - peak).
+        let peak = 1.0 - min_offset / 4.0;
+        assert!((peak - 1.237).abs() < 0.01, "GSAP elastic peak, got {peak}");
+    }
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)

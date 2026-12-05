@@ -58,6 +58,18 @@ pub enum ChipKind {
     Input,
 }
 
+/// Height of an input (tag / token) chip: the web `[data-mk-size] [data-mk-chip]` sizes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChipTagSize {
+    /// `sm`: 24 px, 12 px label (`multi-select.css:92-95`, `tag-input.css:70-73`).
+    Sm,
+    /// `md`: 28 px, 13 px label (the default, `multi-select.css:150`, `tag-input.css:131`).
+    #[default]
+    Md,
+    /// `lg`: 32 px, 14 px label (`multi-select.css:107-110`, `tag-input.css:85-88`).
+    Lg,
+}
+
 /// The colour fade between rest and selected (`chip.css:22-23`).
 const CHIP_COLOR_DURATION: Duration = Duration::from_millis(250);
 /// Chip height (`height: 32px`, `chip.css:7`); 24 px when compact.
@@ -79,6 +91,7 @@ pub struct Chip {
     icon: Option<Icon>,
     check_when_selected: bool,
     compact: bool,
+    tag_size: ChipTagSize,
     scale: f32,
     disabled: bool,
     focusable: bool,
@@ -100,6 +113,7 @@ impl Chip {
             icon: None,
             check_when_selected: false,
             compact: false,
+            tag_size: ChipTagSize::Md,
             scale: 1.0,
             disabled: false,
             focusable: true,
@@ -158,6 +172,15 @@ impl Chip {
     /// Compact height (`24` px instead of `32` px), matching the web small size.
     pub fn compact(mut self, compact: bool) -> Self {
         self.compact = compact;
+        self
+    }
+
+    /// Size of an input (tag / token) chip: `sm` 24 px, `md` 28 px (default) or `lg` 32 px.
+    ///
+    /// Only [`ChipKind::Input`] uses it; padding, radius, gap and the remove button stay as in
+    /// `multi-select.css` / `tag-input.css` (those sizes only change height and label).
+    pub fn tag_size(mut self, size: ChipTagSize) -> Self {
+        self.tag_size = size;
         self
     }
 
@@ -241,11 +264,16 @@ impl RenderOnce for Chip {
 
         // `.mk-chip` is a 32 px capsule on surface-4 (mk_theme counts surfaces from 0, so the web's
         // `--mk-surface-4` is `surface_3`); the chips of tag-input / multi-select are 28 px, 8 px
-        // radius capsules on `accent-soft`.
-        let base_h = if self.compact {
+        // radius capsules on `accent-soft` (24 / 32 px at the sm / lg field sizes).
+        let base_h = if input {
+            match self.tag_size {
+                ChipTagSize::Sm => 24.0,
+                ChipTagSize::Md if self.compact => 24.0,
+                ChipTagSize::Md => 28.0,
+                ChipTagSize::Lg => 32.0,
+            }
+        } else if self.compact {
             24.0
-        } else if input {
-            28.0
         } else {
             CHIP_HEIGHT
         };
@@ -296,10 +324,15 @@ impl RenderOnce for Chip {
         } else {
             button_icon_size()
         };
-        let base_text = if self.compact {
+        let base_text = if input {
+            match self.tag_size {
+                ChipTagSize::Sm => ty.ui_size_sm,
+                ChipTagSize::Md if self.compact => ty.ui_size_sm,
+                ChipTagSize::Md => ty.ui_size_md,
+                ChipTagSize::Lg => 14.0,
+            }
+        } else if self.compact {
             ty.ui_size_sm
-        } else if input {
-            ty.ui_size_md
         } else {
             label_large.size
         };
