@@ -17,6 +17,7 @@ use mk_theme::{Radius, Rgba, Theme, rgb};
 use crate::button::ClickFn;
 use crate::focus;
 use crate::motion::{self, Enter, RollingText, Stagger, elevation, reduced_motion, request_frame};
+use crate::scroll_area::Scrollbar;
 use mk_icons::{Icon, icon, icon_at};
 
 pub use gpui::UniformListScrollHandle;
@@ -376,6 +377,7 @@ pub struct VirtualList {
     has_more: bool,
     end_label: Option<SharedString>,
     on_end_reached: Option<EndReachedFn>,
+    scrollbar: bool,
 }
 
 impl VirtualList {
@@ -401,6 +403,7 @@ impl VirtualList {
             has_more: true,
             end_label: None,
             on_end_reached: None,
+            scrollbar: true,
         }
     }
 
@@ -432,6 +435,13 @@ impl VirtualList {
     /// Timing of the staggered entrance of new rows (defaults to [`Stagger::FLOW`]).
     pub fn enter_stagger(mut self, stagger: Stagger) -> Self {
         self.enter_stagger = stagger;
+        self
+    }
+
+    /// Shows the same overlay scrollbar as `ScrollArea` (rails, thumb, drag, track click; it fades
+    /// in on hover). `true` by default; `false` for a bare list.
+    pub fn scrollbar(mut self, show: bool) -> Self {
+        self.scrollbar = show;
         self
     }
 
@@ -498,6 +508,8 @@ impl RenderOnce for VirtualList {
         let total_count = data_count + usize::from(has_footer);
         let theme = resolve_list_theme(self.theme, window);
         let list_id = self.id.clone();
+        let bar_id = self.id.clone();
+        let show_scrollbar = self.scrollbar;
 
         let needs_overlay = self.show_position_pill || self.on_end_reached.is_some();
         let ui_state = needs_overlay.then(|| {
@@ -628,11 +640,28 @@ impl RenderOnce for VirtualList {
             });
         }
 
-        let list = match self.scroll {
-            Some(h) => list.track_scroll(h),
-            None => list,
+        let scroll_handle = match self.scroll {
+            Some(h) => h,
+            None => {
+                let key = ElementId::NamedChild(
+                    Box::new(bar_id.clone()),
+                    SharedString::new_static("vl-scroll-handle"),
+                );
+                window
+                    .use_keyed_state(key, cx, |_, _| UniformListScrollHandle::new())
+                    .read(cx)
+                    .clone()
+            }
         };
-        self.base.child(list)
+        let bar = show_scrollbar.then(|| {
+            Scrollbar::new(
+                ElementId::NamedChild(Box::new(bar_id), SharedString::new_static("vl-scrollbar")),
+                &theme,
+                scroll_handle.0.borrow().base_handle.clone(),
+            )
+        });
+        let list = list.track_scroll(scroll_handle);
+        self.base.relative().child(list).children(bar)
     }
 }
 
@@ -916,7 +945,7 @@ impl RenderOnce for ListRow {
         let id = self.id;
         let mut el = div()
             .id(id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .w_full()
             .h(px(Self::HEIGHT - 4.0))
             .my(px(2.0))

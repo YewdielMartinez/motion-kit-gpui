@@ -352,7 +352,7 @@ impl RenderOnce for StatusPill {
         let mut el = div()
             .id(id.clone())
             .relative()
-            .occlude()
+            .block_mouse_except_scroll()
             .h(px(PILL_HEIGHT))
             .flex_none()
             .rounded_full()

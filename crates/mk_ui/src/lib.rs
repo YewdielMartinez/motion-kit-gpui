@@ -57,9 +57,14 @@
 
 mod action_button;
 pub mod activity_feed;
+pub mod agent_dots;
 pub mod animated_check;
 pub mod async_state;
 pub mod attachments;
+pub mod badge;
+pub mod badge_button;
+mod badge_pop;
+pub mod branch_nav;
 pub mod breadcrumb;
 mod button;
 mod calendar;
@@ -77,10 +82,13 @@ mod combo_panel;
 pub mod command_palette;
 pub mod context_menu;
 pub mod copy_button;
+pub mod data_table;
+pub mod date_range_picker;
 pub mod dates;
 pub mod dialog;
 pub mod disclosure;
 pub mod drawer;
+pub mod drilldown_menu;
 mod drop_zone;
 mod empty_state;
 pub mod fade_in;
@@ -101,8 +109,10 @@ mod meter;
 pub mod motion;
 pub mod multi_select;
 pub mod notification_bell;
+pub mod notification_stack;
 pub mod number_stepper;
 mod overlay;
+pub mod page_dots;
 pub mod pagination;
 mod paint;
 pub mod password_field;
@@ -117,6 +127,7 @@ pub mod resizable;
 mod rows;
 pub mod save_status;
 pub mod scroll_area;
+pub mod section_header;
 pub mod segment_field;
 mod segmented;
 mod select;
@@ -180,6 +191,12 @@ pub use activity_feed::{
     ACTIVITY_LIVE_HIGHLIGHT_DURATION, ActivityFeed, ActivityItem, activity_live_highlight_at,
     actor_avatar_color, actor_avatar_ink, actor_initials, group_activities_by_day,
 };
+pub use agent_dots::{
+    AGENT_DOTS_FALL_SPRING, AGENT_DOTS_GAP_RATIO, AGENT_DOTS_HEIGHT, AGENT_DOTS_MAX,
+    AGENT_DOTS_MIN, AGENT_DOTS_MIN_WIDTH, AGENT_DOTS_RISE_SPRING, AGENT_DOTS_SIZE,
+    AGENT_DOTS_WEB_DAMPING, AGENT_DOTS_WEB_FALL_STIFFNESS, AGENT_DOTS_WEB_FRAME,
+    AGENT_DOTS_WEB_RISE_STIFFNESS, AgentDots, AgentDotsState, agent_dot_pose, simulated_level,
+};
 pub use animated_check::{
     ANIMATED_CHECK_DELAY, ANIMATED_CHECK_DURATION, AnimatedCheck, animated_check_done_at,
 };
@@ -189,6 +206,14 @@ pub use attachments::{
     AttachmentRejection, AttachmentStatus, Attachments, PickedFile, accepts_file,
     attachment_error_banner, describe_accept, extension_label, format_bytes, infer_type,
     validate_paths,
+};
+pub use badge::{Badge, BadgeSize, BadgeTone, badge_colors};
+pub use badge_button::BadgeButton;
+pub use branch_nav::{
+    BRANCH_NAV_CHEVRON_DURATION, BRANCH_NAV_DRAW_DURATION, BRANCH_NAV_FOLD_DURATION,
+    BRANCH_NAV_GAP, BRANCH_NAV_GUTTER, BRANCH_NAV_ICON_DOWN, BRANCH_NAV_ICON_UP,
+    BRANCH_NAV_LINE_WIDTH, BRANCH_NAV_MARKER_GROW_DURATION, BRANCH_NAV_MARKER_MIN_DURATION,
+    BRANCH_NAV_PAD, BranchNav, BranchNavChild, BranchNavItem,
 };
 pub use breadcrumb::{Breadcrumb, BreadcrumbItem, BreadcrumbSlot, collapse_breadcrumb_indices};
 pub use button::{Button, ButtonKind, ButtonSize, ButtonVariant, GhostButton, IconButton};
@@ -221,8 +246,20 @@ pub use command_palette::{
     CommandCancel as CommandPaletteCancel, CommandGroup, CommandItem, CommandPalette, FuzzyMatch,
     fuzzy_match,
 };
-pub use context_menu::ContextMenu;
+pub use context_menu::{ContextMenu, ContextMenuHandle};
 pub use copy_button::{COPY_REVERT_DURATION, CopyButton, CopyFeedback};
+pub use data_table::{
+    BULK_COUNT_DURATION, BULK_ENTER_DURATION, BULK_EXIT_DURATION, BULK_OFFSET, CHECK_POP_DURATION,
+    CHECK_WIPE_DURATION, COLUMN_FADE_DURATION, ColumnAlign, DataAction, DataColumn, DataColumnType,
+    DataOption, DataRow, DataSort, DataTable, DataTableDensity, DataTableEvent, DataTableLabels,
+    DataValue, HEAD_HEIGHT_COMPACT, HEAD_HEIGHT_REGULAR, HEAD_HEIGHT_SPACIOUS, PAGE_SLIDE_DURATION,
+    PAGE_SLIDE_OFFSET, PAGE_SLIDE_STAGGER, ROW_ENTER_DELAY, ROW_ENTER_DURATION, ROW_FLIP_DURATION,
+    ROW_HEIGHT_COMPACT, ROW_HEIGHT_REGULAR, ROW_HEIGHT_SPACIOUS, RowId, SORT_ARROW_DURATION,
+    SortDirection, VIRTUAL_HEIGHT, VIRTUALIZE_ABOVE,
+};
+pub use date_range_picker::{
+    DateRangeError, DateRangePicker, DateRangePickerEvent, DateRangePreset, check_range,
+};
 pub use dates::{Date, DateRange};
 pub use dialog::{Cancel as DialogCancel, Dialog, DialogSize, DialogVariant};
 pub use disclosure::{
@@ -230,6 +267,10 @@ pub use disclosure::{
     Disclosure, disclosure_chevron_radians_at, disclosure_progress_at, toggle_multi, toggle_single,
 };
 pub use drawer::{Cancel as DrawerCancel, Drawer, DrawerSide, DrawerSize};
+pub use drilldown_menu::{
+    CHILD_DELAY, CHILD_DURATION, CHILD_OFFSET, DrilldownItem, DrilldownMenu, HEIGHT_DURATION,
+    HIGHLIGHT_DURATION, LEVEL_DURATION, LEVEL_OFFSET,
+};
 pub use drop_zone::{DropZone, debug_forced as drop_debug_forced};
 pub use empty_state::{EMPTY_STATE_STAGGER, EmptyState};
 pub use fade_in::{FadeIn, fade_in_done_at};
@@ -265,7 +306,7 @@ pub use motion::{
     Burst, CHIP_ENTER_DURATION, CHIP_ENTER_SCALE, CHIP_EXIT_DURATION, CHIP_EXIT_SCALE,
     CHIP_STAGGER, ChipExitPose, ChipMotion, Confetti, DISABLED_OPACITY, DrawPath, Enter, Exit,
     FlowIn, HoverIntent, IndicatorMotion, Interaction, Morph, MotionPreference, NumberFormat,
-    ReflowContainer, ReflowEnter, ReflowItem, ReflowState, RollingText, SlideIndicator,
+    ReflowContainer, ReflowEnter, ReflowItem, ReflowList, ReflowState, RollingText, SlideIndicator,
     SpringValue, Stagger, Tween, TweenNumber, chip_exit_pose_at, collapse, elevation, enter, exit,
     press_squash, reduced_motion, reflow_container, reflow_item, ring_pulse, set_motion_preference,
     set_reduced_motion, shake, state_layer,
@@ -277,7 +318,19 @@ pub use multi_select::{
 pub use notification_bell::{
     BELL_RING_DURATION, NotificationBell, bell_angle_radians_at, bell_ripple_at,
 };
+pub use notification_stack::{
+    NotificationAction, NotificationActionFn, NotificationDirection, NotificationExpandedFn,
+    NotificationIdFn, NotificationItem, NotificationLabels, NotificationStack, NotificationTone,
+    STACK_AUTO_DISMISS, STACK_CARD_RADIUS, STACK_ENTER, STACK_ENTER_SCALE, STACK_EXIT,
+    STACK_EXIT_DISTANCE, STACK_EXIT_SCALE, STACK_GAP, STACK_HEIGHT, STACK_MIN_HEIGHT,
+    STACK_MIN_SCALE, STACK_PEEK, STACK_PEEK_INVITING, STACK_SCALE_STEP, STACK_SIDE_GAP,
+    STACK_TRANSITION, STACK_WIDTH, StackLayout, StackSlot, stack_layout, stack_peek, stack_scale,
+};
 pub use number_stepper::{NumberStepper, clamp_step_value};
+pub use page_dots::{
+    BLOB_HEIGHT, BLOB_TOP, BLOB_WIDTH, DOT_DIAMETER, DOT_SIZE, PageDots, STRETCH_DURATION,
+    STRETCH_SCALE_Y, TAIL_DELAY, TAIL_DURATION, blob_left,
+};
 pub use pagination::{PageSlot, Pagination, pagination_items};
 pub use password_field::{
     PasswordChecks, PasswordField, PasswordFieldEvent, PasswordLabels, PasswordScore,
@@ -309,8 +362,10 @@ pub use resizable::{
 pub use rows::{FocusCard, RADIO_CONTEXT, RADIO_ROLE, RadioNext, RadioPrev, RadioRow};
 pub use save_status::{SavePhase, SaveStatus};
 pub use scroll_area::{
-    ScrollArea, ScrollAxis, ScrollHandle, scroll_offset_from_track, scrollbar_thumb_metrics,
+    ScrollArea, ScrollAxis, ScrollHandle, Scrollbar, key_scroll_target, scroll_by_key,
+    scroll_offset_from_track, scrollbar_thumb_metrics,
 };
+pub use section_header::{SECTION_HEADER_HEIGHT, SectionHeader};
 pub use segment_field::{
     SegmentAction, SegmentField, SegmentFieldModel, SegmentFieldState, SegmentKind, SegmentLimits,
     SegmentPart, SegmentType, SegmentValues, TimeValue,

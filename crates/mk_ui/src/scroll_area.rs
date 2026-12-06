@@ -171,6 +171,95 @@ pub(crate) fn edge_fade_depths(scroll_offset: f32, max_scroll: f32, max_depth: f
     (leading, trailing)
 }
 
+/// One arrow-key step, px.
+const KEY_LINE_STEP: f32 = 40.0;
+/// `PageUp` / `PageDown` move this share of the visible height (a little overlap keeps context).
+const KEY_PAGE_SHARE: f32 = 0.9;
+
+/// Where a scroll key takes the offset, or `None` when the key is not a scroll key for `axis` (or
+/// carries `Ctrl`/`Alt`/`Cmd`). `offset` is gpui's (zero or negative); the result is clamped to
+/// `0..=-max`. Arrows scroll 40 px, `PageUp`/`PageDown` (and `Space`/`Shift+Space`) 90 % of
+/// `viewport`, `Home`/`End` jump to the ends (of the vertical axis, or of the horizontal one for
+/// [`ScrollAxis::Horizontal`]). The result can equal `offset` (already at the end): the key is
+/// still consumed.
+///
+/// ```
+/// use gpui::{Modifiers, point, px, size};
+/// use mk_ui::scroll_area::{ScrollAxis, key_scroll_target};
+///
+/// let target = key_scroll_target(
+///     "pagedown",
+///     Modifiers::none(),
+///     point(px(0.0), px(0.0)),
+///     size(px(300.0), px(200.0)),
+///     size(px(0.0), px(1000.0)),
+///     ScrollAxis::Vertical,
+/// );
+/// assert_eq!(target, Some(point(px(0.0), px(-180.0))));
+/// ```
+pub fn key_scroll_target(
+    key: &str,
+    modifiers: gpui::Modifiers,
+    offset: Point<Pixels>,
+    viewport: Size<Pixels>,
+    max_offset: Size<Pixels>,
+    axis: ScrollAxis,
+) -> Option<Point<Pixels>> {
+    if modifiers.control || modifiers.alt || modifiers.platform {
+        return None;
+    }
+    let vertical = matches!(axis, ScrollAxis::Vertical | ScrollAxis::Both);
+    let horizontal = matches!(axis, ScrollAxis::Horizontal | ScrollAxis::Both);
+    let page_y = f32::from(viewport.height) * KEY_PAGE_SHARE;
+    let page_x = f32::from(viewport.width) * KEY_PAGE_SHARE;
+    let (mut x, mut y) = (f32::from(offset.x), f32::from(offset.y));
+    let max_x = f32::from(max_offset.width).max(0.0);
+    let max_y = f32::from(max_offset.height).max(0.0);
+    // Offsets are <= 0: content moves up/left while the view goes down/right.
+    match key {
+        "down" if vertical => y -= KEY_LINE_STEP,
+        "up" if vertical => y += KEY_LINE_STEP,
+        "pagedown" if vertical => y -= page_y,
+        "pageup" if vertical => y += page_y,
+        "space" if vertical && !modifiers.shift => y -= page_y,
+        "space" if vertical => y += page_y,
+        "home" if vertical => y = 0.0,
+        "end" if vertical => y = -max_y,
+        "right" if horizontal => x -= KEY_LINE_STEP,
+        "left" if horizontal => x += KEY_LINE_STEP,
+        "pagedown" if horizontal => x -= page_x,
+        "pageup" if horizontal => x += page_x,
+        "home" if horizontal => x = 0.0,
+        "end" if horizontal => x = -max_x,
+        _ => return None,
+    }
+    Some(point(px(x.clamp(-max_x, 0.0)), px(y.clamp(-max_y, 0.0))))
+}
+
+/// Applies [`key_scroll_target`] to `handle`; `true` when `key` is a scroll key (the caller should
+/// stop propagating it). Hosts that own their key handling call it from their own `on_key_down`.
+pub fn scroll_by_key(
+    handle: &ScrollHandle,
+    key: &str,
+    modifiers: gpui::Modifiers,
+    axis: ScrollAxis,
+) -> bool {
+    let Some(target) = key_scroll_target(
+        key,
+        modifiers,
+        handle.offset(),
+        handle.bounds().size,
+        handle.max_offset(),
+        axis,
+    ) else {
+        return false;
+    };
+    if target != handle.offset() {
+        handle.set_offset(target);
+    }
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragAxis {
     Vertical,
@@ -187,7 +276,7 @@ struct DragSession {
     max_scroll: f32,
 }
 
-struct ScrollUiState {
+pub(crate) struct ScrollUiState {
     area_hovered: bool,
     v_rail_hovered: bool,
     h_rail_hovered: bool,
@@ -205,7 +294,7 @@ struct ScrollUiState {
 }
 
 impl ScrollUiState {
-    fn new(always_show: bool) -> Self {
+    pub(crate) fn new(always_show: bool) -> Self {
         Self {
             area_hovered: false,
             v_rail_hovered: false,
@@ -396,6 +485,9 @@ pub struct ScrollArea {
     to_top: bool,
     to_top_threshold: Pixels,
     always_show_scrollbar: bool,
+    keyboard: bool,
+    tab_stop: bool,
+    focus: Option<gpui::FocusHandle>,
     children: Vec<AnyElement>,
 }
 
@@ -413,6 +505,9 @@ impl ScrollArea {
             to_top: false,
             to_top_threshold: px(DEFAULT_TO_TOP_THRESHOLD),
             always_show_scrollbar: false,
+            keyboard: false,
+            tab_stop: false,
+            focus: None,
             children: Vec::new(),
         }
     }
@@ -460,6 +555,31 @@ impl ScrollArea {
         self.always_show_scrollbar = always;
         self
     }
+
+    /// Makes the area keyboard-scrollable: it can take focus (a press on empty space of the area
+    /// focuses it; a press on a control inside does not) and, while it is the focused element,
+    /// `Up`/`Down` (and `Left`/`Right` on a horizontal axis) scroll a line, `PageUp`/`PageDown`
+    /// (and `Space`/`Shift+Space`) a page, `Home`/`End` jump to the ends. The focused area shows an
+    /// inset ring after keyboard input. `false` by default: a scrolling sidebar must not steal the
+    /// terminal's focus on a click.
+    pub fn keyboard(mut self, on: bool) -> Self {
+        self.keyboard = on;
+        self
+    }
+
+    /// With [`keyboard`](Self::keyboard): also reachable with `Tab` (`false` by default).
+    pub fn tab_stop(mut self, on: bool) -> Self {
+        self.tab_stop = on;
+        self
+    }
+
+    /// Uses the host's own `FocusHandle` for the keyboard scrolling instead of an internal one
+    /// (implies [`keyboard`](Self::keyboard)): the keys act while that handle is the focused element.
+    pub fn track_focus(mut self, handle: &gpui::FocusHandle) -> Self {
+        self.focus = Some(handle.clone());
+        self.keyboard = true;
+        self
+    }
 }
 
 impl Styled for ScrollArea {
@@ -495,6 +615,27 @@ impl RenderOnce for ScrollArea {
             }
         };
 
+        let handle_for_keys = handle.clone();
+        let focus_handle = if self.keyboard {
+            Some(match self.focus.clone() {
+                Some(h) => h,
+                None => {
+                    let tab_stop = self.tab_stop;
+                    let key = ElementId::NamedChild(
+                        Box::new(self.id.clone()),
+                        SharedString::new_static("scroll-focus"),
+                    );
+                    window
+                        .use_keyed_state(key, cx, move |_, cx| {
+                            cx.focus_handle().tab_index(0).tab_stop(tab_stop)
+                        })
+                        .read(cx)
+                        .clone()
+                }
+            })
+        } else {
+            None
+        };
         let state_key = ElementId::NamedChild(
             Box::new(self.id.clone()),
             SharedString::new_static("scroll-ui-state"),
@@ -576,6 +717,32 @@ impl RenderOnce for ScrollArea {
             });
 
         let vp_style = split_viewport_style(self.base.style());
+        // The viewport carries the padding, and a box can never be smaller than its own padding.
+        // When the column gives the area no room at all (a big `flex_none` sibling), the viewport
+        // would overflow the clipped outer box: its wheel hitbox is cut away and nothing scrolls.
+        // Make the outer box at least as big as that padding so the viewport always fits in it.
+        {
+            let rem = window.rem_size();
+            let to_px = |l: &Option<gpui::DefiniteLength>| match l {
+                Some(gpui::DefiniteLength::Absolute(a)) => f32::from(a.to_pixels(rem)),
+                _ => 0.0,
+            };
+            let pad_y = to_px(&vp_style.padding.top) + to_px(&vp_style.padding.bottom);
+            let pad_x = to_px(&vp_style.padding.left) + to_px(&vp_style.padding.right);
+            let min = &mut self.base.style().min_size;
+            let user_px = |l: &Option<gpui::Length>| match l {
+                Some(gpui::Length::Definite(gpui::DefiniteLength::Absolute(a))) => {
+                    f32::from(a.to_pixels(rem))
+                }
+                _ => 0.0,
+            };
+            if pad_y > 0.0 {
+                min.height = Some(px(user_px(&min.height).max(pad_y)).into());
+            }
+            if pad_x > 0.0 {
+                min.width = Some(px(user_px(&min.width).max(pad_x)).into());
+            }
+        }
         let vp_id = ElementId::NamedChild(
             Box::new(self.id.clone()),
             SharedString::new_static("viewport"),
@@ -595,325 +762,17 @@ impl RenderOnce for ScrollArea {
         }
         .children(self.children);
 
-        let fade_edges = self.fade_edges;
-        let fade_rgb = self.fade_color.unwrap_or(c.bg);
-        let handle_prepaint = handle.clone();
-        let handle_paint = handle.clone();
-        let state_paint = ui_state.clone();
-        let overlay = canvas(
-            move |_, window, _| {
-                let vp_bounds = handle_prepaint.bounds();
-                let max_offset = handle_prepaint.max_offset();
-                let offset = handle_prepaint.offset();
-                let (v_bar, h_bar) = compute_bars(vp_bounds, max_offset, offset, axis);
-                let v_hitbox =
-                    v_bar.map(|b| window.insert_hitbox(b.rail_bounds, HitboxBehavior::BlockMouse));
-                let h_hitbox =
-                    h_bar.map(|b| window.insert_hitbox(b.rail_bounds, HitboxBehavior::BlockMouse));
-                OverlayPrepaint {
-                    vp_bounds,
-                    max_offset,
-                    offset,
-                    v_bar,
-                    h_bar,
-                    v_hitbox,
-                    h_hitbox,
-                }
+        let overlay = scroll_overlay(
+            handle.clone(),
+            ui_state.clone(),
+            OverlayCfg {
+                axis,
+                always_show,
+                fade: self.fade_edges.then(|| self.fade_color.unwrap_or(c.bg)),
+                colors: c,
+                focus: focus_handle.clone().map(|h| (h, theme.focus_ring())),
             },
-            move |_, prepaint, window, cx| {
-                if let Some(hb) = &prepaint.v_hitbox {
-                    window.set_cursor_style(CursorStyle::PointingHand, hb);
-                }
-                if let Some(hb) = &prepaint.h_hitbox {
-                    window.set_cursor_style(CursorStyle::PointingHand, hb);
-                }
-                if fade_edges {
-                    paint_edge_fades(
-                        window,
-                        prepaint.vp_bounds,
-                        prepaint.max_offset,
-                        prepaint.offset,
-                        axis,
-                        fade_rgb,
-                    );
-                }
-
-                let (
-                    alpha,
-                    v_rail_alpha,
-                    h_rail_alpha,
-                    v_thick,
-                    h_thick,
-                    dragging_axis,
-                    v_hovered,
-                    h_hovered,
-                ) = state_paint.update(cx, |s, _| {
-                    let a = if always_show {
-                        1.0
-                    } else {
-                        s.bar_opacity.tick(window)
-                    };
-                    let vr = s.v_rail_opacity.tick(window).clamp(0.0, 1.0);
-                    let hr = s.h_rail_opacity.tick(window).clamp(0.0, 1.0);
-                    let vt = s.v_thumb_thickness.tick(window);
-                    let ht = s.h_thumb_thickness.tick(window);
-                    (
-                        a,
-                        vr,
-                        hr,
-                        vt,
-                        ht,
-                        s.drag.map(|d| d.axis),
-                        s.v_rail_hovered,
-                        s.h_rail_hovered,
-                    )
-                });
-
-                if alpha > 0.005 {
-                    paint_scrollbars(
-                        window,
-                        prepaint.vp_bounds,
-                        prepaint.v_bar,
-                        prepaint.h_bar,
-                        &c,
-                        alpha,
-                        v_rail_alpha,
-                        h_rail_alpha,
-                        v_thick,
-                        h_thick,
-                        dragging_axis,
-                        v_hovered,
-                        h_hovered,
-                    );
-                }
-
-                // Register mouse listeners on the window for immediate drag, track click, and hover.
-                let st_down = state_paint.clone();
-                let h_down = handle_paint.clone();
-                let v_bar = prepaint.v_bar;
-                let h_bar = prepaint.h_bar;
-                let v_hb_down = prepaint.v_hitbox.clone();
-                let h_hb_down = prepaint.h_hitbox.clone();
-                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
-                        return;
-                    }
-                    if let (Some(bar), Some(hb)) = (v_bar, &v_hb_down)
-                        && hb.is_hovered(window)
-                    {
-                        let py = f32::from(ev.position.y) - bar.track_start;
-                        let in_thumb =
-                            py >= bar.thumb_offset && py <= bar.thumb_offset + bar.thumb_len;
-                        let grab_offset = if in_thumb {
-                            py - bar.thumb_offset
-                        } else {
-                            let new_scroll = scroll_offset_from_track(
-                                py,
-                                bar.thumb_len,
-                                bar.track_len,
-                                bar.max_scroll,
-                            );
-                            let cur = h_down.offset();
-                            h_down.set_offset(point(cur.x, px(-new_scroll)));
-                            bar.thumb_len * 0.5
-                        };
-                        st_down.update(cx, |s, _| {
-                            s.scroll_tween = None;
-                            s.scroll_tween_last_y = None;
-                            s.v_rail_hovered = true;
-                            s.drag = Some(DragSession {
-                                axis: DragAxis::Vertical,
-                                grab_offset,
-                                track_start: bar.track_start,
-                                track_len: bar.track_len,
-                                thumb_len: bar.thumb_len,
-                                max_scroll: bar.max_scroll,
-                            });
-                            s.sync_targets(always_show);
-                        });
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        window.refresh();
-                        return;
-                    }
-                    if let (Some(bar), Some(hb)) = (h_bar, &h_hb_down)
-                        && hb.is_hovered(window)
-                    {
-                        let px_pos = f32::from(ev.position.x) - bar.track_start;
-                        let in_thumb = px_pos >= bar.thumb_offset
-                            && px_pos <= bar.thumb_offset + bar.thumb_len;
-                        let grab_offset = if in_thumb {
-                            px_pos - bar.thumb_offset
-                        } else {
-                            let new_scroll = scroll_offset_from_track(
-                                px_pos,
-                                bar.thumb_len,
-                                bar.track_len,
-                                bar.max_scroll,
-                            );
-                            let cur = h_down.offset();
-                            h_down.set_offset(point(px(-new_scroll), cur.y));
-                            bar.thumb_len * 0.5
-                        };
-                        st_down.update(cx, |s, _| {
-                            s.scroll_tween = None;
-                            s.scroll_tween_last_y = None;
-                            s.h_rail_hovered = true;
-                            s.drag = Some(DragSession {
-                                axis: DragAxis::Horizontal,
-                                grab_offset,
-                                track_start: bar.track_start,
-                                track_len: bar.track_len,
-                                thumb_len: bar.thumb_len,
-                                max_scroll: bar.max_scroll,
-                            });
-                            s.sync_targets(always_show);
-                        });
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        window.refresh();
-                    }
-                });
-
-                let st_move = state_paint.clone();
-                let h_move = handle_paint.clone();
-                let vp_bounds = prepaint.vp_bounds;
-                let has_any_bar = v_bar.is_some() || h_bar.is_some();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture {
-                        return;
-                    }
-                    let mut changed = false;
-                    let drag_update = st_move.update(cx, |s, _| {
-                        let drag_target = s.drag.map(|session| {
-                            let raw_pos = match session.axis {
-                                DragAxis::Vertical => {
-                                    f32::from(ev.position.y) - session.track_start
-                                }
-                                DragAxis::Horizontal => {
-                                    f32::from(ev.position.x) - session.track_start
-                                }
-                            };
-                            let centered = raw_pos - session.grab_offset + session.thumb_len * 0.5;
-                            let next = scroll_offset_from_track(
-                                centered,
-                                session.thumb_len,
-                                session.track_len,
-                                session.max_scroll,
-                            );
-                            (session.axis, next)
-                        });
-                        if has_any_bar {
-                            let new_area = vp_bounds.contains(&ev.position);
-                            let new_v = v_bar.is_some_and(|b| b.rail_bounds.contains(&ev.position));
-                            let new_h = h_bar.is_some_and(|b| b.rail_bounds.contains(&ev.position));
-                            if new_area != s.area_hovered
-                                || new_v != s.v_rail_hovered
-                                || new_h != s.h_rail_hovered
-                            {
-                                s.area_hovered = new_area;
-                                s.v_rail_hovered = new_v;
-                                s.h_rail_hovered = new_h;
-                                s.sync_targets(always_show);
-                                changed = true;
-                            }
-                        }
-                        drag_target
-                    });
-                    if let Some((drag_axis, next)) = drag_update {
-                        let cur = h_move.offset();
-                        match drag_axis {
-                            DragAxis::Vertical => h_move.set_offset(point(cur.x, px(-next))),
-                            DragAxis::Horizontal => h_move.set_offset(point(px(-next), cur.y)),
-                        }
-                        changed = true;
-                    }
-                    if changed {
-                        window.refresh();
-                    }
-                });
-
-                let st_up = state_paint.clone();
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
-                        return;
-                    }
-                    let ended = st_up.update(cx, |s, _| {
-                        if s.drag.take().is_some() {
-                            s.sync_targets(always_show);
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if ended {
-                        window.refresh();
-                    }
-                });
-
-                let st_exit = state_paint.clone();
-                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture {
-                        return;
-                    }
-                    let left = st_exit.update(cx, |s, _| {
-                        if s.drag.is_none()
-                            && (s.area_hovered || s.v_rail_hovered || s.h_rail_hovered)
-                        {
-                            s.area_hovered = false;
-                            s.v_rail_hovered = false;
-                            s.h_rail_hovered = false;
-                            s.sync_targets(always_show);
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if left {
-                        window.refresh();
-                    }
-                });
-
-                let st_wheel = state_paint.clone();
-                window.on_mouse_event(move |ev: &ScrollWheelEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture || !vp_bounds.contains(&ev.position) {
-                        return;
-                    }
-                    let updated = st_wheel.update(cx, |s, _| {
-                        let had_tween = s.scroll_tween.take().is_some();
-                        s.scroll_tween_last_y = None;
-                        let revealed = if has_any_bar && !s.area_hovered {
-                            s.area_hovered = true;
-                            s.sync_targets(always_show);
-                            true
-                        } else {
-                            false
-                        };
-                        had_tween || revealed
-                    });
-                    if updated {
-                        window.refresh();
-                    }
-                });
-
-                let st_key_cancel = state_paint;
-                window.on_key_event(move |_: &KeyDownEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture {
-                        return;
-                    }
-                    let cancelled = st_key_cancel.update(cx, |s, _| {
-                        let had = s.scroll_tween.take().is_some();
-                        s.scroll_tween_last_y = None;
-                        had
-                    });
-                    if cancelled {
-                        window.refresh();
-                    }
-                });
-            },
-        )
-        .absolute()
-        .inset_0();
+        );
 
         let to_top_btn = to_top_mounted.then(|| {
             build_to_top_button(
@@ -929,16 +788,476 @@ impl RenderOnce for ScrollArea {
             )
         });
 
+        let key_handle = handle_for_keys;
         self.base
             .id(self.id)
             .relative()
             .overflow_hidden()
             .flex()
             .flex_col()
+            .when_some(focus_handle, |d, fh| {
+                let fh_key = fh.clone();
+                d.track_focus(&fh)
+                    .on_action(|_: &focus::FocusNext, window, _| window.focus_next())
+                    .on_action(|_: &focus::FocusPrev, window, _| window.focus_prev())
+                    .on_key_down(move |ev, window, cx| {
+                        // Only while the area itself is the focused element: a text field
+                        // inside keeps its own keys.
+                        if fh_key.is_focused(window)
+                            && scroll_by_key(
+                                &key_handle,
+                                &ev.keystroke.key,
+                                ev.keystroke.modifiers,
+                                axis,
+                            )
+                        {
+                            cx.stop_propagation();
+                            window.refresh();
+                        }
+                    })
+            })
             .child(viewport)
             .child(overlay)
             .when_some(to_top_btn, |d, btn| d.child(btn))
     }
+}
+
+/// The scrollbar of `ScrollArea` on its own, for any scrolling box that exposes a [`ScrollHandle`]
+/// (a `div().overflow_y_scroll().track_scroll(&handle)`, or the `base_handle` of a
+/// `UniformListScrollHandle`): same rails, thumb, hover swell and drag as the area's. It paints
+/// nothing and takes no layout space when the content fits.
+///
+/// Put it as a child of a `relative()` box that clips the scrolling one; it covers that box
+/// (`absolute`, inset 0). [`VirtualList`](crate::VirtualList) already does this.
+///
+/// ```ignore
+/// div().relative().h(px(300.0))
+///     .child(div().id("log").size_full().overflow_y_scroll().track_scroll(&handle).children(rows))
+///     .child(Scrollbar::new("log-bar", &theme, handle.clone()))
+/// ```
+#[derive(IntoElement)]
+pub struct Scrollbar {
+    id: ElementId,
+    theme: Theme,
+    handle: ScrollHandle,
+    axis: ScrollAxis,
+    always_show: bool,
+}
+
+impl Scrollbar {
+    /// A vertical scrollbar over the box scrolled by `handle`.
+    pub fn new(id: impl Into<ElementId>, theme: &Theme, handle: ScrollHandle) -> Self {
+        Self {
+            id: id.into(),
+            theme: *theme,
+            handle,
+            axis: ScrollAxis::Vertical,
+            always_show: false,
+        }
+    }
+
+    /// Which axes get a bar (`Vertical` by default).
+    pub fn axis(mut self, axis: ScrollAxis) -> Self {
+        self.axis = axis;
+        self
+    }
+
+    /// Keeps the bar visible without hover (`false` by default).
+    pub fn always_show(mut self, always: bool) -> Self {
+        self.always_show = always;
+        self
+    }
+}
+
+impl RenderOnce for Scrollbar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = ElementId::NamedChild(
+            Box::new(self.id),
+            SharedString::new_static("scrollbar-state"),
+        );
+        let always = self.always_show;
+        let state = window.use_keyed_state(key, cx, move |_, _| ScrollUiState::new(always));
+        state.update(cx, |s, _| {
+            if always && s.bar_opacity.target() < 1.0 {
+                s.bar_opacity.set(1.0);
+            }
+        });
+        scroll_overlay(
+            self.handle,
+            state,
+            OverlayCfg {
+                axis: self.axis,
+                always_show: always,
+                fade: None,
+                colors: self.theme.colors,
+                focus: None,
+            },
+        )
+    }
+}
+
+/// Everything the scrollbar overlay needs besides the handle and its state.
+#[derive(Clone)]
+pub(crate) struct OverlayCfg {
+    pub axis: ScrollAxis,
+    pub always_show: bool,
+    /// Edge-fade color (`None`: no fades).
+    pub fade: Option<Rgba>,
+    pub colors: mk_theme::Colors,
+    /// Keyboard focus to mark with an inset ring (`None`: no ring) and the ring color.
+    pub focus: Option<(gpui::FocusHandle, Rgba)>,
+}
+
+/// The overlay layer of a scrolling box: scrollbars (drag, track click, hover), edge fades and the
+/// keyboard-focus ring. Place it as the last child of a `relative` box that has the same
+/// `handle` on its scroll viewport. Shared by [`ScrollArea`], [`Scrollbar`] and `VirtualList`.
+pub(crate) fn scroll_overlay(
+    handle: ScrollHandle,
+    state: gpui::Entity<ScrollUiState>,
+    cfg: OverlayCfg,
+) -> impl IntoElement {
+    let OverlayCfg {
+        axis,
+        always_show,
+        fade,
+        colors: c,
+        focus,
+    } = cfg;
+    let fade_edges = fade.is_some();
+    let fade_rgb = fade.unwrap_or(c.bg);
+    let handle_prepaint = handle.clone();
+    let handle_paint = handle;
+    let state_paint = state;
+    canvas(
+        move |_, window, _| {
+            let vp_bounds = handle_prepaint.bounds();
+            let max_offset = handle_prepaint.max_offset();
+            let offset = handle_prepaint.offset();
+            let (v_bar, h_bar) = compute_bars(vp_bounds, max_offset, offset, axis);
+            let v_hitbox = v_bar.map(|b| {
+                window.insert_hitbox(b.rail_bounds, HitboxBehavior::BlockMouseExceptScroll)
+            });
+            let h_hitbox = h_bar.map(|b| {
+                window.insert_hitbox(b.rail_bounds, HitboxBehavior::BlockMouseExceptScroll)
+            });
+            OverlayPrepaint {
+                vp_bounds,
+                max_offset,
+                offset,
+                v_bar,
+                h_bar,
+                v_hitbox,
+                h_hitbox,
+            }
+        },
+        move |bounds, prepaint, window, cx| {
+            if let Some((fh, ring)) = &focus {
+                window.on_mouse_event(|_: &MouseDownEvent, phase, window, _| {
+                    if phase == DispatchPhase::Capture
+                        && focus::set_input_modality(focus::InputModality::Pointer)
+                    {
+                        window.refresh();
+                    }
+                });
+                if focus::ring_visible(fh.is_focused(window), focus::input_modality(), false) {
+                    // Inset: the box clips what is drawn outside it.
+                    window.paint_quad(quad(
+                        bounds,
+                        Corners::all(px(8.0)),
+                        transparent_black(),
+                        gpui::Edges::all(px(2.0)),
+                        *ring,
+                        BorderStyle::Solid,
+                    ));
+                }
+            }
+            if let Some(hb) = &prepaint.v_hitbox {
+                window.set_cursor_style(CursorStyle::PointingHand, hb);
+            }
+            if let Some(hb) = &prepaint.h_hitbox {
+                window.set_cursor_style(CursorStyle::PointingHand, hb);
+            }
+            if fade_edges {
+                paint_edge_fades(
+                    window,
+                    prepaint.vp_bounds,
+                    prepaint.max_offset,
+                    prepaint.offset,
+                    axis,
+                    fade_rgb,
+                );
+            }
+
+            let (
+                alpha,
+                v_rail_alpha,
+                h_rail_alpha,
+                v_thick,
+                h_thick,
+                dragging_axis,
+                v_hovered,
+                h_hovered,
+            ) = state_paint.update(cx, |s, _| {
+                let a = if always_show {
+                    1.0
+                } else {
+                    s.bar_opacity.tick(window)
+                };
+                let vr = s.v_rail_opacity.tick(window).clamp(0.0, 1.0);
+                let hr = s.h_rail_opacity.tick(window).clamp(0.0, 1.0);
+                let vt = s.v_thumb_thickness.tick(window);
+                let ht = s.h_thumb_thickness.tick(window);
+                (
+                    a,
+                    vr,
+                    hr,
+                    vt,
+                    ht,
+                    s.drag.map(|d| d.axis),
+                    s.v_rail_hovered,
+                    s.h_rail_hovered,
+                )
+            });
+
+            if alpha > 0.005 {
+                paint_scrollbars(
+                    window,
+                    prepaint.vp_bounds,
+                    prepaint.v_bar,
+                    prepaint.h_bar,
+                    &c,
+                    alpha,
+                    v_rail_alpha,
+                    h_rail_alpha,
+                    v_thick,
+                    h_thick,
+                    dragging_axis,
+                    v_hovered,
+                    h_hovered,
+                );
+            }
+
+            // Register mouse listeners on the window for immediate drag, track click, and hover.
+            let st_down = state_paint.clone();
+            let h_down = handle_paint.clone();
+            let v_bar = prepaint.v_bar;
+            let h_bar = prepaint.h_bar;
+            let v_hb_down = prepaint.v_hitbox.clone();
+            let h_hb_down = prepaint.h_hitbox.clone();
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                    return;
+                }
+                if let (Some(bar), Some(hb)) = (v_bar, &v_hb_down)
+                    && hb.is_hovered(window)
+                {
+                    let py = f32::from(ev.position.y) - bar.track_start;
+                    let in_thumb = py >= bar.thumb_offset && py <= bar.thumb_offset + bar.thumb_len;
+                    let grab_offset = if in_thumb {
+                        py - bar.thumb_offset
+                    } else {
+                        let new_scroll = scroll_offset_from_track(
+                            py,
+                            bar.thumb_len,
+                            bar.track_len,
+                            bar.max_scroll,
+                        );
+                        let cur = h_down.offset();
+                        h_down.set_offset(point(cur.x, px(-new_scroll)));
+                        bar.thumb_len * 0.5
+                    };
+                    st_down.update(cx, |s, _| {
+                        s.scroll_tween = None;
+                        s.scroll_tween_last_y = None;
+                        s.v_rail_hovered = true;
+                        s.drag = Some(DragSession {
+                            axis: DragAxis::Vertical,
+                            grab_offset,
+                            track_start: bar.track_start,
+                            track_len: bar.track_len,
+                            thumb_len: bar.thumb_len,
+                            max_scroll: bar.max_scroll,
+                        });
+                        s.sync_targets(always_show);
+                    });
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    window.refresh();
+                    return;
+                }
+                if let (Some(bar), Some(hb)) = (h_bar, &h_hb_down)
+                    && hb.is_hovered(window)
+                {
+                    let px_pos = f32::from(ev.position.x) - bar.track_start;
+                    let in_thumb =
+                        px_pos >= bar.thumb_offset && px_pos <= bar.thumb_offset + bar.thumb_len;
+                    let grab_offset = if in_thumb {
+                        px_pos - bar.thumb_offset
+                    } else {
+                        let new_scroll = scroll_offset_from_track(
+                            px_pos,
+                            bar.thumb_len,
+                            bar.track_len,
+                            bar.max_scroll,
+                        );
+                        let cur = h_down.offset();
+                        h_down.set_offset(point(px(-new_scroll), cur.y));
+                        bar.thumb_len * 0.5
+                    };
+                    st_down.update(cx, |s, _| {
+                        s.scroll_tween = None;
+                        s.scroll_tween_last_y = None;
+                        s.h_rail_hovered = true;
+                        s.drag = Some(DragSession {
+                            axis: DragAxis::Horizontal,
+                            grab_offset,
+                            track_start: bar.track_start,
+                            track_len: bar.track_len,
+                            thumb_len: bar.thumb_len,
+                            max_scroll: bar.max_scroll,
+                        });
+                        s.sync_targets(always_show);
+                    });
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            });
+
+            let st_move = state_paint.clone();
+            let h_move = handle_paint.clone();
+            let vp_bounds = prepaint.vp_bounds;
+            let has_any_bar = v_bar.is_some() || h_bar.is_some();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let mut changed = false;
+                let drag_update = st_move.update(cx, |s, _| {
+                    let drag_target = s.drag.map(|session| {
+                        let raw_pos = match session.axis {
+                            DragAxis::Vertical => f32::from(ev.position.y) - session.track_start,
+                            DragAxis::Horizontal => f32::from(ev.position.x) - session.track_start,
+                        };
+                        let centered = raw_pos - session.grab_offset + session.thumb_len * 0.5;
+                        let next = scroll_offset_from_track(
+                            centered,
+                            session.thumb_len,
+                            session.track_len,
+                            session.max_scroll,
+                        );
+                        (session.axis, next)
+                    });
+                    if has_any_bar {
+                        let new_area = vp_bounds.contains(&ev.position);
+                        let new_v = v_bar.is_some_and(|b| b.rail_bounds.contains(&ev.position));
+                        let new_h = h_bar.is_some_and(|b| b.rail_bounds.contains(&ev.position));
+                        if new_area != s.area_hovered
+                            || new_v != s.v_rail_hovered
+                            || new_h != s.h_rail_hovered
+                        {
+                            s.area_hovered = new_area;
+                            s.v_rail_hovered = new_v;
+                            s.h_rail_hovered = new_h;
+                            s.sync_targets(always_show);
+                            changed = true;
+                        }
+                    }
+                    drag_target
+                });
+                if let Some((drag_axis, next)) = drag_update {
+                    let cur = h_move.offset();
+                    match drag_axis {
+                        DragAxis::Vertical => h_move.set_offset(point(cur.x, px(-next))),
+                        DragAxis::Horizontal => h_move.set_offset(point(px(-next), cur.y)),
+                    }
+                    changed = true;
+                }
+                if changed {
+                    window.refresh();
+                }
+            });
+
+            let st_up = state_paint.clone();
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                    return;
+                }
+                let ended = st_up.update(cx, |s, _| {
+                    if s.drag.take().is_some() {
+                        s.sync_targets(always_show);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if ended {
+                    window.refresh();
+                }
+            });
+
+            let st_exit = state_paint.clone();
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let left = st_exit.update(cx, |s, _| {
+                    if s.drag.is_none() && (s.area_hovered || s.v_rail_hovered || s.h_rail_hovered)
+                    {
+                        s.area_hovered = false;
+                        s.v_rail_hovered = false;
+                        s.h_rail_hovered = false;
+                        s.sync_targets(always_show);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if left {
+                    window.refresh();
+                }
+            });
+
+            let st_wheel = state_paint.clone();
+            window.on_mouse_event(move |ev: &ScrollWheelEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || !vp_bounds.contains(&ev.position) {
+                    return;
+                }
+                let updated = st_wheel.update(cx, |s, _| {
+                    let had_tween = s.scroll_tween.take().is_some();
+                    s.scroll_tween_last_y = None;
+                    let revealed = if has_any_bar && !s.area_hovered {
+                        s.area_hovered = true;
+                        s.sync_targets(always_show);
+                        true
+                    } else {
+                        false
+                    };
+                    had_tween || revealed
+                });
+                if updated {
+                    window.refresh();
+                }
+            });
+
+            let st_key_cancel = state_paint;
+            window.on_key_event(move |_: &KeyDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let cancelled = st_key_cancel.update(cx, |s, _| {
+                    let had = s.scroll_tween.take().is_some();
+                    s.scroll_tween_last_y = None;
+                    had
+                });
+                if cancelled {
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 fn merge_viewport_style(target: &StyleRefinement, extra: StyleRefinement) -> StyleRefinement {
@@ -1692,5 +2011,409 @@ mod tests {
         audit_scene(&at, &frame, "root", &["root"], &mut bad);
         assert!(bad.is_empty(), "layout audit failed: {bad:?}");
         mtest::assert_idle(vcx);
+    }
+
+    /// Mounts a `flex_1` [`ScrollArea`] (40 rows, 4 px padding) next to `sibling` in a 320 px
+    /// column and hands the handle plus the window to `check` once laid out.
+    fn in_column(
+        cx: &mut TestAppContext,
+        sibling: impl Fn() -> AnyElement + 'static,
+        check: impl FnOnce(&mut VisualTestContext, &ScrollHandle),
+    ) {
+        let t = Theme::dark();
+        let handle = ScrollHandle::new();
+        let h_view = handle.clone();
+        let (_host, vcx) = open_host(cx, move |_, _| {
+            let area = ScrollArea::new("sa-col", &t)
+                .track_scroll(h_view.clone())
+                .p(px(4.0))
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .children((0..40).map(|i| div().h(px(24.0)).child(format!("Row {i}"))));
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(sibling())
+                .child(area)
+                .into_any_element()
+        });
+        vcx.run_until_parked();
+        check(vcx, &handle);
+    }
+
+    #[gpui::test]
+    fn flex_1_scroll_area_next_to_a_big_flex_none_sibling_gets_the_leftover_height(
+        cx: &mut TestAppContext,
+    ) {
+        // 320 px column, 200 px sibling, 8 px gap: 112 px for the area.
+        in_column(
+            cx,
+            || {
+                div()
+                    .flex_none()
+                    .h(px(200.0))
+                    .child("commit block")
+                    .into_any_element()
+            },
+            |vcx, handle| {
+                let h = f32::from(handle.bounds().size.height);
+                assert!((h - 112.0).abs() < 1.0, "viewport is {h}px, expected 112");
+                assert!(f32::from(handle.max_offset().height) > 500.0);
+                testing::wheel_at(vcx, handle.bounds().center(), -100.0);
+                assert_eq!(handle.offset().y, px(-100.0));
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn flex_1_scroll_area_next_to_a_flex_1_sibling_splits_the_column(cx: &mut TestAppContext) {
+        in_column(
+            cx,
+            || div().flex_1().min_h_0().child("other").into_any_element(),
+            |_, handle| {
+                let h = f32::from(handle.bounds().size.height);
+                assert!((h - 156.0).abs() < 1.0, "viewport is {h}px, expected 156");
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn scroll_area_squeezed_to_nothing_by_a_flex_none_sibling_still_takes_the_wheel(
+        cx: &mut TestAppContext,
+    ) {
+        // 320 px column, 312 px sibling, 8 px gap: zero px are left for the area. Its 4 + 4 px
+        // padding must not push the viewport out of its clipped outer box (that cut the wheel
+        // hitbox away: the list showed an 8 px sliver that ignored the wheel).
+        in_column(
+            cx,
+            || {
+                div()
+                    .flex_none()
+                    .h(px(312.0))
+                    .child("commit block")
+                    .into_any_element()
+            },
+            |vcx, handle| {
+                let h = f32::from(handle.bounds().size.height);
+                assert!(h >= 7.5, "viewport smaller than its padding: {h}px");
+                testing::wheel_at(vcx, handle.bounds().center(), -100.0);
+                assert_eq!(
+                    handle.offset().y,
+                    px(-100.0),
+                    "the wheel must reach the viewport"
+                );
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_the_area_over_buttons_and_rows(cx: &mut TestAppContext) {
+        use crate::{Button, Chip, GhostButton, ListRow, Pill};
+        let t = Theme::dark();
+        let handle = ScrollHandle::new();
+        let h_view = handle.clone();
+        let (_host, vcx) = open_host(cx, move |_, _| {
+            ScrollArea::new("sa-wheel", &t)
+                .track_scroll(h_view.clone())
+                .w(px(400.0))
+                .h(px(300.0))
+                .child(Button::primary("w-primary", &t, "Primary").on_click(|_, _, _| {}))
+                .child(GhostButton::new("w-ghost", &t, "Ghost").on_click(|_, _, _| {}))
+                .child(Pill::new("w-pill", &t).label("Pill").on_click(|_, _, _| {}))
+                .child(Chip::new("w-chip", &t, "Chip").on_click(|_, _, _| {}))
+                .child(
+                    ListRow::new("w-row", &t)
+                        .title("A row")
+                        .on_click(|_, _, _| {}),
+                )
+                .children((0..30).map(|i| div().h(px(30.0)).child(format!("Row {i}"))))
+                .into_any_element()
+        });
+        vcx.run_until_parked();
+        for (n, id) in ["w-primary", "w-ghost", "w-pill", "w-chip", "w-row"]
+            .into_iter()
+            .enumerate()
+        {
+            let b = testing::bounds_of(vcx, id).unwrap_or_else(|| panic!("no `{id}`"));
+            testing::wheel_at(vcx, b.center(), -10.0);
+            assert_eq!(
+                handle.offset().y,
+                px(-10.0 * (n as f32 + 1.0)),
+                "the wheel over `{id}` must scroll the enclosing ScrollArea"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_passthrough_button_keeps_the_wheel(cx: &mut TestAppContext) {
+        use crate::Button;
+        let t = Theme::dark();
+        let handle = ScrollHandle::new();
+        let h_view = handle.clone();
+        let (_host, vcx) = open_host(cx, move |_, _| {
+            ScrollArea::new("sa-pass", &t)
+                .track_scroll(h_view.clone())
+                .w(px(400.0))
+                .h(px(200.0))
+                .child(Button::ghost("p-btn", &t, "Go").passthrough(true))
+                .children((0..30).map(|i| div().h(px(30.0)).child(format!("Row {i}"))))
+                .into_any_element()
+        });
+        vcx.run_until_parked();
+        let b = testing::bounds_of(vcx, "p-btn").expect("button");
+        testing::wheel_at(vcx, b.center(), -50.0);
+        assert_eq!(handle.offset().y, px(-50.0));
+    }
+
+    #[test]
+    fn scroll_keys_map_to_offsets_and_clamp() {
+        use gpui::{Modifiers, size};
+        let vp = size(px(300.0), px(200.0));
+        let max = size(px(500.0), px(1000.0));
+        let key = |k: &str, m: Modifiers, off: (f32, f32), axis| {
+            key_scroll_target(k, m, point(px(off.0), px(off.1)), vp, max, axis)
+                .map(|p| (f32::from(p.x), f32::from(p.y)))
+        };
+        let none = Modifiers::none();
+        let v = ScrollAxis::Vertical;
+        assert_eq!(key("down", none, (0.0, 0.0), v), Some((0.0, -40.0)));
+        assert_eq!(key("up", none, (0.0, -100.0), v), Some((0.0, -60.0)));
+        assert_eq!(key("up", none, (0.0, 0.0), v), Some((0.0, 0.0)));
+        assert_eq!(key("pagedown", none, (0.0, 0.0), v), Some((0.0, -180.0)));
+        assert_eq!(key("pageup", none, (0.0, -100.0), v), Some((0.0, 0.0)));
+        assert_eq!(key("end", none, (0.0, 0.0), v), Some((0.0, -1000.0)));
+        assert_eq!(key("home", none, (0.0, -500.0), v), Some((0.0, 0.0)));
+        assert_eq!(
+            key("pagedown", none, (0.0, -900.0), v),
+            Some((0.0, -1000.0))
+        );
+        assert_eq!(key("space", none, (0.0, 0.0), v), Some((0.0, -180.0)));
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        };
+        assert_eq!(key("space", shift, (0.0, -300.0), v), Some((0.0, -120.0)));
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::none()
+        };
+        assert_eq!(key("end", ctrl, (0.0, 0.0), v), None);
+        assert_eq!(key("a", none, (0.0, 0.0), v), None);
+        assert_eq!(key("left", none, (0.0, 0.0), v), None);
+        let h = ScrollAxis::Horizontal;
+        assert_eq!(key("right", none, (0.0, 0.0), h), Some((-40.0, 0.0)));
+        assert_eq!(key("down", none, (0.0, 0.0), h), None);
+        assert_eq!(key("end", none, (0.0, 0.0), h), Some((-500.0, 0.0)));
+        let both = ScrollAxis::Both;
+        assert_eq!(key("down", none, (0.0, 0.0), both), Some((0.0, -40.0)));
+        assert_eq!(key("right", none, (0.0, 0.0), both), Some((-40.0, 0.0)));
+    }
+
+    #[gpui::test]
+    fn a_keyboard_area_scrolls_with_page_and_home_end_once_focused(cx: &mut TestAppContext) {
+        let _clock = mtest::freeze_clock();
+        let t = Theme::dark();
+        let handle = ScrollHandle::new();
+        let h_view = handle.clone();
+        let (_host, vcx) = open_host(cx, move |_, _| {
+            ScrollArea::new("sa-keys", &t)
+                .track_scroll(h_view.clone())
+                .keyboard(true)
+                .w(px(300.0))
+                .h(px(200.0))
+                .children((0..40).map(|i| div().h(px(30.0)).child(format!("Row {i}"))))
+                .into_any_element()
+        });
+        vcx.run_until_parked();
+        // Not focused: keys do nothing.
+        testing::press(vcx, "pagedown");
+        assert_eq!(handle.offset().y, px(0.0), "an unfocused area ignores keys");
+
+        // A press on empty space of the area focuses it.
+        let b = handle.bounds();
+        testing::click_at(vcx, point(b.left() + px(20.0), b.top() + px(20.0)));
+        vcx.run_until_parked();
+        testing::press(vcx, "pagedown");
+        assert_eq!(handle.offset().y, px(-180.0));
+        testing::press(vcx, "down");
+        assert_eq!(handle.offset().y, px(-220.0));
+        testing::press(vcx, "end");
+        assert_eq!(handle.offset().y, -handle.max_offset().height);
+        testing::press(vcx, "pageup");
+        assert!(handle.offset().y > -handle.max_offset().height);
+        testing::press(vcx, "home");
+        assert_eq!(handle.offset().y, px(0.0));
+        mtest::settle(vcx);
+        mtest::assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn a_default_area_is_not_a_tab_stop_and_ignores_keys(cx: &mut TestAppContext) {
+        let t = Theme::dark();
+        let handle = ScrollHandle::new();
+        let h_view = handle.clone();
+        let (_host, vcx) = open_host(cx, move |_, _| {
+            ScrollArea::new("sa-nokeys", &t)
+                .track_scroll(h_view.clone())
+                .w(px(300.0))
+                .h(px(200.0))
+                .children((0..40).map(|i| div().h(px(30.0)).child(format!("Row {i}"))))
+                .into_any_element()
+        });
+        vcx.run_until_parked();
+        let b = handle.bounds();
+        testing::click_at(vcx, point(b.left() + px(20.0), b.top() + px(20.0)));
+        testing::press(vcx, "tab pagedown");
+        assert_eq!(handle.offset().y, px(0.0));
+    }
+
+    #[gpui::test]
+    fn the_standalone_scrollbar_draws_over_any_handle_and_drags(cx: &mut TestAppContext) {
+        let t = Theme::dark();
+        let handle = ScrollHandle::new();
+        let h_view = handle.clone();
+        let (_host, vcx) = open_host(cx, move |_, _| {
+            div()
+                .relative()
+                .w(px(300.0))
+                .h(px(200.0))
+                .child(
+                    div()
+                        .id("plain-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&h_view)
+                        .children((0..40).map(|i| div().h(px(30.0)).child(format!("Row {i}")))),
+                )
+                .child(Scrollbar::new("plain-bar", &t, h_view.clone()).always_show(true))
+                .into_any_element()
+        });
+        vcx.run_until_parked();
+        let vp = handle.bounds();
+        let rail_x = vp.right() - px(6.0);
+        let y0 = vp.top() + px(RAIL_END_INSET + 6.0);
+        vcx.simulate_mouse_down(point(rail_x, y0), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(rail_x, y0 + px(40.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            point(rail_x, y0 + px(40.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.run_until_parked();
+        assert!(
+            -f32::from(handle.offset().y) > 100.0,
+            "dragging the standalone thumb scrolls the box"
+        );
+        // And the wheel still works over the rail.
+        let before = handle.offset().y;
+        testing::wheel_at(vcx, point(rail_x, vp.top() + px(100.0)), -30.0);
+        assert!(
+            handle.offset().y < before,
+            "the wheel passes through the rail"
+        );
+    }
+
+    #[gpui::test]
+    fn a_virtual_list_has_the_scrollbar_and_the_wheel_works_over_its_rows(cx: &mut TestAppContext) {
+        use crate::{ListRow, UniformListScrollHandle, VirtualList};
+        let t = Theme::dark();
+        let list_handle = UniformListScrollHandle::new();
+        let h_view = list_handle.clone();
+        let (_host, vcx) = open_host(cx, move |_, _| {
+            let t2 = t;
+            VirtualList::new("vl-bar", 200, ListRow::HEIGHT, move |range, _, _| {
+                range
+                    .map(|ix| {
+                        ListRow::new(("vl-row", ix), &t2)
+                            .title(format!("Item {ix}"))
+                            .on_click(|_, _, _| {})
+                            .into_any_element()
+                    })
+                    .collect()
+            })
+            .theme(&t)
+            .track_scroll(h_view.clone())
+            .w(px(300.0))
+            .h(px(220.0))
+            .into_any_element()
+        });
+        vcx.run_until_parked();
+        let base = list_handle.0.borrow().base_handle.clone();
+        assert!(f32::from(base.max_offset().height) > 1000.0);
+        let vp = base.bounds();
+
+        // The wheel over a row (ListRow blocks hover, not the wheel).
+        testing::wheel_at(vcx, point(vp.left() + px(40.0), vp.top() + px(60.0)), -50.0);
+        assert_eq!(base.offset().y, px(-50.0));
+
+        // The thumb: grab it at the top of the rail and drag.
+        base.set_offset(point(px(0.0), px(0.0)));
+        vcx.run_until_parked();
+        let rail_x = vp.right() - px(6.0);
+        let y0 = vp.top() + px(RAIL_END_INSET + 6.0);
+        vcx.simulate_mouse_move(point(rail_x, y0), None, Modifiers::none());
+        vcx.simulate_mouse_down(point(rail_x, y0), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(rail_x, y0 + px(40.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            point(rail_x, y0 + px(40.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.run_until_parked();
+        assert!(
+            -f32::from(base.offset().y) > 500.0,
+            "dragging the VirtualList thumb scrolls the list ({:?})",
+            base.offset()
+        );
+    }
+
+    #[gpui::test]
+    fn a_virtual_list_without_scrollbar_does_not_grab_the_rail(cx: &mut TestAppContext) {
+        use crate::{ListRow, UniformListScrollHandle, VirtualList};
+        let t = Theme::dark();
+        let list_handle = UniformListScrollHandle::new();
+        let h_view = list_handle.clone();
+        let (_host, vcx) = open_host(cx, move |_, _| {
+            VirtualList::new("vl-nobar", 200, ListRow::HEIGHT, |range, _, _| {
+                range
+                    .map(|ix| div().child(format!("Item {ix}")).into_any_element())
+                    .collect()
+            })
+            .theme(&t)
+            .scrollbar(false)
+            .track_scroll(h_view.clone())
+            .w(px(300.0))
+            .h(px(220.0))
+            .into_any_element()
+        });
+        vcx.run_until_parked();
+        let base = list_handle.0.borrow().base_handle.clone();
+        let vp = base.bounds();
+        let rail_x = vp.right() - px(6.0);
+        let y0 = vp.top() + px(RAIL_END_INSET + 6.0);
+        vcx.simulate_mouse_down(point(rail_x, y0), MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(
+            point(rail_x, y0 + px(40.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.simulate_mouse_up(
+            point(rail_x, y0 + px(40.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        vcx.run_until_parked();
+        assert_eq!(base.offset().y, px(0.0));
     }
 }

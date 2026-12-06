@@ -2,7 +2,7 @@
 
 use gpui::{AnyElement, Context, FontWeight, Window, div, point, prelude::*, px};
 use mk_ui::scroll_area::{ScrollArea, ScrollAxis, ScrollHandle};
-use mk_ui::{Button, ButtonSize, Card, CardTone, Toggle};
+use mk_ui::{Button, ButtonSize, Card, CardTone, GhostButton, ListRow, Toggle, VirtualList};
 
 use crate::app::Gallery;
 use crate::pages::P;
@@ -23,6 +23,93 @@ impl Default for ScrollAreaPageState {
             v_handle: ScrollHandle::new(),
         }
     }
+}
+
+/// A `flex_1` ScrollArea next to a tall sibling, with buttons inside it and keyboard scrolling.
+fn column_demo(p: &P) -> AnyElement {
+    let t = &p.t;
+    let c = t.colors;
+    let t2 = *t;
+    div()
+        .w(px(420.0_f32.min(p.width - 48.0)))
+        .h(px(300.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .rounded(px(14.0))
+        .bg(c.surface_1)
+        .p(px(10.0))
+        .child(
+            div()
+                .flex_none()
+                .h(px(96.0))
+                .rounded(px(10.0))
+                .bg(c.surface_2)
+                .p(px(12.0))
+                .child(p.caption(p.tr(
+                    "Hermano de 96 px (flex_none): el ScrollArea toma el resto de la columna",
+                    "96 px sibling (flex_none): the ScrollArea takes the rest of the column",
+                ))),
+        )
+        .child(
+            ScrollArea::new("sa-demo-column", t)
+                .keyboard(true)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(4.0))
+                .children((1..=24).map(move |i| {
+                    div()
+                        .flex_none()
+                        .h(px(36.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(t2.colors.surface_0)
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(t2.colors.text)
+                                .child(format!("Fila {i}")),
+                        )
+                        .child(
+                            GhostButton::new(format!("sa-col-btn-{i}"), &t2, "Acción")
+                                .on_click(|_, _, _| {}),
+                        )
+                })),
+        )
+        .into_any_element()
+}
+
+/// A VirtualList with the same scrollbar as ScrollArea.
+fn virtual_demo(p: &P) -> AnyElement {
+    let t = p.t;
+    VirtualList::new(
+        "sa-demo-vlist",
+        2000,
+        ListRow::HEIGHT,
+        move |range, _, _| {
+            range
+                .map(|ix| {
+                    ListRow::new(("sa-vl-row", ix), &t)
+                        .title(format!("Elemento {ix}"))
+                        .subtitle("VirtualList")
+                        .on_click(|_, _, _| {})
+                        .into_any_element()
+                })
+                .collect()
+        },
+    )
+    .theme(&t)
+    .w(px(420.0_f32.min(p.width - 48.0)))
+    .h(px(260.0))
+    .into_any_element()
 }
 
 pub fn render(
@@ -237,6 +324,24 @@ pub fn render(
                     "ScrollAxis::Horizontal with lateral edge fades and a thumb that widens on hover (6 px -> 10 px).",
                 )),
                 horizontal_box,
+                None,
+            ),
+            p.example(
+                p.tr("En una columna flex con un hermano grande", "In a flex column with a big sibling"),
+                Some(p.tr(
+                    "flex_1 + min_h_0 reparte el alto; la rueda funciona encima de los botones (Button, GhostButton y ListRow ya no se la tragan) y con .keyboard(true) haz clic en un hueco y usa AvPág/RePág/Inicio/Fin/flechas.",
+                    "flex_1 + min_h_0 shares the height; the wheel works over buttons (Button, GhostButton and ListRow no longer swallow it) and with .keyboard(true) click an empty spot and use PageUp/PageDown/Home/End/arrows.",
+                )),
+                column_demo(p),
+                None,
+            ),
+            p.example(
+                p.tr("VirtualList con barra", "VirtualList with a scrollbar"),
+                Some(p.tr(
+                    "2000 filas virtualizadas con la misma barra superpuesta (arrastre, clic en el carril, hover). .scrollbar(false) la quita; Scrollbar::new(...) la da a cualquier caja con un ScrollHandle.",
+                    "2000 virtualized rows with the same overlay bar (drag, track click, hover). .scrollbar(false) removes it; Scrollbar::new(...) gives it to any box with a ScrollHandle.",
+                )),
+                virtual_demo(p),
                 None,
             ),
             parity_note.into_any_element(),

@@ -224,7 +224,7 @@ impl RenderOnce for Toggle {
         let mut el = div()
             .id(id.clone())
             .relative()
-            .occlude()
+            .block_mouse_except_scroll()
             .w(px(TRACK_W))
             .h(px(TRACK_H))
             .flex_none()

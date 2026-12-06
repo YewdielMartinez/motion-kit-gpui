@@ -548,7 +548,7 @@ impl StepIndicator {
         let focus = self.focusable.then(|| focus::handle(window, cx, &step_id));
         let mut target = el
             .id(step_id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg));
 

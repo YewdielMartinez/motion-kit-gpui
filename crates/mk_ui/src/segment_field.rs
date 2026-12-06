@@ -898,6 +898,8 @@ pub struct SegmentField {
     disabled: bool,
     invalid: bool,
     focusable: bool,
+    embedded: bool,
+    handle: Option<gpui::FocusHandle>,
 }
 
 impl SegmentField {
@@ -914,6 +916,8 @@ impl SegmentField {
             disabled: false,
             invalid: false,
             focusable: true,
+            embedded: false,
+            handle: None,
         }
     }
 
@@ -942,6 +946,21 @@ impl SegmentField {
         self.focusable = focusable;
         self
     }
+
+    /// Draws only the segments (no `surface_2` box, padding, focus ring or error ring): the field
+    /// lives inside a host group that owns them, like the two dates of the date-range picker
+    /// (`date-range-picker.css`, one 12 px field holding two bare segment sets).
+    pub fn embedded(mut self, embedded: bool) -> Self {
+        self.embedded = embedded;
+        self
+    }
+
+    /// Uses a focus handle owned by the host (so it can ask whether the field has the focus)
+    /// instead of the keyed one.
+    pub fn focus_handle(mut self, handle: gpui::FocusHandle) -> Self {
+        self.handle = Some(handle);
+        self
+    }
 }
 
 impl RenderOnce for SegmentField {
@@ -951,8 +970,10 @@ impl RenderOnce for SegmentField {
         let ty = type_scale::BODY_SMALL;
         let radius = 12.0;
         let eid = ElementId::from(self.id.clone());
-        let focus_handle =
-            (self.focusable && !self.disabled).then(|| focus::handle(window, cx, &eid));
+        let focus_handle = (self.focusable && !self.disabled).then(|| match &self.handle {
+            Some(handle) => handle.clone(),
+            None => focus::handle(window, cx, &eid),
+        });
         let focused = focus_handle
             .as_ref()
             .is_some_and(|handle| handle.is_focused(window));
@@ -1090,13 +1111,17 @@ impl RenderOnce for SegmentField {
         let key_state = state.clone();
         let click_focus = focus_handle.clone();
 
+        let embedded = self.embedded;
         let mut root = div()
             .id(eid.clone())
-            .h(px(44.0))
-            .px(px(12.0))
-            .rounded(px(radius))
-            // Web `--mk-surface-3` is `Colors::surface_2` (docs/teoria-de-diseno.md §2).
-            .bg(colors.surface_2)
+            .when(!embedded, |element| {
+                element
+                    .h(px(44.0))
+                    .px(px(12.0))
+                    .rounded(px(radius))
+                    // Web `--mk-surface-3` is `Colors::surface_2` (docs/teoria-de-diseno.md §2).
+                    .bg(colors.surface_2)
+            })
             .text_color(colors.text)
             .font_family(theme.typography.ui_family)
             .text_size(px(ty.size))
@@ -1105,7 +1130,7 @@ impl RenderOnce for SegmentField {
             .items_center()
             .whitespace_nowrap()
             .when(disabled, |element| element.opacity(DISABLED_OPACITY))
-            .when(invalid, |element| {
+            .when(invalid && !embedded, |element| {
                 element.shadow(vec![BoxShadow {
                     color: colors.error.into(),
                     offset: point(px(0.0), px(0.0)),
@@ -1115,7 +1140,16 @@ impl RenderOnce for SegmentField {
             })
             .children(children);
 
-        root = focus::wire_with(root, focus_handle, &eid, radius, theme.focus_ring(), true);
+        // An embedded field leaves the focus ring to its host group (transparent here).
+        let ring = if embedded {
+            gpui::Rgba {
+                a: 0.0,
+                ..theme.focus_ring()
+            }
+        } else {
+            theme.focus_ring()
+        };
+        root = focus::wire_with(root, focus_handle, &eid, radius, ring, true);
         if let Some(handle) = click_focus {
             root = root.on_mouse_down(MouseButton::Left, move |_, window, _| {
                 handle.focus(window);

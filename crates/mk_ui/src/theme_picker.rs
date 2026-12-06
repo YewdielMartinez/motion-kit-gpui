@@ -247,7 +247,7 @@ impl RenderOnce for ThemePicker {
 
                 let mut el = div()
                     .id(sw_id.clone())
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .flex_none()
                     .flex()
                     .items_center()

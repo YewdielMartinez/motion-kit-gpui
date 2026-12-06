@@ -203,7 +203,7 @@ impl RenderOnce for Pill {
         let el = div()
             .id(id.clone())
             // Pills often live in the drag area of the titlebar: they must not be part of it.
-            .when(!self.passthrough, |d| d.occlude())
+            .when(!self.passthrough, |d| d.block_mouse_except_scroll())
             .when(squashing.is_some(), |d| d.size_full())
             .when(squashing.is_none(), |d| {
                 d.h(px(h))

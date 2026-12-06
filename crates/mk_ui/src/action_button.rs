@@ -154,7 +154,7 @@ impl RenderOnce for ActionButton {
         let probe_label = self.label.clone();
         let base: Stateful<Div> = div().id(id.clone());
         let el = base
-            .occlude()
+            .block_mouse_except_scroll()
             .when(squashing.is_some(), |d| d.size_full())
             .when(squashing.is_none(), |d| d.h(px(self.size.height())))
             .flex_none()

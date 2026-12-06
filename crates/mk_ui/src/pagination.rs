@@ -304,7 +304,7 @@ fn pg_button(
 
     let mut el: Stateful<Div> = div()
         .id(btn_id.clone())
-        .occlude()
+        .block_mouse_except_scroll()
         .flex_none()
         .when(squashing.is_some(), |d| d.size_full())
         .when(squashing.is_none(), |d| {

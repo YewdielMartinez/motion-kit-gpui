@@ -6,6 +6,15 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). E
 ## [Sin publicar]
 
 ### Añadido
+- **MK-1: huecos que dejaban a Selachi con widgets caseros**:
+  - `Badge` (`badge.rs`, etiqueta estática con tonos y tamaños) y `SectionHeader` (`section_header.rs`, cabecera plegable compacta con cuenta y acciones al pasar el ratón).
+  - `Scrollbar` (barra de `ScrollArea` suelta para cualquier `ScrollHandle`) y barra en `VirtualList` (`.scrollbar(bool)`, activa por defecto).
+  - `ScrollArea` con teclado: `.keyboard(true)`, `.tab_stop(true)`, `.track_focus(&handle)`, `scroll_by_key` y `key_scroll_target` (flechas, AvPág/RePág, Inicio/Fin, Espacio); anillo interior tras teclado.
+  - `ReflowList` (`motion/reflow_list.rs`): `reflow` de alto nivel para listas y tiras de pestañas con entrada, movimiento y salida animada (fantasma de 250 ms), `reflow_exit_opacity`.
+  - `ContextMenuHandle` + `ContextMenu::handle`: abre el mismo menú desde un botón «⋯» (`open_at`, `open_below`, `toggle_below`, `close`, `is_open`).
+  - `CommandPalette`: `.anchor_to(bounds)`, `.placement(..)`, `.width(..)`, `.scrim(..)` (popover anclado que se voltea y se recorta) y `.filtered_externally(true)` + `CommandItem::match_positions` (filas ya filtradas).
+  - `Button::passthrough` y `GhostButton::passthrough`; `testing::wheel_at` (rueda en tests).
+  - Galería: páginas `badge` (Badge + SectionHeader) y `reflow-list`; ejemplos nuevos en `scroll-area` (columna flex, `VirtualList` con barra), `context-menu` (filas con «⋯») y `command-palette` (anclada + filtrado externo).
 - **Paridad web completa en `Reflow`, overlays y controles clave**:
   - **Primitiva `Reflow` FLIP (`motion/reflow.rs`) + demo en `Movimiento` (`examples/gallery/src/pages/motion/reflow.rs`)**: `ReflowState`, `reflow_container` (coordenadas relativas al origen para inmunidad al scroll) y `reflow_item` (vuelo interrumpible con `.shrink()`/`.flex_none()`).
   - **Anclaje global al viewport de ventana**: `Drawer`, `Dialog` y `CommandPalette` envueltos en `deferred(anchored())` en `(0, 0)` con `Corner::TopLeft`, evitando desfases al abrir desde contenedores anidados o desplazados y corrigiendo los bordes y curvas de entrada/salida del `Drawer`.
@@ -86,6 +95,8 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). E
   - Páginas nuevas `Chip` y `Tabs` en `mk-gallery`, y actualización de las páginas y snippets de todos los controles del lote 2.
 
 ### Cambiado
+- **MK-1**: la rueda atraviesa `Button`, `GhostButton`, `ListRow`, `Chip`, `Pill`, `Tabs`, `Toggle`, `Checkbox`, `Segmented`, `Toolbar` y demás controles interactivos dentro de un `ScrollArea` (usan `block_mouse_except_scroll` en lugar de `occlude`); siguen bloqueando hover y clic de lo que hay detrás. Los overlays modales (`Dialog`, `Drawer`, `CommandPalette`, `Menu`, `Toast`) no cambian. `passthrough(true)` conserva su significado (tampoco ocluye el hover). Los carriles de la barra de `ScrollArea` tampoco se tragan ya la rueda.
+- **MK-1 (corrección)**: un `ScrollArea` en una columna `flex_1` junto a un hermano que ocupa todo el alto dejaba el relleno del viewport fuera del recuadro exterior recortado; su hitbox se cortaba y la rueda no hacía nada. El recuadro exterior mide ahora al menos ese relleno.
 - Selección activa unificada a `Theme::selected_fill()` (`accent_soft`) y `Theme::on_selected()` (`on_accent_soft`) en `Button::secondary`, `IconButton`, `Pill`, `SegmentedControl`, `Tabs`, `RadioCards`, `Chip`, `ListRow`, `FocusCard` y `RadioRow`.
 - Anillo de foco unificado con `Theme::focus_ring()` (`accent_strong` `#005EEB` en claro, `accent` `#00AAFF` en oscuro y OLED).
 - Opacidad de deshabilitado unificada a `DISABLED_OPACITY` (`0.38`) en botones, `Toggle`, `Checkbox`, `RadioGroup`, `SegmentedControl`, `Pill`, `Select`, `TextField`, `Slider` y `Chip`.

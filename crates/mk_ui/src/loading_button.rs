@@ -535,7 +535,7 @@ impl RenderOnce for LoadingButton {
         let base: Stateful<Div> = div().id(id.clone());
         let mut el = base
             .relative()
-            .occlude()
+            .block_mouse_except_scroll()
             .flex_none()
             .whitespace_nowrap()
             .when(squashing.is_some(), |d| d.size_full())

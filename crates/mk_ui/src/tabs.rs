@@ -380,7 +380,7 @@ impl RenderOnce for Tabs {
                 let mut el = div()
                     .id(tab_id.clone())
                     .relative()
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .h(px(h))
                     .flex()
                     .flex_shrink()

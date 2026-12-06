@@ -711,7 +711,7 @@ impl RenderOnce for ColorSlider {
 
         let track_el = div()
             .id(el_id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .w(px(width))
             .h(px(TRACK_H))
             .flex_none()

@@ -200,6 +200,7 @@ impl Gallery {
         for tag in &self.tag_inputs {
             tag.update(cx, |tag, cx| tag.set_theme(t, cx));
         }
+        self.demo.data_table.update(cx, |d, cx| d.set_theme(t, cx));
         self.panels.set_theme(t, cx);
         cx.notify();
     }

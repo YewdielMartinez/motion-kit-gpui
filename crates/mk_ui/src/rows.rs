@@ -167,7 +167,7 @@ impl RenderOnce for FocusCard {
         let mut el = self
             .base
             .id(id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .rounded(px(self.radius))
             .text_color(fg)
             .bg(if is_active { active } else { rest })
@@ -343,7 +343,7 @@ impl RenderOnce for RadioRow {
         let mut el = self
             .base
             .id(id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .key_context(ctx)
             .rounded(px(Radius::SM))
             .font_family(ty.ui_family)

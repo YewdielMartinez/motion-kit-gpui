@@ -43,6 +43,7 @@ pub const FORCED_RINGS: &[&str] = &[
     "cp-focus",
     "sb-focus",
     "bell-focus",
+    "bb-focus",
     "chip-focus",
     "seg-focus-1",
     "tabs-focus-1",
@@ -112,6 +113,7 @@ pub struct Demo {
     pub tags_disabled: Entity<TagInput>,
     pub tags_max: Entity<TagInput>,
     pub tags_lg: Entity<TagInput>,
+    pub data_table: Entity<mk_ui::DataTable>,
     pub selection: SelectionGroup,
     pub selection_lang: Option<Lang>,
     pub tab: usize,
@@ -350,6 +352,7 @@ impl Demo {
                 .max(2)
                 .width(340.0)
         });
+        let data_table = cx.new(|cx| crate::pages::components::data_table::build(t, cx));
         let tags_lg = cx.new(|cx| {
             TagInput::new("tag-lg", t, cx)
                 .suggestions(tag_suggestions())
@@ -386,6 +389,7 @@ impl Demo {
             tags_disabled,
             tags_max,
             tags_lg,
+            data_table,
             selection,
             selection_lang: None,
             tab: 0,

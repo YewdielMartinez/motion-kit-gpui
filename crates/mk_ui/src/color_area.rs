@@ -454,7 +454,7 @@ impl RenderOnce for ColorArea {
 
         let area_el = div()
             .id(el_id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .w(px(width))
             .h(px(height))
             .flex_none()

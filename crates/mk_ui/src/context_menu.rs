@@ -23,6 +23,30 @@
 //!     .target(div().size_full().child("Clic derecho aquí"))
 //! ```
 //!
+//! # Right click and a "..." button with the same menu
+//!
+//! Give the menu a [`ContextMenuHandle`] and open it from anywhere else (a row's "more options"
+//! button) with exactly the same items:
+//!
+//! ```ignore
+//! let menu = ContextMenuHandle::new();            // keep it in your view state
+//! // in render, per row:
+//! // one handle per menu (per row)
+//! ContextMenu::new(("row-ctx", ix), &theme)
+//!     .handle(&menu)
+//!     .items(row_items)
+//!     .target(row)                                 // right click on the row opens it
+//! // ...and in the row's button:
+//! IconButton::new(("row-more", ix), &theme, Icon::More)
+//!     .passthrough(true)
+//!     .on_click({ let menu = menu.clone(); move |ev, window, _| menu.toggle_below(button_bounds, window) })
+//! ```
+//!
+//! Works on rows inside a [`ScrollArea`](crate::ScrollArea) or a [`VirtualList`](crate::VirtualList):
+//! the right press is matched by the target's bounds, not by hit-testing.
+//!
+//! Not (yet) supported: nested submenus.
+//!
 //! # Parity vs web
 //!
 //! The web kit has no context menu; this follows the desktop convention (Windows Explorer: the
@@ -34,6 +58,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, ElementId, FocusHandle, IntoElement,
@@ -44,6 +69,76 @@ use mk_theme::{Radius, Theme};
 
 use crate::focus;
 use crate::menu::{Menu, MenuDensity, MenuItem};
+
+/// What a [`ContextMenuHandle`] asked for, applied by the menu on its next render.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Request {
+    Open(Point<Pixels>),
+    Close,
+}
+
+#[derive(Default)]
+struct HandleInner {
+    request: Cell<Option<Request>>,
+    open: Cell<bool>,
+    /// When an outside press last closed the menu (so the click that closed it does not reopen it).
+    closed_at: Cell<Option<Instant>>,
+}
+
+/// A remote control for a [`ContextMenu`]: open it from a button, close it, ask whether it is
+/// open. Cheap to clone; keep one in your view and pass it to [`ContextMenu::handle`].
+#[derive(Clone, Default)]
+pub struct ContextMenuHandle {
+    inner: Rc<HandleInner>,
+}
+
+impl ContextMenuHandle {
+    /// A handle that is not attached to a menu yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Opens the menu with its corner at `at` (window coordinates); it flips and clamps near the
+    /// window edges like a right click.
+    pub fn open_at(&self, at: Point<Pixels>, window: &mut Window) {
+        self.inner.request.set(Some(Request::Open(at)));
+        window.refresh();
+    }
+
+    /// Opens the menu under `button` (its bottom-left corner, 4 px down).
+    pub fn open_below(&self, button: Bounds<Pixels>, window: &mut Window) {
+        self.open_at(point(button.left(), button.bottom() + px(4.0)), window);
+    }
+
+    /// [`open_below`](Self::open_below) when closed, close when open. A press on the button first
+    /// dismisses an open menu (outside press); this does not reopen it on the click that follows.
+    pub fn toggle_below(&self, button: Bounds<Pixels>, window: &mut Window) {
+        let just_closed = self
+            .inner
+            .closed_at
+            .get()
+            .is_some_and(|t| t.elapsed() < REOPEN_GUARD);
+        if self.inner.open.get() {
+            self.close(window);
+        } else if !just_closed {
+            self.open_below(button, window);
+        }
+    }
+
+    /// Closes the menu.
+    pub fn close(&self, window: &mut Window) {
+        self.inner.request.set(Some(Request::Close));
+        window.refresh();
+    }
+
+    /// Whether the menu was open at its last render.
+    pub fn is_open(&self) -> bool {
+        self.inner.open.get()
+    }
+}
+
+/// A click that comes this soon after an outside press closed the menu is the same gesture.
+const REOPEN_GUARD: Duration = Duration::from_millis(250);
 
 struct CtxState {
     open: bool,
@@ -88,6 +183,7 @@ pub struct ContextMenu {
     fill: bool,
     focusable: bool,
     disabled: bool,
+    handle: Option<ContextMenuHandle>,
 }
 
 impl ContextMenu {
@@ -102,7 +198,14 @@ impl ContextMenu {
             fill: false,
             focusable: false,
             disabled: false,
+            handle: None,
         }
+    }
+
+    /// Lets a [`ContextMenuHandle`] open and close this menu from elsewhere (a "..." button).
+    pub fn handle(mut self, handle: &ContextMenuHandle) -> Self {
+        self.handle = Some(handle.clone());
+        self
     }
 
     /// The element the menu belongs to.
@@ -159,6 +262,16 @@ impl RenderOnce for ContextMenu {
             cx,
             |_, cx| CtxState::new(cx),
         );
+        let enabled_now = !self.disabled && !self.items.is_empty();
+        if let Some(h) = &self.handle
+            && let Some(req) = h.inner.request.take()
+        {
+            state.update(cx, |s, cx| match req {
+                Request::Open(at) if enabled_now => s.open_at(at, cx),
+                Request::Open(_) => {}
+                Request::Close => s.close(cx),
+            });
+        }
         let (open, anchor, bounds_cell, focus) = {
             let s = state.read(cx);
             (s.open, s.anchor, s.bounds.clone(), s.focus.clone())
@@ -240,6 +353,10 @@ impl RenderOnce for ContextMenu {
                 ))
             });
 
+        if let Some(h) = &self.handle {
+            h.inner.open.set(open && enabled);
+        }
+        let handle_close = self.handle.clone();
         let st_close = state;
         Menu::new(SharedString::from(format!("{id}-menu")), &theme)
             .open(open && enabled)
@@ -247,7 +364,13 @@ impl RenderOnce for ContextMenu {
             .fill(self.fill)
             .density(self.density)
             .items(self.items)
-            .on_dismiss(move |_, cx| st_close.update(cx, |s, cx| s.close(cx)))
+            .on_dismiss(move |_, cx| {
+                if let Some(h) = &handle_close {
+                    h.inner.closed_at.set(Some(Instant::now()));
+                    h.inner.open.set(false);
+                }
+                st_close.update(cx, |s, cx| s.close(cx));
+            })
             .trigger(target)
     }
 }
@@ -463,5 +586,136 @@ mod tests {
         check_texts(&at, &frame.texts, true, &mut bad);
         audit_scene(&at, &frame, "menu-panel", &["menu-panel"], &mut bad);
         assert!(bad.is_empty(), "layout audit failed: {bad:#?}");
+    }
+
+    struct RowsHost {
+        handles: Rc<Vec<ContextMenuHandle>>,
+        log: Rc<RefCell<Vec<&'static str>>>,
+        virtualized: bool,
+    }
+
+    impl RowsHost {
+        fn row(&self, t: &Theme, ix: usize, log: &Rc<RefCell<Vec<&'static str>>>) -> AnyElement {
+            let log = log.clone();
+            let menu = ContextMenu::new(SharedString::from(format!("row-ctx-{ix}")), t)
+                .handle(&self.handles[ix])
+                .items([
+                    MenuItem::action("rename", "Renombrar").on_select({
+                        let log = log.clone();
+                        move |_, _| log.borrow_mut().push("rename")
+                    }),
+                    MenuItem::action("pin", "Fijar").checked(true),
+                    MenuItem::action("delete", "Eliminar")
+                        .danger(true)
+                        .on_select(move |_, _| log.borrow_mut().push("delete")),
+                ])
+                .target(
+                    div()
+                        .id(SharedString::from(format!("row-{ix}")))
+                        .debug_selector({
+                            let sel = format!("row-{ix}");
+                            move || sel
+                        })
+                        .w(px(200.0))
+                        .h(px(36.0))
+                        .child(format!("Fila {ix}")),
+                );
+            div().w_full().h(px(36.0)).child(menu).into_any_element()
+        }
+    }
+
+    impl Render for RowsHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            if self.virtualized {
+                let log = self.log.clone();
+                let rows = Rc::new(RowsHost {
+                    handles: self.handles.clone(),
+                    log: log.clone(),
+                    virtualized: false,
+                });
+                div()
+                    .size_full()
+                    .child(
+                        crate::VirtualList::new("ctx-vl", 100, 36.0, move |range, _, _| {
+                            range.map(|ix| rows.row(&Theme::dark(), ix, &log)).collect()
+                        })
+                        .theme(&t)
+                        .w(px(300.0))
+                        .h(px(200.0)),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .child(
+                        crate::ScrollArea::new("ctx-sa", &t)
+                            .w(px(300.0))
+                            .h(px(200.0))
+                            .children((0..20).map(|ix| self.row(&t, ix, &self.log))),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn rows_inside_a_scroll_area_open_with_right_click_and_the_button_handle(
+        cx: &mut TestAppContext,
+    ) {
+        let _r = reduced_motion_override(true);
+        let handles: Rc<Vec<ContextMenuHandle>> =
+            Rc::new((0..20).map(|_| ContextMenuHandle::new()).collect());
+        let handle = handles[1].clone();
+        let (view, vcx) = testing::open_window(cx, move |_, _| RowsHost {
+            handles,
+            log: Rc::default(),
+            virtualized: false,
+        });
+        vcx.run_until_parked();
+        // Right click on a row inside the scroll area.
+        let row = testing::bounds_of(vcx, "row-1").expect("row 1");
+        right_click(vcx, row.center());
+        assert!(testing::bounds_of(vcx, "row-ctx-1-menu-rename").is_some());
+        assert!(handle.is_open());
+        testing::click_id(vcx, "row-ctx-1-menu-rename");
+        assert_eq!(
+            view.read_with(vcx, |h, _| h.log.borrow().clone()),
+            ["rename"]
+        );
+        assert!(!handle.is_open());
+
+        // The "..." button path: same items, opened from a bounds, below the button.
+        let button = Bounds::new(point(px(150.0), px(60.0)), size(px(24.0), px(24.0)));
+        vcx.update(|w, _| handle.open_below(button, w));
+        render_frame(vcx);
+        assert!(handle.is_open());
+        let first = testing::bounds_of(vcx, "row-ctx-1-menu-delete").expect("menu of row 1");
+        assert!(
+            first.top() >= px(64.0) - px(1.0) && first.left() >= px(150.0) - px(1.0),
+            "opened under the button: {first:?}"
+        );
+        vcx.update(|w, _| handle.close(w));
+        render_frame(vcx);
+        assert!(!handle.is_open());
+    }
+
+    #[gpui::test]
+    fn rows_of_a_virtual_list_open_with_right_click(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(true);
+        let (view, vcx) = testing::open_window(cx, |_, _| RowsHost {
+            handles: Rc::new((0..100).map(|_| ContextMenuHandle::new()).collect()),
+            log: Rc::default(),
+            virtualized: true,
+        });
+        vcx.run_until_parked();
+        let row = testing::bounds_of(vcx, "row-2").expect("row 2");
+        right_click(vcx, row.center());
+        assert!(testing::bounds_of(vcx, "row-ctx-2-menu-delete").is_some());
+        testing::click_id(vcx, "row-ctx-2-menu-delete");
+        assert_eq!(
+            view.read_with(vcx, |h, _| h.log.borrow().clone()),
+            ["delete"]
+        );
     }
 }

@@ -659,7 +659,7 @@ impl RenderOnce for Slider {
 
         let el = div()
             .id(el_id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .w(px(width))
             .h(px(HEIGHT))
             .flex_none()
@@ -1103,7 +1103,7 @@ impl RenderOnce for RangeSlider {
         let el = div()
             .id(root_id)
             .debug_selector(move || root_sel)
-            .occlude()
+            .block_mouse_except_scroll()
             .w(px(width))
             .h(px(HEIGHT))
             .flex_none()

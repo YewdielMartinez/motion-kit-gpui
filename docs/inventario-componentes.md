@@ -439,3 +439,19 @@ Las cifras de §1 se han contado sobre las tablas de este documento con un scrip
 sin duplicados, y las 117 carpetas de `src/components` presentes). Se ha comprobado contra `registry.json` (`kind`: 117 `component`, 51 `recipe`, 1 `controls`, 1
 `effects`) y contra los directorios `src/components` (117 carpetas + `icon.tsx` + `icons.ts` = las 119
 entradas que mencionaba el encargo), `src/recipes` (46) y `src/gl` (5).
+
+## Adiciones desde Selachi (MK-1)
+
+Piezas que no vienen del motion-kit web: las pidió una app de escritorio que montaba versiones caseras.
+
+| Pieza | Para qué | API | Notas |
+|---|---|---|---|
+| `Badge` | Etiqueta estática (contadores, estados), sin foco ni ratón | `Badge::new(&theme, "47").tone(BadgeTone::Success).size(BadgeSize::Sm).dot(true).mono(true)` | `Chip` es interactivo de 32 px y `StatusPill` un disparador; esto no |
+| `SectionHeader` | Cabecera plegable compacta (28 px) de secciones de una barra lateral | `SectionHeader::new(id, &theme, "Proyectos").open(b).count(n).action(el).on_toggle(f)` | Solo la cabecera; las acciones salen al pasar el ratón |
+| `Scrollbar` | La barra de `ScrollArea` suelta, para cualquier caja con un `ScrollHandle` | `Scrollbar::new(id, &theme, handle)` | `VirtualList` la usa (`.scrollbar(bool)`) |
+| `ScrollArea` teclado | AvPág/RePág/Inicio/Fin/flechas con foco | `.keyboard(true)`, `.tab_stop(true)`, `.track_focus(&h)`, `scroll_by_key`, `key_scroll_target` | Anillo interior tras teclado |
+| `ReflowList` | `reflow` de alto nivel: añadir, quitar (con salida), reordenar; listas y pestañas | `ReflowList::new(id).horizontal().render(claves, closure)` / `.items(..)` | Antes `reflow` solo tenía entrada y movimiento |
+| `ContextMenuHandle` | Abrir el mismo `ContextMenu` desde un botón «⋯» | `ContextMenu::handle(&h)`; `h.toggle_below(bounds, window)` | Sin submenús todavía |
+| `CommandPalette` anclada | Popover bajo un botón en vez de modal centrado | `.anchor_to(bounds).placement(..).width(..).scrim(bool)` | Crece desde el botón |
+| `CommandPalette` externa | Filas ya filtradas, sin volver a filtrar | `.filtered_externally(true)`, `CommandItem::match_positions` | Orden del llamador |
+| Rueda en controles | `Button`, `GhostButton`, `ListRow`, `Chip`, `Pill`, `Tabs`... ya no se tragan la rueda | `block_mouse_except_scroll`; `Button::passthrough` / `GhostButton::passthrough` | Los overlays modales siguen ocluyendo todo |

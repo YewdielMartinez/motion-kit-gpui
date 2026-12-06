@@ -8,7 +8,7 @@ Ya cubiertos con otro nombre: `stepper` (StepIndicator), `quantity` (NumberStepp
 `command-search` (CommandPalette), `radio-group` (+RadioCards), `fade-content` (FadeIn),
 `resizable-panel`, `virtual-list`, `radial-chart` (RadialMeter), `heatmap-chart`.
 
-## Estado (2026-12-04)
+## Estado (2026-12-05)
 
 - **Primitivas 1–6 hechas**: `motion::FlowIn` (`flow_in.rs`), `motion::chips` (`chips.rs`), `segment_field.rs`, `dates.rs`,
   curvas GSAP exactas `elastic_out` / `back_out` / `ELASTIC_WEB` (`motion/gsap_curves.rs`), `motion::HoverIntent`
@@ -18,7 +18,11 @@ Ya cubiertos con otro nombre: `stepper` (StepIndicator), `quantity` (NumberStepp
   PasswordField, Attachments, con página en la galería. Sin probar a mano con ratón/teclado (solo tests de gpui).
 - Paridad revisada además: Progress (`bar`/`ring` en 0–100 como el web; `bar_ratio`/`ring_ratio` para 0–1), Chip,
   Disclosure/Accordion, StepIndicator/Steps (flowOut).
-- Siguiente: lote 10.
+- **Lote 10 hecho**: DataTable, DrilldownMenu, PageDots, NotificationStack, BranchNav, BadgeButton (componente aparte;
+  `IconButton::badge` se queda como extra), DateRangePicker, AgentDots, con página en la galería. Sin probar a mano.
+  Faltan en DataTable: vista en tarjetas (`reflow`), deslizar acciones, asa de arrastre, demo «Combinada» y el panel
+  `filter-builder` (hoy filtro «contiene» por columna). PageDots sin flechas RTL.
+- Siguiente: lote 11.
 
 ## Primitivas que hay que portar antes
 

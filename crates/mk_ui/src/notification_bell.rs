@@ -435,7 +435,7 @@ impl RenderOnce for NotificationBell {
 
         let button_el = div()
             .id(id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .when(squashing.is_some(), |d| d.size_full())
             .when(squashing.is_none(), |d| d.size(self.size))
             .flex_none()

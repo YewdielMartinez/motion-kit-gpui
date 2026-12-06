@@ -536,7 +536,7 @@ impl RenderOnce for ColorPicker {
 
         let mut trigger_el = div()
             .id(el_id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .h(px(TRIGGER_H))
             .flex_none()
             .px(px(8.0))

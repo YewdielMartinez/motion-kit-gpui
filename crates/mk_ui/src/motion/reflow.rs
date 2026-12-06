@@ -193,6 +193,11 @@ impl ReflowState {
         self.generation = 0;
     }
 
+    /// The last known layout bounds of `key`, relative to the container origin.
+    pub(super) fn last_bounds(&self, key: &SharedString) -> Option<Bounds<Pixels>> {
+        self.entries.get(key).and_then(|e| e.last_layout)
+    }
+
     /// Returns `true` when any item currently has an active move or enter flight.
     pub fn is_animating(&self) -> bool {
         !reduced_motion()

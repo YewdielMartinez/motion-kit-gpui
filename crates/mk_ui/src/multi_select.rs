@@ -873,7 +873,7 @@ impl Render for MultiSelect {
                     let id = clear_id.to_string();
                     move || id
                 })
-                .occlude()
+                .block_mouse_except_scroll()
                 .flex_none()
                 .size(px(28.0))
                 .flex()
@@ -902,7 +902,7 @@ impl Render for MultiSelect {
                     let id = chevron_id.to_string();
                     move || id
                 })
-                .occlude()
+                .block_mouse_except_scroll()
                 .flex_none()
                 .size(px(28.0))
                 .flex()

@@ -217,6 +217,29 @@ pub enum FieldSize {
     Lg,
 }
 
+/// Snapshot of a field handed to [`TextField::on_key_intercept`] before the field handles a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldKeyState {
+    /// The text at the time of the key. It is a copy, so the hook may edit the field.
+    pub text: String,
+    /// The selection in bytes, normalized (`start <= end`, empty = caret).
+    pub selection: Range<usize>,
+    /// Byte offset of the caret.
+    pub caret: usize,
+    /// `true` for the multi-line area.
+    pub multiline: bool,
+}
+
+impl FieldKeyState {
+    /// The selected text (empty for a caret).
+    pub fn selected_text(&self) -> &str {
+        &self.text[self.selection.clone()]
+    }
+}
+
+/// A host key hook: receives the keystroke and a snapshot of the field; `true` consumes the key.
+type KeyIntercept = dyn Fn(&gpui::KeystrokeEvent, &FieldKeyState, &mut Window, &mut App) -> bool;
+
 /// A single reversible edit stored in [`TextField`]'s undo history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextChange {
@@ -282,6 +305,8 @@ pub struct TextField {
     scroll: Rc<Cell<Pixels>>,
     last_bounds: Option<Bounds<Pixels>>,
     selecting: bool,
+    key_intercept: Option<Rc<KeyIntercept>>,
+    _key_sub: Option<Subscription>,
     _blur: Option<Subscription>,
 }
 
@@ -330,6 +355,8 @@ impl TextField {
             scroll: Rc::new(Cell::new(px(0.0))),
             last_bounds: None,
             selecting: false,
+            key_intercept: None,
+            _key_sub: None,
             _blur: None,
         }
     }
@@ -422,6 +449,18 @@ impl TextField {
     /// chat composer, a palette input inside its own bar).
     pub fn bare(mut self) -> Self {
         self.chrome = false;
+        self
+    }
+
+    /// A host key hook called for every key press **before** the field handles it, while the field
+    /// is focused and no IME composition is active. Return `true` to consume the key: neither the
+    /// field actions nor text input see it. [`FieldKeyState`] carries a snapshot of the text,
+    /// selection and caret, so the hook can edit the field through its entity.
+    pub fn on_key_intercept(
+        mut self,
+        f: impl Fn(&gpui::KeystrokeEvent, &FieldKeyState, &mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.key_intercept = Some(Rc::new(f));
         self
     }
 
@@ -595,6 +634,36 @@ impl TextField {
         cx.notify();
     }
 
+    /// Selects `range` from outside (byte offsets, clamped to the text and to UTF-8 char
+    /// boundaries). An empty range is a caret. A range whose start is greater than its end is
+    /// stored as a reversed selection (the caret lands on the smaller offset, `range.end`).
+    /// The text and the undo/redo stacks are untouched.
+    pub fn set_selection(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let start = self.clamp_boundary(range.start);
+        let end = self.clamp_boundary(range.end);
+        if start <= end {
+            self.buf.sel = start..end;
+            self.buf.reversed = false;
+        } else {
+            self.buf.sel = end..start;
+            self.buf.reversed = true;
+        }
+        self.history.break_group();
+        self.last_edit = None;
+        cx.notify();
+    }
+
+    /// Moves the caret to `offset` from outside (clamped to a UTF-8 char boundary), collapsing the
+    /// selection. The text and the undo/redo stacks are untouched.
+    pub fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = self.clamp_boundary(offset);
+        self.buf.sel = offset..offset;
+        self.buf.reversed = false;
+        self.history.break_group();
+        self.last_edit = None;
+        cx.notify();
+    }
+
     pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.placeholder = text.into();
         cx.notify();
@@ -693,6 +762,53 @@ impl TextField {
     }
 
     // ----- editing -------------------------------------------------------------------------
+
+    /// Floor `offset` to the text length and to a UTF-8 char boundary.
+    fn clamp_boundary(&self, offset: usize) -> usize {
+        let text = &self.buf.text;
+        let mut offset = offset.min(text.len());
+        while offset > 0 && !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    }
+
+    /// Registers the host key hook once (needs the app, so it happens on the first frame).
+    fn install_key_intercept(&mut self, cx: &mut Context<Self>) {
+        if self._key_sub.is_some() {
+            return;
+        }
+        let Some(handler) = self.key_intercept.clone() else {
+            return;
+        };
+        let field = cx.entity().downgrade();
+        self._key_sub = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(field) = field.upgrade() else {
+                return;
+            };
+            let snapshot = field.read_with(cx, |field, _| {
+                if field.disabled
+                    || field.read_only
+                    || field.buf.marked.is_some()
+                    || !field.focus.is_focused(window)
+                {
+                    return None;
+                }
+                Some(FieldKeyState {
+                    text: field.buf.text.clone(),
+                    selection: field.buf.sel.clone(),
+                    caret: field.buf.cursor(),
+                    multiline: field.multiline,
+                })
+            });
+            let Some(state) = snapshot else {
+                return;
+            };
+            if handler(event, &state, window, cx) {
+                cx.stop_propagation();
+            }
+        }));
+    }
 
     fn mapped(&self) -> bool {
         self.password && !self.buf.text.is_empty()
@@ -1272,6 +1388,7 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ensure_init(cx);
         self.painted = true;
+        self.install_key_intercept(cx);
         if self._blur.is_none() {
             // Needs the window, which the constructor does not have: subscribe on the first frame.
             self._blur = Some(cx.on_blur(&self.focus, window, |_, _, cx| {

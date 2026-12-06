@@ -1,7 +1,7 @@
 //! Behavioural tests of the text field through a real (test) window: typing goes through the
 //! input handler exactly like the keyboard layout / IME would, keys through the keymap.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -629,6 +629,99 @@ fn disabled_field_skips_tab_and_ignores_input_paste_cut_mouse(cx: &mut TestAppCo
     mid.update(vcx, |f, cx| f.set_disabled(false, cx));
     mid.update(vcx, |f, cx| f.insert("!", cx));
     assert_eq!(text(mid, vcx), "keep!");
+}
+
+#[gpui::test]
+#[allow(clippy::reversed_empty_ranges)]
+fn programmatic_selection_and_caret_clamp_to_boundaries(cx: &mut TestAppContext) {
+    let (f, vcx, ev) = single(cx);
+    type_text(vcx, "ñandú");
+    assert_eq!(text(&f, vcx), "ñandú");
+
+    f.update(vcx, |f, cx| f.set_selection(0..2, cx));
+    assert_eq!(f.read_with(vcx, |f, _| f.selection()), 0..2);
+    assert_eq!(f.read_with(vcx, |f, _| f.caret()), 2);
+
+    // A backwards range is a reversed selection: the caret lands on the smaller offset.
+    f.update(vcx, |f, cx| f.set_selection(7..2, cx));
+    assert_eq!(f.read_with(vcx, |f, _| f.selection()), 2..7);
+    assert_eq!(f.read_with(vcx, |f, _| f.caret()), 2);
+
+    // Offsets inside a multi-byte char are floored; out-of-range clamps to the text length.
+    f.update(vcx, |f, cx| f.set_selection(1..999, cx));
+    assert_eq!(f.read_with(vcx, |f, _| f.selection()), 0..7);
+    f.update(vcx, |f, cx| f.set_caret(1, cx));
+    assert_eq!(f.read_with(vcx, |f, _| f.caret()), 0);
+    f.update(vcx, |f, cx| f.set_caret(999, cx));
+    assert_eq!(f.read_with(vcx, |f, _| f.caret()), 7);
+
+    // Programmatic selection does not emit `Changed`...
+    ev.borrow_mut().clear();
+    f.update(vcx, |f, cx| f.set_selection(2..3, cx));
+    assert!(ev.borrow().is_empty());
+    // ...and typing replaces the selection.
+    type_text(vcx, "X");
+    assert_eq!(text(&f, vcx), "ñXndú");
+    assert!(ev.borrow().contains(&TextFieldEvent::Changed));
+}
+
+#[gpui::test]
+fn key_intercept_runs_first_and_can_consume(cx: &mut TestAppContext) {
+    let calls: Rc<RefCell<Vec<String>>> = Rc::default();
+    let sink = calls.clone();
+    let (mut fields, vcx, _) = host(
+        cx,
+        vec![Box::new(move |cx| {
+            TextField::area(Theme::dark(), cx)
+                .enter_mode(EnterMode::Newline)
+                .on_key_intercept(move |event, state, _, _| {
+                    sink.borrow_mut().push(event.keystroke.key.clone());
+                    // Consume Enter only while the caret is at the start.
+                    event.keystroke.key == "enter" && state.caret == 0
+                })
+        })],
+    );
+    let f = fields.remove(0);
+    type_text(vcx, "hola");
+    press(vcx, "enter");
+    assert_eq!(
+        text(&f, vcx),
+        "hola\n",
+        "not consumed: the area adds a line"
+    );
+    press(vcx, "tab");
+    assert!(
+        calls.borrow().iter().any(|k| k == "tab"),
+        "Tab also reaches the hook"
+    );
+    f.update(vcx, |f, cx| f.set_caret(0, cx));
+    press(vcx, "enter");
+    assert_eq!(text(&f, vcx), "hola\n", "consumed: Enter did nothing");
+    assert!(calls.borrow().iter().any(|k| k == "enter"));
+}
+
+#[gpui::test]
+fn key_intercept_is_skipped_during_ime_composition(cx: &mut TestAppContext) {
+    let calls = Rc::new(Cell::new(0));
+    let sink = calls.clone();
+    let (mut fields, vcx, _) = host(
+        cx,
+        vec![Box::new(move |cx| {
+            TextField::new(Theme::dark(), cx).on_key_intercept(move |_, _, _, _| {
+                sink.set(sink.get() + 1);
+                false
+            })
+        })],
+    );
+    let f = fields.remove(0);
+    type_text(vcx, "ab");
+    f.update_in(vcx, |f, window, cx| {
+        f.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx)
+    });
+    assert!(f.read_with(vcx, |f, _| f.is_composing()));
+    calls.set(0);
+    press(vcx, "enter");
+    assert_eq!(calls.get(), 0, "no interception while composing");
 }
 
 struct FieldLayoutHost {

@@ -80,6 +80,20 @@ pub fn click_at(cx: &mut VisualTestContext, position: Point<Pixels>) {
     cx.simulate_click(position, Modifiers::none());
 }
 
+/// Moves the pointer to `position` and turns the wheel by `delta_y` pixels (negative scrolls the
+/// content down, like a real wheel). The pointer move comes first so hover state is current.
+pub fn wheel_at(cx: &mut VisualTestContext, position: Point<Pixels>, delta_y: f32) {
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(delta_y))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+}
+
 /// Bounds of the mk_ui control with element id `id` in the last frame.
 pub fn bounds_of(cx: &mut VisualTestContext, id: &str) -> Option<Bounds<Pixels>> {
     // gpui wants a `'static` selector; leaking a few bytes per call is fine in a test.

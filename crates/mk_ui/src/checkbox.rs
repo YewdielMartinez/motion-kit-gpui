@@ -261,7 +261,7 @@ impl RenderOnce for Checkbox {
 
         let mut el = div()
             .id(id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .flex()
             .flex_row()
             .items_center()
@@ -456,7 +456,7 @@ impl RenderOnce for RadioGroup {
                 let (on_prev, on_next) = (on_change.clone(), on_change.clone());
                 let el = div()
                     .id(row_id.clone())
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .when(squashing.is_some(), |d| d.size_full())
                     .flex()
                     .flex_row()
@@ -818,7 +818,7 @@ impl RenderOnce for RadioCards {
                 let el = div()
                     .id(card_id.clone())
                     .relative()
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .when(horizontal, |d| d.flex_grow().flex_shrink())
                     .when(!horizontal, |d| d.w_full())
                     .rounded(px(Radius::MD))

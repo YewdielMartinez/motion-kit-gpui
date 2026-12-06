@@ -346,7 +346,7 @@ impl RenderOnce for Disclosure {
         // padding, so the gap between summary and body is only the body's `padding-top: 12px`.
         let mut header = div()
             .id(id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .w_full()
             .flex()
             .flex_row()

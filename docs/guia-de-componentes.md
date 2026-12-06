@@ -138,3 +138,101 @@ que **no** verificaste.
 - [ ] Capturas en los tres temas revisadas
 - [ ] fmt, clippy y tests en verde
 - [ ] Sin commit: cambios sin commitear y mensaje de commit propuesto en el informe
+
+## 9. Cómo usar en una app (recetas)
+
+Recetas para las piezas que una app como Selachi combina entre sí. Todas están viva en la galería
+(páginas `scroll-area`, `context-menu`, `command-palette`, `badge`, `reflow-list`).
+
+### 9.1 `ScrollArea` en columnas flex
+
+```rust
+div().size_full().flex().flex_col().gap(px(8.0))
+    .child(div().flex_none().child(cabecera))            // alto propio
+    .child(
+        ScrollArea::new("lista", &theme)
+            .flex_1().min_h_0().w_full()                  // el resto de la columna
+            .flex().flex_col().gap(px(4.0)).p(px(4.0))    // layout y relleno van al viewport
+            .keyboard(true)                               // AvPág/RePág/Inicio/Fin/flechas con foco
+            .children(filas),
+    )
+```
+
+- Un hijo `flex_1` de una columna necesita `min_h_0()` (si no, no puede encogerse por debajo de su
+  contenido). El relleno y el `flex`/`gap` del `ScrollArea` pasan al viewport interior.
+- Si el hermano ocupa todo el alto, el área se queda en su relleno (nunca por debajo): desde 0.1 el
+  recuadro exterior mide al menos eso, así que el viewport sigue dentro de su caja y recibe la rueda.
+- La rueda atraviesa `Button`, `GhostButton`, `ListRow`, `Chip`, `Pill`... (bloquean hover y clic de lo
+  que hay detrás, no la rueda). `passthrough(true)` además deja pasar el hover (acciones dentro de una
+  fila que se resalta al pasar el ratón).
+- Teclado: `.keyboard(true)` (clic en un hueco o `.tab_stop(true)`); o `.track_focus(&handle)` con el
+  `FocusHandle` de tu panel; o `scroll_by_key(&handle, key, modifiers, axis)` desde tu propio
+  `on_key_down`. Por defecto está apagado: un área de la barra lateral no debe robar el foco a la terminal.
+- Listas virtualizadas: `VirtualList` ya pinta la misma barra (`.scrollbar(false)` la quita); para otra
+  caja con un `ScrollHandle` usa `Scrollbar::new(id, &theme, handle)` dentro de un contenedor `relative`.
+
+### 9.2 `ContextMenu`: clic derecho y botón «⋯» con el mismo menú
+
+```rust
+// estado de la vista: un handle por fila
+let handle = ContextMenuHandle::new();
+
+ContextMenu::new(("fila", ix), &theme)
+    .handle(&handle)
+    .items([
+        MenuItem::action("renombrar", "Renombrar").icon(Icon::Edit),
+        MenuItem::action("fijar", "Fijar").checked(fijado),   // casilla
+        MenuItem::action("borrar", "Eliminar").danger(true).disabled(!puede),
+    ])
+    .target(fila)                                              // clic derecho sobre toda la fila
+
+IconButton::new(("mas", ix), &theme, Icon::Dots)
+    .passthrough(true)
+    .on_click(move |_, window, _| handle.toggle_below(bounds_del_boton, window))
+```
+
+`bounds_del_boton` se mide con un `canvas` (ver la página `context-menu` de la galería). Funciona sobre
+filas dentro de `ScrollArea` y de `VirtualList` (el clic derecho se detecta por los límites del
+destino, no por hit-test). Un clic en el botón con el menú abierto lo cierra sin reabrirlo.
+**Aún no hay submenús.**
+
+### 9.3 `reflow` en listas y pestañas
+
+```rust
+// lista vertical: añadir / quitar / reordenar con salida animada
+let datos = Rc::new(self.hilos.clone());   // el closure es dueño de lo que muestra el fantasma
+ReflowList::new("hilos").gap(px(2.0)).render(
+    self.hilos.iter().map(|h| h.id.clone()),
+    move |ix, _clave, _, _| FilaHilo::new(&datos[ix]).into_any_element(),
+)
+
+// tira de pestañas horizontal
+ReflowList::new("pestanas").horizontal().flex_none_items().render(claves, pestana)
+```
+
+- Los que se quedan se deslizan (620 ms), los nuevos crecen, los que se van se desvanecen en su sitio
+  (250 ms, fantasma fuera del flujo). La salida necesita `.render(..)`; con `.items(..)` (elementos ya
+  construidos) los quitados desaparecen y el resto cierra el hueco.
+- Las claves deben ser únicas y estables. Cero frames en reposo y con movimiento reducido.
+- Dentro de un `ScrollArea` funciona: las posiciones se miden relativas a la lista, así que desplazarse
+  no cuenta como movimiento. **No** para `VirtualList` (sus filas existen solo mientras se ven: al
+  desplazarse parecerían nuevas); ahí usa `VirtualList::enter_from` para filas añadidas al final.
+
+### 9.4 `CommandPalette` anclada y con filtrado externo
+
+```rust
+CommandPalette::new("paneles", &theme)
+    .open(abierta)
+    .anchor_to(bounds_del_boton)        // popover bajo el botón; se voltea y se recorta
+    .placement(Placement::BottomEnd)    // borde derecho alineado
+    .width(px(360.0))
+    .filtered_externally(true)          // muestra tus filas tal cual, en tu orden
+    .items(filas.iter().map(|f| CommandItem::new(f.id, f.titulo).match_positions(f.coincidencias)))
+```
+
+### 9.5 Etiquetas y secciones
+
+`Badge::new(&theme, "47 archivos").tone(BadgeTone::Warning)` es una etiqueta estática (sin foco ni
+ratón, cero frames). `SectionHeader::new(id, &theme, "Proyectos").open(abierto).count(n).action(boton)
+.on_toggle(..)` es la cabecera plegable de 28 px de una sección de la barra lateral; el cuerpo lo pintas tú
+mientras `open` sea true (pliégalo con `collapse` o `ReflowList` si quieres animarlo).

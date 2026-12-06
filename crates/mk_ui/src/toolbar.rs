@@ -743,7 +743,7 @@ impl RenderOnce for Toolbar {
                 let mut el = div()
                     .id(eid.clone())
                     .relative()
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .h(px(item_h))
                     .when(icon_only, |d| d.w(px(item_h)))
                     .when(!icon_only, |d| d.px(px(pad_x)))

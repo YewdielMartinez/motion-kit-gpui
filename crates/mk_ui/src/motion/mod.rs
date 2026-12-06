@@ -147,6 +147,7 @@ mod loop_phase;
 mod morph;
 mod press;
 mod reflow;
+mod reflow_list;
 mod ring;
 mod rolling_text;
 mod row_enter;
@@ -181,6 +182,7 @@ pub use reflow::{
     REFLOW_DURATION, REFLOW_EASE, REFLOW_ENTER_FACTOR, REFLOW_ENTER_SCALE, ReflowContainer,
     ReflowEnter, ReflowItem, ReflowState, reflow_container, reflow_item,
 };
+pub use reflow_list::{REFLOW_EXIT_DURATION, ReflowList, reflow_exit_opacity};
 pub use ring::{RING_PULSE_DURATION, RING_PULSE_WIDTH, ring_pulse, ring_pulse_width_at};
 pub use rolling_text::{
     NumberFormat, RollAlign, RollCell, RollDirection, RollFrame, RollingText, TweenNumber,

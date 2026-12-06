@@ -59,6 +59,7 @@ use crate::overlay::esc_watch::{EscFn, watch_escape};
 use crate::overlay::focus_restore::restore_focus_if_inside;
 use crate::overlay::morph_surface::{content_origin, morph_radii};
 use crate::overlay::shadow;
+use crate::popover::Placement;
 use crate::scroll_area::ScrollArea;
 use crate::text_field::{TextField, TextFieldEvent, act as tf_act};
 
@@ -349,6 +350,9 @@ pub struct CommandItem {
     pub keywords: Option<SharedString>,
     pub disabled: bool,
     pub on_select: Option<CommandSelectFn>,
+    /// Byte offsets of the label characters to mark (used by [`CommandPalette::filtered_externally`],
+    /// where the palette does not match by itself).
+    pub match_positions: Vec<usize>,
 }
 
 impl fmt::Debug for CommandItem {
@@ -380,6 +384,7 @@ impl CommandItem {
             keywords: None,
             disabled: false,
             on_select: None,
+            match_positions: Vec::new(),
         }
     }
 
@@ -416,6 +421,14 @@ impl CommandItem {
     /// Disables selection and dims the row to [`DISABLED_OPACITY`].
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Byte offset of each label character to mark, for lists the caller filtered itself
+    /// ([`CommandPalette::filtered_externally`]); ignored while the palette filters by itself.
+    /// Offsets that are not on a character boundary are skipped.
+    pub fn match_positions(mut self, positions: impl IntoIterator<Item = usize>) -> Self {
+        self.match_positions = positions.into_iter().collect();
         self
     }
 
@@ -485,9 +498,22 @@ struct ScoredItem {
     order: usize,
 }
 
-fn build_display_entries(items: Vec<CommandItem>, query: &str) -> Vec<DisplayEntry> {
+fn build_display_entries(items: Vec<CommandItem>, query: &str, filter: bool) -> Vec<DisplayEntry> {
     let trimmed = query.trim();
-    let mut scored: Vec<ScoredItem> = if trimmed.is_empty() {
+    let mut scored: Vec<ScoredItem> = if !filter {
+        // Already filtered and ordered by the caller: keep every row and its order, and mark
+        // the positions the caller gave.
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(order, item)| ScoredItem {
+                positions: item.match_positions.clone(),
+                item,
+                score: 0,
+                order,
+            })
+            .collect()
+    } else if trimmed.is_empty() {
         items
             .into_iter()
             .enumerate()
@@ -718,6 +744,11 @@ pub struct CommandPalette {
     origin_color: Option<Rgba>,
     origin_radius: Option<f32>,
     on_dismiss: Option<CommandDismissFn>,
+    external_filter: bool,
+    anchor: Option<Bounds<Pixels>>,
+    placement: Placement,
+    width: Option<Pixels>,
+    scrim: Option<bool>,
 }
 
 impl CommandPalette {
@@ -738,6 +769,11 @@ impl CommandPalette {
             origin_color: None,
             origin_radius: None,
             on_dismiss: None,
+            external_filter: false,
+            anchor: None,
+            placement: Placement::BottomStart,
+            width: None,
+            scrim: None,
         }
     }
 
@@ -757,6 +793,55 @@ impl CommandPalette {
     /// The opener's corner radius (default: a pill of its height).
     pub fn origin_radius(mut self, radius: Option<f32>) -> Self {
         self.origin_radius = radius;
+        self
+    }
+
+    /// Anchors the palette to a control (a popover instead of the centred modal): the panel opens
+    /// below it, left edges aligned (see [`placement`](Self::placement)), flips above when there is
+    /// no room, stays inside the window and caps its height to the room it has. `bounds` is the
+    /// control's rectangle in window coordinates; the panel also grows out of it unless
+    /// [`origin`](Self::origin) says otherwise. The backdrop is then invisible (a click outside
+    /// still dismisses it; see [`scrim`](Self::scrim)).
+    ///
+    /// ```ignore
+    /// CommandPalette::new("panels", &theme)
+    ///     .open(self.picker_open)
+    ///     .anchor_to(self.picker_button_bounds)   // measured with `canvas` / `MeasuredWidth`
+    ///     .placement(Placement::BottomEnd)
+    ///     .width(px(360.0))
+    /// ```
+    pub fn anchor_to(mut self, bounds: Bounds<Pixels>) -> Self {
+        self.anchor = Some(bounds);
+        self
+    }
+
+    /// Which side of the anchor and which edge to align (default [`Placement::BottomStart`]);
+    /// only with [`anchor_to`](Self::anchor_to).
+    pub fn placement(mut self, placement: Placement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    /// Panel width (default `512 px`, capped to the window).
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = Some(width.max(px(160.0)));
+        self
+    }
+
+    /// Whether the backdrop is tinted: `true` by default for the centred modal, `false` when
+    /// [`anchor_to`](Self::anchor_to) is set. Either way a click on it dismisses the palette.
+    pub fn scrim(mut self, tinted: bool) -> Self {
+        self.scrim = Some(tinted);
+        self
+    }
+
+    /// The caller filters and orders the rows (a search of its own, a remote index): the palette
+    /// shows every item it is given, in that order, without matching again. Rows still group by
+    /// [`CommandItem::group`] (first-seen order) and may mark their match with
+    /// [`CommandItem::match_positions`]. Rows that change under the same query keep the active
+    /// one by id.
+    pub fn filtered_externally(mut self, external: bool) -> Self {
+        self.external_filter = external;
         self
     }
 
@@ -897,7 +982,8 @@ impl RenderOnce for CommandPalette {
             (None, None) => SharedString::default(),
         };
 
-        let entries: Rc<[DisplayEntry]> = build_display_entries(self.items, &query).into();
+        let entries: Rc<[DisplayEntry]> =
+            build_display_entries(self.items, &query, !self.external_filter).into();
         let input_focus = self.input.as_ref().map(|tf| tf.read(cx).focus_handle(cx));
 
         // Subscribe to embedded TextField edits so typing immediately re-filters the list.
@@ -1146,12 +1232,27 @@ impl RenderOnce for CommandPalette {
             })
         };
 
-        // Geometry: centred, 12 % of the window from the top (`margin: 12vh auto auto`).
-        let panel_w = PANEL_MAX_WIDTH.min((vp_w - VIEWPORT_MARGIN).max(0.0));
+        // Geometry: centred, 12 % of the window from the top (`margin: 12vh auto auto`), or next
+        // to the control it is anchored to.
+        let panel_w = f32::from(self.width.unwrap_or(px(PANEL_MAX_WIDTH)))
+            .min((vp_w - VIEWPORT_MARGIN).max(0.0));
+        let anchor_room = self.anchor.map(|a| {
+            anchored_room(
+                a,
+                self.placement,
+                vp_w,
+                vp_h,
+                panel_w,
+                f32::from(self.max_height),
+            )
+        });
         let top_y = (vp_h * 0.12).round();
-        let max_panel_h = f32::from(self.max_height)
-            .min((vp_h - VIEWPORT_V_MARGIN).max(0.0))
-            .min((vp_h - top_y - 8.0).max(0.0));
+        let max_panel_h = match anchor_room {
+            Some(room) => room.max_height,
+            None => f32::from(self.max_height)
+                .min((vp_h - VIEWPORT_V_MARGIN).max(0.0))
+                .min((vp_h - top_y - 8.0).max(0.0)),
+        };
         let field_h = FIELD_HEIGHT + FIELD_MARGIN * 2.0;
         let max_list_h = (max_panel_h - field_h - FOOTER_HEIGHT).max(72.0);
 
@@ -1525,10 +1626,15 @@ impl RenderOnce for CommandPalette {
             .child(div().child("Seleccionar"));
 
         let panel_h = field_h + list_h + FOOTER_HEIGHT;
-        let left_x = ((vp_w - panel_w) * 0.5).max(0.0).round();
+        let (left_x, top_y) = match anchor_room {
+            Some(room) => room.origin(panel_w, panel_h),
+            None => (((vp_w - panel_w) * 0.5).max(0.0).round(), top_y),
+        };
         let final_bounds =
             Bounds::new(point(px(left_x), px(top_y)), size(px(panel_w), px(panel_h)));
-        let frame = morph.surface_tick(window, self.origin, final_bounds);
+        // Anchored, the panel grows out of its control by default.
+        let morph_origin = self.origin.or(self.anchor);
+        let frame = morph.surface_tick(window, morph_origin, final_bounds);
         let (rect, progress, face_opacity, surface_opacity, content_opacity) = match frame {
             Some(f) => (
                 f.rect,
@@ -1544,13 +1650,13 @@ impl RenderOnce for CommandPalette {
             size(rect.size.width.round(), rect.size.height.round()),
         );
         let radii = morph_radii(
-            self.origin,
+            morph_origin,
             self.origin_radius,
             PANEL_RADIUS,
             progress,
             rect.size,
         );
-        let inner_origin = content_origin(self.origin, final_bounds, rect, progress);
+        let inner_origin = content_origin(morph_origin, final_bounds, rect, progress);
         let surface_bg = Rgba {
             a: look.bg.a * surface_opacity,
             ..look.bg
@@ -1725,7 +1831,8 @@ impl RenderOnce for CommandPalette {
         let marked_panel = layout_probe::mark(shape, BoxKind::Region, base_id.to_string(), false);
 
         // `::backdrop`: the scrim at 28 %.
-        let scrim_alpha = 0.28 * backdrop.tick(window).clamp(0.0, 1.0);
+        let tinted = self.scrim.unwrap_or(self.anchor.is_none());
+        let scrim_alpha = if tinted { 0.28 } else { 0.0 } * backdrop.tick(window).clamp(0.0, 1.0);
         let backdrop_id = ElementId::NamedChild(Box::new(base_id), "backdrop".into());
         let backdrop_sel = backdrop_id.to_string();
         let backdrop_el = div()
@@ -1762,6 +1869,83 @@ impl RenderOnce for CommandPalette {
         )
         .with_priority(10)
         .into_any_element()
+    }
+}
+
+/// Gap between an anchored palette and its control, px.
+const ANCHOR_GAP: f32 = 6.0;
+/// Clearance kept to the window edges, px.
+const ANCHOR_MARGIN: f32 = 8.0;
+/// The shortest anchored panel worth opening on a side (field + 2 rows + footer).
+const ANCHOR_MIN_HEIGHT: f32 = 220.0;
+
+/// Where an anchored palette sits: which side of its control, the room there, and the alignment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AnchorRoom {
+    anchor: Bounds<Pixels>,
+    below: bool,
+    align_end: bool,
+    vp_w: f32,
+    vp_h: f32,
+    /// Tallest the panel can be on the chosen side.
+    max_height: f32,
+}
+
+impl AnchorRoom {
+    /// Top-left of a `w` x `h` panel: next to the anchor, edges aligned, inside the window.
+    fn origin(self, w: f32, h: f32) -> (f32, f32) {
+        let a = self.anchor;
+        let x = if self.align_end {
+            f32::from(a.right()) - w
+        } else {
+            f32::from(a.left())
+        };
+        let x = x.clamp(
+            ANCHOR_MARGIN,
+            (self.vp_w - w - ANCHOR_MARGIN).max(ANCHOR_MARGIN),
+        );
+        let y = if self.below {
+            f32::from(a.bottom()) + ANCHOR_GAP
+        } else {
+            f32::from(a.top()) - ANCHOR_GAP - h
+        };
+        let y = y.clamp(
+            ANCHOR_MARGIN,
+            (self.vp_h - h - ANCHOR_MARGIN).max(ANCHOR_MARGIN),
+        );
+        (x.round(), y.round())
+    }
+}
+
+/// Picks the side of `anchor` the palette opens on: the preferred one if its room fits a useful
+/// panel (`wanted` px or at least 220), else the roomier one, and the height that side allows.
+fn anchored_room(
+    anchor: Bounds<Pixels>,
+    placement: Placement,
+    vp_w: f32,
+    vp_h: f32,
+    _panel_w: f32,
+    wanted: f32,
+) -> AnchorRoom {
+    let below_room = (vp_h - f32::from(anchor.bottom()) - ANCHOR_GAP - ANCHOR_MARGIN).max(0.0);
+    let above_room = (f32::from(anchor.top()) - ANCHOR_GAP - ANCHOR_MARGIN).max(0.0);
+    let prefers_below = matches!(placement, Placement::BottomStart | Placement::BottomEnd);
+    let (pref, other) = if prefers_below {
+        (below_room, above_room)
+    } else {
+        (above_room, below_room)
+    };
+    let need = wanted.min(ANCHOR_MIN_HEIGHT);
+    let use_pref = pref >= need || pref >= other;
+    let below = prefers_below == use_pref;
+    let room = if use_pref { pref } else { other };
+    AnchorRoom {
+        anchor,
+        below,
+        align_end: matches!(placement, Placement::BottomEnd | Placement::TopEnd),
+        vp_w,
+        vp_h,
+        max_height: wanted.min(room),
     }
 }
 
@@ -2279,5 +2463,208 @@ mod tests {
             f32::from(panel.origin.x)
         );
         assert_idle(vcx);
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn anchored_room_prefers_its_side_flips_when_cramped_and_stays_inside() {
+        // Plenty of room below a button at the top left.
+        let r = anchored_room(
+            rect(20.0, 20.0, 80.0, 28.0),
+            Placement::BottomStart,
+            1000.0,
+            800.0,
+            400.0,
+            448.0,
+        );
+        assert!(r.below && !r.align_end);
+        assert_eq!(r.max_height, 448.0);
+        let (x, y) = r.origin(400.0, 300.0);
+        assert_eq!(
+            (x, y),
+            (20.0, 54.0),
+            "left edges aligned, 6 px under the button"
+        );
+
+        // A button near the bottom: flips above and caps the height to the room there.
+        let r = anchored_room(
+            rect(20.0, 760.0, 80.0, 28.0),
+            Placement::BottomStart,
+            1000.0,
+            800.0,
+            400.0,
+            448.0,
+        );
+        assert!(!r.below);
+        assert!((r.max_height - 448.0).abs() < 0.01);
+        let (_, y) = r.origin(400.0, 300.0);
+        assert_eq!(y, 454.0, "panel bottom sits 6 px over the button");
+
+        // Little room on both sides: the roomier one wins and the height shrinks to it.
+        let r = anchored_room(
+            rect(20.0, 150.0, 80.0, 28.0),
+            Placement::BottomStart,
+            1000.0,
+            330.0,
+            400.0,
+            448.0,
+        );
+        assert!(r.below, "152 below vs 136 above");
+        assert!((r.max_height - 138.0).abs() < 0.01, "{}", r.max_height);
+
+        // End alignment and clamping to the window's right edge.
+        let r = anchored_room(
+            rect(950.0, 20.0, 40.0, 28.0),
+            Placement::BottomEnd,
+            1000.0,
+            800.0,
+            400.0,
+            448.0,
+        );
+        assert!(r.align_end);
+        let (x, _) = r.origin(400.0, 300.0);
+        assert_eq!(x, 590.0, "right edges aligned");
+        let r = anchored_room(
+            rect(950.0, 20.0, 40.0, 28.0),
+            Placement::BottomStart,
+            1000.0,
+            800.0,
+            400.0,
+            448.0,
+        );
+        let (x, _) = r.origin(400.0, 300.0);
+        assert_eq!(x, 592.0, "clamped 8 px from the window edge");
+
+        // A preferred top placement opens above when it can.
+        let r = anchored_room(
+            rect(20.0, 600.0, 80.0, 28.0),
+            Placement::TopStart,
+            1000.0,
+            800.0,
+            400.0,
+            448.0,
+        );
+        assert!(!r.below);
+    }
+
+    #[test]
+    fn external_filter_keeps_every_row_in_order_and_marks_given_positions() {
+        let items = vec![
+            CommandItem::new("b", "Zeta").match_positions([0]),
+            CommandItem::new("a", "Alfa"),
+            CommandItem::new("c", "Zebra").group("G"),
+        ];
+        // A query that matches nothing by itself: the palette must not drop rows.
+        let own = build_display_entries(items.clone(), "qqq", true);
+        assert!(own.is_empty(), "own filtering drops what does not match");
+        let ext = build_display_entries(items, "qqq", false);
+        let ids: Vec<String> = ext
+            .iter()
+            .map(|e| match e {
+                DisplayEntry::Item { item, .. } => item.id.to_string(),
+                DisplayEntry::Header(t) => format!("#{t}"),
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            ["b", "a", "#G", "c"],
+            "caller's order, ungrouped first"
+        );
+        match &ext[0] {
+            DisplayEntry::Item { positions, .. } => assert_eq!(positions, &vec![0]),
+            DisplayEntry::Header(_) => unreachable!(),
+        }
+    }
+
+    struct ModeHarness {
+        anchored: bool,
+        external: bool,
+        selected: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for ModeHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            let sel = self.selected.clone();
+            let mut palette = CommandPalette::new("cmd-mode", &t)
+                .open(true)
+                .query("zzz")
+                .width(px(360.0))
+                .items([
+                    CommandItem::new("one", "Uno").on_select({
+                        let s = sel.clone();
+                        move |_, _| s.borrow_mut().push("one")
+                    }),
+                    CommandItem::new("two", "Dos")
+                        .on_select(move |_, _| sel.borrow_mut().push("two")),
+                ])
+                .filtered_externally(self.external);
+            if self.anchored {
+                palette = palette
+                    .anchor_to(Bounds::new(
+                        point(px(500.0), px(20.0)),
+                        size(px(40.0), px(28.0)),
+                    ))
+                    .placement(Placement::BottomEnd);
+            }
+            div().size_full().child(palette)
+        }
+    }
+
+    #[gpui::test]
+    fn an_anchored_palette_opens_next_to_its_control_without_a_visible_scrim(
+        cx: &mut TestAppContext,
+    ) {
+        let _clock = freeze_clock();
+        let _motion = reduced_motion_override(true);
+        let (_view, vcx) = testing::open_window(cx, |_, _| ModeHarness {
+            anchored: true,
+            external: true,
+            selected: Rc::default(),
+        });
+        let _ = measure(vcx, 800.0, 600.0);
+        let b = testing::bounds_of(vcx, "cmd-mode").expect("panel");
+        assert_eq!(f32::from(b.size.width), 360.0);
+        assert!(
+            (f32::from(b.right()) - 540.0).abs() < 1.0,
+            "right edge under the button's right edge: {b:?}"
+        );
+        assert!(
+            (f32::from(b.top()) - 54.0).abs() < 1.0,
+            "6 px under the button: {b:?}"
+        );
+        // Centred modal for comparison: 12 % from the top.
+        let (_v2, vcx2) = testing::open_window(cx, |_, _| ModeHarness {
+            anchored: false,
+            external: true,
+            selected: Rc::default(),
+        });
+        let _ = measure(vcx2, 800.0, 600.0);
+        let c = testing::bounds_of(vcx2, "cmd-mode").expect("panel");
+        assert!((f32::from(c.top()) - 72.0).abs() < 1.0, "{c:?}");
+    }
+
+    #[gpui::test]
+    fn a_palette_filtered_externally_shows_and_runs_rows_that_match_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let _clock = freeze_clock();
+        let _motion = reduced_motion_override(true);
+        let selected: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+        let sel = selected.clone();
+        let (_view, vcx) = testing::open_window(cx, move |_, _| ModeHarness {
+            anchored: false,
+            external: true,
+            selected: sel.clone(),
+        });
+        vcx.run_until_parked();
+        // The query "zzz" matches neither label, yet both rows are there.
+        assert!(testing::bounds_of(vcx, "cmd-mode-one").is_some());
+        assert!(testing::bounds_of(vcx, "cmd-mode-two").is_some());
+        testing::click_id(vcx, "cmd-mode-two");
+        assert_eq!(selected.borrow().as_slice(), ["two"]);
     }
 }

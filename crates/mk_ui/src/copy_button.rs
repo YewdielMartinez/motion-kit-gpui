@@ -358,7 +358,7 @@ impl RenderOnce for CopyButton {
 
         let mut el = div()
             .id(id.clone())
-            .occlude()
+            .block_mouse_except_scroll()
             .flex_none()
             .flex()
             .flex_row()

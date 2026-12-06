@@ -22,6 +22,9 @@ pub struct CommandPalettePageState {
     last_command: Option<SharedString>,
     /// Where the open button was painted: the palette grows out of it.
     origin: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The anchored (popover) variant.
+    anchored_open: bool,
+    anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 fn ensure_input(
@@ -133,10 +136,17 @@ pub fn render(
     let this = &p.this;
     let placeholder = p.tr("Buscar comando…", "Search command…");
 
-    let (is_open, tf, last_command, origin) = {
+    let (is_open, tf, last_command, origin, anchored_open, anchor) = {
         let st = g.state::<CommandPalettePageState>();
         let tf = ensure_input(st, *t, placeholder, cx);
-        (st.open, tf, st.last_command.clone(), st.origin.clone())
+        (
+            st.open,
+            tf,
+            st.last_command.clone(),
+            st.origin.clone(),
+            st.anchored_open,
+            st.anchor.clone(),
+        )
     };
 
     let pick = |label: &'static str| {
@@ -270,6 +280,68 @@ pub fn render(
         )
         .child(palette);
 
+    // The popover variant: anchored to its button, rows already filtered by the host.
+    let anchored_btn = Button::tonal(
+        "cmd-palette-anchored-btn",
+        t,
+        p.tr("Paneles ▾ (anclada)", "Panels ▾ (anchored)"),
+    )
+    .on_click({
+        let this = this.clone();
+        move |_, _, cx| {
+            this.update(cx, |g, cx| {
+                let st = g.state::<CommandPalettePageState>();
+                st.anchored_open = !st.anchored_open;
+                cx.notify();
+            });
+        }
+    });
+    let anchored_palette = CommandPalette::new("gallery-command-palette-anchored", t)
+        .open(anchored_open)
+        .anchor_to(anchor.get().unwrap_or_default())
+        .width(px(340.0))
+        .filtered_externally(true)
+        .query("")
+        .placeholder(p.tr("Buscar panel…", "Search panel…"))
+        .on_dismiss({
+            let this = this.clone();
+            move |_, cx| {
+                this.update(cx, |g, cx| {
+                    g.state::<CommandPalettePageState>().anchored_open = false;
+                    cx.notify();
+                });
+            }
+        })
+        .items(
+            [
+                ("terminal", "Terminal", Icon::Terminal),
+                ("git", "Git", Icon::GitBranch),
+                ("notes", p.tr("Notas", "Notes"), Icon::Files),
+                ("settings", p.tr("Ajustes", "Settings"), Icon::Settings),
+            ]
+            .into_iter()
+            .map(|(id, label, icon)| {
+                CommandItem::new(id, label)
+                    .icon(icon)
+                    .on_select(pick(label))
+            }),
+        );
+    let anchored_stage = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(p.row(16.0).items_center().child({
+            let track = anchor;
+            div().relative().child(anchored_btn).child(
+                canvas(move |b, _, _| track.set(Some(b)), |_, (), _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+        }))
+        .child(anchored_palette);
+
     let matches_stage = p
         .row(12.0)
         .child(match_preview_card(
@@ -327,6 +399,15 @@ pub fn render(
                 )),
                 stage,
                 Some("command-palette"),
+            ),
+            p.example(
+                p.tr("Anclada a un botón + filtrado externo", "Anchored to a button + external filtering"),
+                Some(p.tr(
+                    ".anchor_to(bounds) la abre como popover bajo el botón (se voltea y se recorta en los bordes; el fondo no se tiñe). .filtered_externally(true) muestra tal cual las filas que le das, sin volver a filtrar.",
+                    ".anchor_to(bounds) opens it as a popover under the button (it flips and clamps at the edges; the backdrop is not tinted). .filtered_externally(true) shows the rows you give it as they are, without matching again.",
+                )),
+                anchored_stage,
+                None,
             ),
             p.example(
                 p.tr("Motor fuzzy_match", "fuzzy_match engine"),

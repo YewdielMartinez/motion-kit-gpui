@@ -909,7 +909,7 @@ impl Calendar {
                     "{}-ev-{}",
                     env.base, chip_ix
                 ))))
-                .occlude()
+                .block_mouse_except_scroll()
                 .cursor_pointer()
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();

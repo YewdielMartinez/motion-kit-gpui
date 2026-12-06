@@ -163,7 +163,7 @@ pub static REGISTRY: &[PageDef] = &[
         same("IconButton"),
         components::icon_button::render,
     )
-    .snippets(&["icon-button"]),
+    .snippets(&["icon-button", "icon-button-badge"]),
     PageDef::new(
         "calendar",
         Components,
@@ -172,6 +172,14 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .aliases(&["range-calendar", "date-range"])
     .snippets(&["calendar", "range-calendar"]),
+    PageDef::new(
+        "date-range-picker",
+        Components,
+        same("DateRangePicker"),
+        components::date_range_picker::render,
+    )
+    .aliases(&["daterangepicker", "date-range-field", "range-picker"])
+    .snippets(&["date-range-picker", "date-range-picker-presets"]),
     PageDef::new("chip", Components, same("Chip"), components::chip::render)
         .aliases(&["chips"])
         .snippets(&["chip"]),
@@ -246,6 +254,14 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .aliases(&["taginput", "tag_input", "tags"])
     .snippets(&["tag-input"]),
+    PageDef::new(
+        "data-table",
+        Components,
+        same("DataTable"),
+        components::data_table::render,
+    )
+    .aliases(&["datatable", "data_table", "table"])
+    .snippets(&["data-table"]),
     PageDef::new(
         "text-field",
         Components,
@@ -437,6 +453,22 @@ pub static REGISTRY: &[PageDef] = &[
     .aliases(&["bell", "notifications"])
     .snippets(&["notification-bell"]),
     PageDef::new(
+        "notification-stack",
+        Components,
+        same("NotificationStack"),
+        components::notification_stack::render,
+    )
+    .aliases(&["notifications-stack", "local-notifications"])
+    .snippets(&["notification-stack"]),
+    PageDef::new(
+        "badge-button",
+        Components,
+        same("BadgeButton"),
+        components::badge_button::render,
+    )
+    .aliases(&["badgebutton", "badge_button", "counter-button"])
+    .snippets(&["badge-button"]),
+    PageDef::new(
         "toolbar",
         Components,
         same("Toolbar"),
@@ -451,6 +483,20 @@ pub static REGISTRY: &[PageDef] = &[
         components::breadcrumb::render,
     )
     .snippets(&["breadcrumb"]),
+    PageDef::new(
+        "badge",
+        Components,
+        ("Badge · SectionHeader", "Badge · SectionHeader"),
+        components::badge::render,
+    )
+    .aliases(&["section-header", "sectionheader"]),
+    PageDef::new(
+        "reflow-list",
+        Components,
+        same("ReflowList"),
+        components::reflow_list::render,
+    )
+    .aliases(&["reflow", "reflowlist"]),
     PageDef::new(
         "scroll-area",
         Components,
@@ -482,6 +528,22 @@ pub static REGISTRY: &[PageDef] = &[
         components::pagination::render,
     )
     .snippets(&["pagination"]),
+    PageDef::new(
+        "page-dots",
+        Components,
+        same("PageDots"),
+        components::page_dots::render,
+    )
+    .aliases(&["pagedots", "page_dots", "morphing-page-dots"])
+    .snippets(&["page-dots"]),
+    PageDef::new(
+        "drilldown-menu",
+        Components,
+        same("DrilldownMenu"),
+        components::drilldown_menu::render,
+    )
+    .aliases(&["drilldown", "drilldownmenu", "drilldown_menu"])
+    .snippets(&["drilldown-menu"]),
     PageDef::new(
         "steps",
         Components,
@@ -665,6 +727,22 @@ pub static REGISTRY: &[PageDef] = &[
         components::selectable_text::render,
     )
     .snippets(&["selectable-text"]),
+    PageDef::new(
+        "branch-nav",
+        Components,
+        same("BranchNav"),
+        components::branch_nav::render,
+    )
+    .aliases(&["branchnav"])
+    .snippets(&["branch-nav"]),
+    PageDef::new(
+        "agent-dots",
+        Components,
+        same("AgentDots"),
+        components::agent_dots::render,
+    )
+    .aliases(&["agentdots", "voice-dots"])
+    .snippets(&["agent-dots"]),
     // --- Paneles -------------------------------------------------------------------------
     PageDef::new(
         "paneles",

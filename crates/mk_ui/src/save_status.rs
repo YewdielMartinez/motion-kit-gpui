@@ -378,7 +378,7 @@ impl RenderOnce for SaveStatus {
 
             let btn = div()
                 .id(retry_id.clone())
-                .occlude()
+                .block_mouse_except_scroll()
                 .when(squashing.is_some(), |d| d.size_full())
                 .when(squashing.is_none(), |d| d.h(px(RETRY_HEIGHT)))
                 .flex_none()

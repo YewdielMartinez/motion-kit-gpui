@@ -5,14 +5,15 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, ClickEvent, Div, ElementId, FontWeight, IntoElement, RenderOnce, Rgba, SharedString,
-    Stateful, Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, IntoElement, RenderOnce, Rgba,
+    SharedString, Stateful, Window, div, prelude::*, px,
 };
 use mk_icons::{Icon, IconSet, Rotation, icon, icon_rotated, icon_set};
 use mk_theme::{Radius, Theme, motion::ease, rgb, tokens};
 
 use crate::focus;
-use crate::motion::{self, Interaction, Tween};
+use crate::motion::{self, Interaction, RollingText, Tween};
+use crate::paint::rgba_bits;
 use crate::press_wiring::{BUTTON_HOLD_SCALE, ButtonRoot, Press};
 use crate::tooltip::Tooltip;
 
@@ -143,6 +144,16 @@ pub struct IconButton {
     focusable: bool,
     tooltip: Option<SharedString>,
     on_click: Option<ClickFn>,
+    badge: Option<usize>,
+}
+
+/// Per-instance state of the count badge: the rolling digits and the pop.
+struct BadgeState {
+    last_count: usize,
+    rolling: RollingText,
+    pop_at: Option<Instant>,
+    appearing: bool,
+    fg_bits: u32,
 }
 
 impl IconButton {
@@ -162,7 +173,16 @@ impl IconButton {
             focusable: true,
             tooltip: None,
             on_click: None,
+            badge: None,
         }
+    }
+
+    /// Count badge at the top-right (`badge-button/engine.ts`): `"99+"` above 99, hidden at zero,
+    /// digits roll in 0.34 s and the badge pops in 0.5 s from `scale 0.35 / y 7` when it appears
+    /// (`POP`) or `scale 0.8` when it changes (`SWATCH`).
+    pub fn badge(mut self, count: usize) -> Self {
+        self.badge = Some(count);
+        self
     }
 
     /// Keyboard focus (tab stop + ring). On by default; `false` for decorative use. A button
@@ -178,8 +198,9 @@ impl IconButton {
         self
     }
 
-    /// Do not occlude the hitboxes behind: a hovered ancestor stays hovered while the pointer is
-    /// over this button (use it for affordances that live inside a hover-driven row).
+    /// Do not occlude the hitboxes behind at all: a hovered ancestor stays hovered while the pointer
+    /// is over this button (use it for affordances that live inside a hover-driven row). Without it
+    /// the button blocks hover and clicks behind it but still lets the wheel reach a `ScrollArea`.
     pub fn passthrough(mut self, on: bool) -> Self {
         self.passthrough = on;
         self
@@ -226,7 +247,6 @@ impl IconButton {
         self.tooltip = Some(text.into());
         self
     }
-
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(f));
         self
@@ -296,10 +316,110 @@ impl RenderOnce for IconButton {
         let press = Press::new(window, cx, &id, enabled).hold(BUTTON_HOLD_SCALE);
         let squashing = press.squashing();
 
+        let badge: Option<AnyElement> = self.badge.and_then(|count| {
+            let at = motion::now();
+            let ty = self.theme.typography;
+            let fg = c.on_accent;
+            let fg_bits = rgba_bits(fg);
+            let label = crate::badge_pop::format_count(count, crate::badge_pop::MAX_COUNT);
+            let state_id =
+                ElementId::NamedChild(Box::new(id.clone()), SharedString::new_static("ib-badge"));
+            let state = window.use_keyed_state(state_id, cx, |_, _| BadgeState {
+                last_count: count,
+                rolling: crate::badge_pop::roller(
+                    label.as_ref(),
+                    ty.ui_family,
+                    12.0,
+                    16.0,
+                    FontWeight(650.0),
+                    fg.into(),
+                    crate::badge_pop::ROLL_DURATION,
+                ),
+                pop_at: None,
+                appearing: false,
+                fg_bits,
+            });
+            state.update(cx, |st, _| {
+                if st.fg_bits != fg_bits {
+                    st.fg_bits = fg_bits;
+                    let current = st.rolling.text().to_string();
+                    st.rolling = crate::badge_pop::roller(
+                        current,
+                        ty.ui_family,
+                        12.0,
+                        16.0,
+                        FontWeight(650.0),
+                        fg.into(),
+                        crate::badge_pop::ROLL_DURATION,
+                    );
+                }
+                let previous = st.last_count;
+                st.last_count = count;
+                if count == 0 {
+                    st.pop_at = None;
+                    st.rolling.jump_to("0");
+                } else if previous == 0 {
+                    st.rolling.jump_to(label.as_ref());
+                    if !motion::reduced_motion() {
+                        st.pop_at = Some(at);
+                        st.appearing = true;
+                    }
+                } else if previous != count {
+                    st.rolling.set(label.as_ref());
+                    if !motion::reduced_motion() {
+                        st.pop_at = Some(at);
+                        st.appearing = false;
+                    }
+                }
+                if st
+                    .pop_at
+                    .is_some_and(|start| !crate::badge_pop::pop_running_at(Some(start), at))
+                {
+                    st.pop_at = None;
+                }
+            });
+
+            if count == 0 {
+                return None;
+            }
+            let st = state.read(cx);
+            let pose = crate::badge_pop::pop_at(st.pop_at, st.appearing, at);
+            if crate::badge_pop::pop_running_at(st.pop_at, at) {
+                motion::request_frame(window);
+            }
+            let content = if st.rolling.is_rolling_at(at) {
+                st.rolling.element(window).into_any_element()
+            } else {
+                div().whitespace_nowrap().child(label).into_any_element()
+            };
+            let scale = pose.scale.clamp(0.01, 1.6);
+            Some(
+                div()
+                    .absolute()
+                    .top(px(-6.0 + pose.offset))
+                    .right(px(-8.0))
+                    .h(px((26.0 * scale).max(1.0)))
+                    .min_w(px((26.0 * scale).max(1.0)))
+                    .px(px((6.0 * scale).max(0.0)))
+                    .rounded_full()
+                    .bg(c.accent)
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(ty.ui_family)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight(650.0))
+                    .text_color(c.on_accent)
+                    .child(content)
+                    .into_any_element(),
+            )
+        });
+
         let el = div()
             .id(id.clone())
             .when_some(group, |d, g| d.group(g))
-            .when(!self.passthrough, |d| d.occlude())
+            .when(!self.passthrough, |d| d.block_mouse_except_scroll())
             .when(squashing.is_some(), |d| d.size_full())
             .when(squashing.is_none(), |d| d.size(px(self.size)))
             .flex_none()
@@ -314,7 +434,8 @@ impl RenderOnce for IconButton {
                     .hover(move |s| s.bg(bg_hover))
                     .active(move |s| s.bg(bg_press))
             })
-            .child(glyph);
+            .child(glyph)
+            .when_some(badge, |d, b| d.child(b));
         let mut el = crate::layout_probe::mark(
             el,
             crate::layout_probe::BoxKind::Widget,
@@ -376,6 +497,12 @@ impl GhostButton {
     /// Keyboard focus (tab stop + ring); on by default.
     pub fn focusable(mut self, focusable: bool) -> Self {
         self.inner = self.inner.focusable(focusable);
+        self
+    }
+
+    /// See [`Button::passthrough`].
+    pub fn passthrough(mut self, on: bool) -> Self {
+        self.inner = self.inner.passthrough(on);
         self
     }
 
@@ -543,6 +670,7 @@ pub struct Button {
     icon: Option<Icon>,
     disabled: bool,
     focusable: bool,
+    passthrough: bool,
     tooltip: Option<SharedString>,
     on_click: Option<ClickFn>,
 }
@@ -564,6 +692,7 @@ impl Button {
             icon: None,
             disabled: false,
             focusable: true,
+            passthrough: false,
             tooltip: None,
             on_click: None,
         }
@@ -667,6 +796,14 @@ impl Button {
         self
     }
 
+    /// Do not occlude the hitboxes behind at all (hover included): a hovered ancestor stays
+    /// hovered while the pointer is over this button. Without it the button still blocks hover and
+    /// clicks behind it but lets the mouse wheel through to the enclosing `ScrollArea`.
+    pub fn passthrough(mut self, on: bool) -> Self {
+        self.passthrough = on;
+        self
+    }
+
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(f));
         self
@@ -699,7 +836,7 @@ impl RenderOnce for Button {
         let base: Stateful<Div> = div().id(id.clone());
 
         let mut el = base
-            .occlude()
+            .when(!self.passthrough, |d| d.block_mouse_except_scroll())
             .when(squashing.is_some(), |d| d.size_full())
             .when(squashing.is_none(), |d| d.h(px(self.size.height())))
             .flex_none()
@@ -1161,6 +1298,65 @@ mod tests {
         click_id(vcx, "d-ib");
         press(vcx, "tab enter tab space");
         assert_eq!(clicks.get(), 0);
+        assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn icon_button_badge_formats_ninety_nine_plus_pops_and_hides_at_zero(cx: &mut TestAppContext) {
+        let _r = reduced_motion_override(false);
+        let _clock = freeze_clock();
+
+        struct BadgeHost {
+            theme: Theme,
+            count: usize,
+        }
+
+        impl Render for BadgeHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                IconButton::new("ib-badge", &self.theme, Icon::Bell)
+                    .badge(self.count)
+                    .on_click(|_, _, _| {})
+            }
+        }
+
+        let (view, vcx) = open_window(cx, |_, _| BadgeHost {
+            theme: Theme::dark(),
+            count: 0,
+        });
+        assert_idle(vcx);
+        let texts = |vcx: &mut gpui::VisualTestContext| -> Vec<String> {
+            crate::layout_audit::measure(vcx, 220.0, 120.0)
+                .texts
+                .into_iter()
+                .map(|t| t.text)
+                .collect()
+        };
+        assert!(texts(vcx).is_empty(), "zero hides the badge");
+
+        view.update(vcx, |host, cx| {
+            host.count = 3;
+            cx.notify();
+        });
+        let probe = FrameProbe::start();
+        render_frame(vcx);
+        assert!(probe.requested() > 0, "appearing pops and rolls");
+        settle(vcx);
+        assert_eq!(texts(vcx), vec!["3".to_string()]);
+        assert_idle(vcx);
+
+        view.update(vcx, |host, cx| {
+            host.count = 120;
+            cx.notify();
+        });
+        settle(vcx);
+        assert_eq!(texts(vcx), vec!["99+".to_string()]);
+
+        view.update(vcx, |host, cx| {
+            host.count = 0;
+            cx.notify();
+        });
+        settle(vcx);
+        assert!(texts(vcx).is_empty());
         assert_idle(vcx);
     }
 }

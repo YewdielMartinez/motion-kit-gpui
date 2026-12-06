@@ -19,3 +19,12 @@ fn icon_button(theme: &Theme) -> impl IntoElement {
         .child(IconButton::new("up", theme, Icon::ChevronDown).rotate(Rotation::Deg180))
     // [/]
 }
+
+#[allow(dead_code)]
+fn icon_button_badge(theme: &Theme) -> impl IntoElement {
+    // [icon-button-badge]
+    IconButton::new("alerts", theme, Icon::Bell)
+        .badge(3)
+        .tooltip("Notificaciones")
+    // [/]
+}

@@ -305,7 +305,7 @@ impl RenderOnce for SegmentedControl {
                 let el = div()
                     .id(seg_id.clone())
                     .relative()
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .h(px(height))
                     .flex()
                     .flex_shrink()

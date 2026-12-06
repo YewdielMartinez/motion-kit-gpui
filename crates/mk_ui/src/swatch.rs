@@ -173,7 +173,7 @@ impl RenderOnce for SwatchRow {
 
                 let el = div()
                     .id(sw_id.clone())
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .size(px(SWATCH_SIZE))
                     .flex_none()
                     .rounded_full()
