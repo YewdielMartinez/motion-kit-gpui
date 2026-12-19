@@ -47,8 +47,29 @@ upstream gpui 0.2.2 APIs; the patch only changes behavior (idle CPU, memory, tex
      a panel, flex columns instead of block boxes around flex children, no content-sized wrapping
      text as a flex item).
    Tests: `crates/mk_ui/src/text_layout_tests.rs` and the segment rule in `min_content::tests`.
+3. Tooltip placement (`src/window.rs` `place_tooltip`, `AnyTooltip::anchor_bounds` in `src/app.rs`,
+   `src/elements/div.rs`, `src/elements/text.rs`): upstream put every tooltip at the pointer + 1 px, so the
+   cursor covered its first letters and the bubble hid the control it described. A `div` tooltip now
+   carries its element's bounds and is centred 6 px below it (above when it does not fit), clamped 4 px
+   inside the window. An element taller than 64 px (a row, a card) or wider than 320 px keeps the
+   tooltip at the pointer's x, 20 px under the pointer so the cursor stays clear; text-range tooltips
+   (`InteractiveText`) have no anchor and use that pointer placement too.
+   Tests: `window::tooltip_placement_tests`.
 
-`patches/gpui-motion-kit.patch` holds both changes (one hunk set per file, `patch -p1`).
+4. Window drag areas on Windows (`src/window.rs`, `on_hit_test_window_control`): the caption hit test
+   answered from `mouse_hit_test`, i.e. the last mouse-move position. `WM_NCHITTEST` arrives before that
+   move is dispatched, and over an `HTCAPTION` area Windows sends non-client moves only, so a press on a
+   `WindowControlArea::Drag` row could be tested against a stale point (no drag, or a click). It now
+   hit-tests the live cursor (`PlatformWindow::mouse_position`) against the rendered frame through the
+   new public `Window::window_control_area_at(point)`, which apps also use in tests to check their drag areas.
+
+5. Nested deferred draws (`src/window.rs`, `prepaint_deferred_draws`): upstream asserted
+   "cannot call defer_draw during deferred drawing", so a `Select`/menu (deferred) opened inside a
+   `Dialog` (deferred) aborted the app (release builds use `panic = "abort"`). Deferred draws are now
+   prepainted in rounds: what a deferred element defers goes to the next round and paints above it
+   (each round sorted by priority; at most 10 levels). Test: `mk_ui` `dialog::tests::a_select_opens_inside_a_dialog`.
+
+`patches/gpui-motion-kit.patch` holds every change (one hunk set per file, `patch -p1`).
 It was regenerated with `diff -u` against a pristine gpui 0.2.2 (`~/.cargo/registry/src/*/gpui-0.2.2`)
 and checked: applying it to a fresh copy of that `src/` gives a tree identical (`diff -r`) to
 `vendor/gpui/src`.

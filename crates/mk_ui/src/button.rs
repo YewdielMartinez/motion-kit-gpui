@@ -12,7 +12,7 @@ use mk_icons::{Icon, IconSet, Rotation, icon, icon_rotated, icon_set};
 use mk_theme::{Radius, Theme, motion::ease, rgb, tokens};
 
 use crate::focus;
-use crate::motion::{self, Interaction, RollingText, Tween};
+use crate::motion::{self, Burst, Interaction, RollingText, Tween};
 use crate::paint::rgba_bits;
 use crate::press_wiring::{BUTTON_HOLD_SCALE, ButtonRoot, Press};
 use crate::tooltip::Tooltip;
@@ -672,7 +672,14 @@ pub struct Button {
     focusable: bool,
     passthrough: bool,
     tooltip: Option<SharedString>,
+    celebrate: bool,
     on_click: Option<ClickFn>,
+}
+
+/// The one-shot `Button::celebrate` burst (`particle-button/engine.ts:40`).
+#[derive(Default)]
+struct CelebrateState {
+    burst_at: Option<Instant>,
 }
 
 impl Button {
@@ -694,6 +701,7 @@ impl Button {
             focusable: true,
             passthrough: false,
             tooltip: None,
+            celebrate: false,
             on_click: None,
         }
     }
@@ -779,6 +787,15 @@ impl Button {
         self
     }
 
+    /// A brief particle burst from the button on each activation, the web `particle-button`
+    /// (`particle-button/engine.ts:40`): 9 pairs of 5 px dots flying 52 px with no ring, in
+    /// `text` and `accent`. Pure decoration: the click still acts first and, under reduced
+    /// motion, no particles are painted.
+    pub fn celebrate(mut self, celebrate: bool) -> Self {
+        self.celebrate = celebrate;
+        self
+    }
+
     /// Dimmed (`DISABLED_OPACITY`), inert and not focusable.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -827,13 +844,20 @@ impl RenderOnce for Button {
         let ring_radius = self.size.ring_radius();
         let icon_size = button_icon_size();
 
-        let focus = (enabled && self.focusable && self.on_click.is_some())
+        let focus = (enabled && self.focusable && (self.on_click.is_some() || self.celebrate))
             .then(|| focus::handle(window, cx, &id));
         let press = Press::new(window, cx, &id, enabled).hold(BUTTON_HOLD_SCALE);
         let squashing = press.squashing();
+        let celebrate_state = self.celebrate.then(|| {
+            window.use_keyed_state(
+                ElementId::NamedChild(Box::new(id.clone()), "celebrate-state".into()),
+                cx,
+                |_, _| CelebrateState::default(),
+            )
+        });
 
         let probe_label = self.label.clone();
-        let base: Stateful<Div> = div().id(id.clone());
+        let base: Stateful<Div> = div().id(id.clone()).when(self.celebrate, |d| d.relative());
 
         let mut el = base
             .when(!self.passthrough, |d| d.block_mouse_except_scroll())
@@ -985,10 +1009,34 @@ impl RenderOnce for Button {
                 .child(self.label);
         }
 
+        if let Some(st) = &celebrate_state {
+            let burst_at = st.read(cx).burst_at;
+            // `particle-button/engine.ts:40`: 9 pairs, 52 px, 5 px dots, no ring, text + accent.
+            el = el.child(
+                Burst::new(c.text)
+                    .count(9)
+                    .distance(px(52.0))
+                    .size(px(5.0))
+                    .ring(false)
+                    .colors([c.text, c.accent])
+                    .started(burst_at),
+            );
+        }
+
         let mut el =
             crate::layout_probe::mark(el, crate::layout_probe::BoxKind::Widget, probe_label, false);
-        if enabled && let Some(f) = self.on_click {
-            el = el.on_click(move |e, w, cx| f(e, w, cx));
+        if enabled && (self.on_click.is_some() || self.celebrate) {
+            let on_click = self.on_click;
+            let celebrate = celebrate_state;
+            el = el.on_click(move |e, w, cx| {
+                if let Some(st) = &celebrate {
+                    st.update(cx, |s, _| s.burst_at = Some(motion::now()));
+                    w.refresh();
+                }
+                if let Some(f) = &on_click {
+                    f(e, w, cx);
+                }
+            });
         }
         if let Some(t) = self.tooltip {
             el = el.tooltip(Tooltip::text(&self.theme, t));

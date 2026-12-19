@@ -1284,6 +1284,7 @@ pub struct Menu {
     density: MenuDensity,
     min_width: f32,
     max_width: f32,
+    max_height: f32,
     esc_interceptor: bool,
     anchor: Option<Bounds<Pixels>>,
     origin_color: Option<Rgba>,
@@ -1307,6 +1308,7 @@ impl Menu {
             density: MenuDensity::Default,
             min_width: MENU_MIN_WIDTH,
             max_width: MENU_MAX_WIDTH,
+            max_height: MENU_MAX_HEIGHT,
             esc_interceptor: true,
             anchor: None,
             origin_color: None,
@@ -1357,6 +1359,13 @@ impl Menu {
     /// Maximum panel width in logical px (default `320.0`).
     pub fn max_width(mut self, max_width: f32) -> Self {
         self.max_width = max_width.max(0.0);
+        self
+    }
+
+    /// Maximum panel height in logical px before the list scrolls (default `360.0`). Raise it for
+    /// long context menus that should show every action at once.
+    pub fn max_height(mut self, max_height: f32) -> Self {
+        self.max_height = max_height.max(0.0);
         self
     }
 
@@ -1601,6 +1610,7 @@ impl RenderOnce for Menu {
                 .density(self.density)
                 .min_width(self.min_width)
                 .max_width(self.max_width.max(self.min_width))
+                .max_height(self.max_height)
                 .highlighted(highlighted, keyboard_nav)
                 .highlight_fade(highlight_fade)
                 .opened_at(opened_at)

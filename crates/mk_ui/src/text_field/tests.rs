@@ -787,3 +787,156 @@ fn field_size_lg_and_field_wrapper_pass_layout_audit(cx: &mut TestAppContext) {
         "FieldSize::Lg outer height expected 44 px, got {h}"
     );
 }
+
+fn test_highlight() -> TextHighlight {
+    let accent = Hsla::from(Theme::dark().colors.accent);
+    let mut background = accent;
+    background.a = 0.15;
+    TextHighlight {
+        color: accent,
+        background: Some(background),
+    }
+}
+
+#[gpui::test]
+fn highlights_clamp_to_char_boundaries_and_ignore_past_end(cx: &mut TestAppContext) {
+    let (f, vcx, _) = single(cx);
+    f.update(vcx, |f, cx| f.set_text("ñandú", cx));
+    let h = test_highlight();
+    f.update(vcx, |f, cx| {
+        f.set_highlights(
+            vec![
+                (1..3, h),   // starts inside ñ: floored to 0
+                (2..6, h),   // ends inside ú: floored to 5
+                (5..999, h), // beyond the end: clamped
+                (3..3, h),   // empty: ignored
+                (7..9, h),   // at/past the end: ignored
+                (8..10, h),  // past the end: ignored
+            ],
+            cx,
+        )
+    });
+    let ranges: Vec<_> = f.read_with(vcx, |f, _| {
+        f.highlights.iter().map(|(r, _)| r.clone()).collect()
+    });
+    assert_eq!(ranges, vec![0..3, 2..5, 5..7]);
+}
+
+#[gpui::test]
+fn editing_clears_highlights(cx: &mut TestAppContext) {
+    let (f, vcx, _) = single(cx);
+    f.update(vcx, |f, cx| f.set_text("hola", cx));
+    let h = test_highlight();
+    let count = |f: &Entity<TextField>, vcx: &VisualTestContext| {
+        f.read_with(vcx, |f, _| f.highlights.len())
+    };
+    f.update(vcx, |f, cx| f.set_highlights(vec![(0..4, h)], cx));
+    assert_eq!(count(&f, vcx), 1);
+    type_text(vcx, "!");
+    assert_eq!(count(&f, vcx), 0, "typing clears the highlights");
+
+    f.update(vcx, |f, cx| f.set_highlights(vec![(0..4, h)], cx));
+    press(vcx, "backspace");
+    assert_eq!(count(&f, vcx), 0, "backspace clears the highlights");
+
+    f.update(vcx, |f, cx| f.set_highlights(vec![(0..4, h)], cx));
+    f.update(vcx, |f, cx| f.set_text("otro", cx));
+    assert_eq!(count(&f, vcx), 0, "set_text clears the highlights");
+}
+
+#[test]
+fn split_runs_cuts_at_highlight_and_composition_bounds() {
+    assert_eq!(split_runs(0, &[], None), Vec::new());
+    assert_eq!(
+        split_runs(4, &[], None),
+        vec![RunSpan {
+            range: 0..4,
+            highlight: None,
+            marked: false,
+        }]
+    );
+    assert_eq!(
+        split_runs(10, &[2..5, 5..8], Some(3..7)),
+        vec![
+            RunSpan {
+                range: 0..2,
+                highlight: None,
+                marked: false,
+            },
+            RunSpan {
+                range: 2..3,
+                highlight: Some(0),
+                marked: false,
+            },
+            RunSpan {
+                range: 3..5,
+                highlight: Some(0),
+                marked: true,
+            },
+            RunSpan {
+                range: 5..7,
+                highlight: Some(1),
+                marked: true,
+            },
+            RunSpan {
+                range: 7..8,
+                highlight: Some(1),
+                marked: false,
+            },
+            RunSpan {
+                range: 8..10,
+                highlight: None,
+                marked: false,
+            },
+        ]
+    );
+    // Overlapping ranges: the first covering highlight wins; out-of-range bounds are clipped.
+    assert_eq!(
+        split_runs(6, &[0..4, 2..6, 7..9], None),
+        vec![
+            RunSpan {
+                range: 0..2,
+                highlight: Some(0),
+                marked: false,
+            },
+            RunSpan {
+                range: 2..4,
+                highlight: Some(0),
+                marked: false,
+            },
+            RunSpan {
+                range: 4..6,
+                highlight: Some(1),
+                marked: false,
+            },
+        ]
+    );
+}
+
+#[gpui::test]
+fn the_wheel_scrolls_a_long_area_away_from_the_caret(cx: &mut TestAppContext) {
+    let (f, vcx, _) = area(cx, EnterMode::Submit);
+    let long: Vec<String> = (1..=60).map(|i| format!("línea {i}")).collect();
+    f.update(vcx, |f, cx| f.set_text(&long.join("\n"), cx));
+    render_frame(vcx);
+    let at_end = f.read_with(vcx, |f, _| f.scroll.get());
+    assert!(at_end > px(0.0), "the caret (at the end) is revealed");
+    let b = f.read_with(vcx, |f, _| f.last_bounds).expect("laid out");
+    vcx.simulate_event(gpui::ScrollWheelEvent {
+        position: b.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(10_000.0))),
+        ..Default::default()
+    });
+    render_frame(vcx);
+    render_frame(vcx);
+    assert_eq!(
+        f.read_with(vcx, |f, _| f.scroll.get()),
+        px(0.0),
+        "the wheel reaches the top and the next layouts keep it there"
+    );
+    // Typing moves the caret: the view follows it again.
+    press(vcx, "ctrl-end");
+    type_text(vcx, "x");
+    render_frame(vcx);
+    assert!(f.read_with(vcx, |f, _| f.scroll.get()) > px(0.0));
+}

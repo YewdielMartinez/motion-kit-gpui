@@ -713,4 +713,165 @@ mod tests {
             "sidebar should scroll when wheeling over a nav Pill ({after:?} vs {before:?})"
         );
     }
+
+    /// The lote 11 pages must keep their short labels (titles, chips, amounts, status) on a single
+    /// row at the integrator's capture width; a wrapped label is the bug this guards.
+    #[gpui::test]
+    fn l11_pages_keep_short_labels_on_one_row(cx: &mut TestAppContext) {
+        let cases: [(&str, &[&str]); 4] = [
+            (
+                "slide-confirm",
+                &[
+                    "Tu pedido",
+                    "3 artículos",
+                    "1.249,00 MXN",
+                    "Pago seguro · 3 artículos",
+                ],
+            ),
+            ("hold-button", &["Factura #2041", "12 KB"]),
+            ("star-rating", &["Sin valorar"]),
+            ("pie-chart", &["Ingresos"]),
+        ];
+        for (id, expected) in cases {
+            let page = Page::from_id(id).unwrap_or(Page::FIRST);
+            let (_view, vcx) = open_gallery(cx, page);
+            vcx.simulate_resize(gpui::size(px(2500.0), px(1600.0)));
+            vcx.run_until_parked();
+            gpui::text_probe::start();
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+            let texts = gpui::text_probe::take();
+            for label in expected {
+                let text = texts
+                    .iter()
+                    .find(|t| t.text == *label)
+                    .unwrap_or_else(|| panic!("`{label}` is not painted on `{id}`"));
+                assert_eq!(text.rows, 1, "`{label}` wraps on `{id}`");
+                assert!(!text.broke_a_word, "`{label}` breaks a word on `{id}`");
+            }
+        }
+    }
+
+    /// The `chat` page at the two reference widths: short panel labels stay on one row and no text
+    /// is split mid-word.
+    #[gpui::test]
+    fn chat_page_short_labels_stay_on_one_row(cx: &mut TestAppContext) {
+        let page = Page::from_id("chat").unwrap_or(Page::FIRST);
+        let (_view, vcx) = open_gallery(cx, page);
+        let expected = [
+            "Tema del chat",
+            "Colores",
+            "Medidas",
+            "Fondo",
+            "Aura",
+            "Personalizar",
+            "Restablecer",
+            "Aura en espera",
+        ];
+        for (w, h) in [(1280.0, 900.0), (1920.0, 1080.0)] {
+            vcx.simulate_resize(gpui::size(px(w), px(h)));
+            vcx.run_until_parked();
+            gpui::text_probe::start();
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+            let texts = gpui::text_probe::take();
+            for label in expected {
+                if let Some(text) = texts.iter().find(|t| t.text == label) {
+                    assert_eq!(text.rows, 1, "`{label}` wraps at {w} px");
+                    assert!(!text.broke_a_word, "`{label}` breaks a word at {w} px");
+                }
+            }
+            for text in &texts {
+                assert!(
+                    !text.broke_a_word,
+                    "`{}` breaks a word at {w} px",
+                    text.text
+                );
+            }
+        }
+    }
+    /// The chat box fills its column (regression: a `w_full` box collapsed to ~470 px).
+    #[gpui::test]
+    fn chat_box_fills_its_column(cx: &mut TestAppContext) {
+        let page = Page::from_id("chat").unwrap_or(Page::FIRST);
+        let (_view, vcx) = open_gallery(cx, page);
+        for (w, h) in [(1280.0, 900.0), (1920.0, 1080.0)] {
+            vcx.simulate_resize(gpui::size(px(w), px(h)));
+            vcx.run_until_parked();
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+            let boxed = vcx.debug_bounds("chat-demo-box").map(|b| b.size.width);
+            let column = vcx.debug_bounds("chat-demo-column").map(|b| b.size.width);
+            assert!(boxed.is_some(), "chat box painted at {w} px");
+            assert_eq!(boxed, column, "chat box width at {w} px");
+        }
+    }
+
+    /// The chat-background page (demo controls and the "Personalizar" panel) must keep its short
+    /// labels on one row at the integrator's capture width: a wrapped label is the bug this guards.
+    #[gpui::test]
+    fn chat_background_keeps_labels_on_one_row(cx: &mut TestAppContext) {
+        let expected = [
+            "Variante",
+            "Preset",
+            "Paleta",
+            "Capas",
+            "Velocidad",
+            "Suavidad",
+            "Grano",
+            "Sigue al puntero",
+            "Pausa",
+            "Energía",
+            "Ocupado",
+            "Personalizar",
+            "27 ajustes en vivo · todo el API",
+            "Restablecer",
+            "variant",
+            "energy",
+            "grainStrength",
+            "saturate",
+        ];
+        let page = Page::from_id("chat-background").unwrap_or(Page::FIRST);
+        let (_view, vcx) = open_gallery(cx, page);
+        // The integrator captures at 1280 and 1920 px.
+        for width in [1280.0_f32, 1920.0] {
+            vcx.simulate_resize(gpui::size(px(width), px(1600.0)));
+            vcx.run_until_parked();
+            gpui::text_probe::start();
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+            let texts = gpui::text_probe::take();
+            for label in expected {
+                let text = texts.iter().find(|t| t.text == label).unwrap_or_else(|| {
+                    panic!("`{label}` is not painted on chat-background at {width}px")
+                });
+                assert_eq!(
+                    text.rows, 1,
+                    "`{label}` wraps on chat-background at {width}px"
+                );
+                assert!(
+                    !text.broke_a_word,
+                    "`{label}` breaks a word on chat-background at {width}px"
+                );
+            }
+            // The "Personalizar" grid must use its two columns at both capture widths.
+            let row_y = |label: &str| {
+                f32::from(
+                    texts
+                        .iter()
+                        .find(|t| t.text == label)
+                        .unwrap_or_else(|| {
+                            panic!("`{label}` is not painted on chat-background at {width}px")
+                        })
+                        .bounds
+                        .origin
+                        .y,
+                )
+            };
+            assert!(
+                (row_y("variant") - row_y("preset")).abs() < 2.0,
+                "the Personalizar panel must use two columns at {width}px"
+            );
+        }
+    }
 }

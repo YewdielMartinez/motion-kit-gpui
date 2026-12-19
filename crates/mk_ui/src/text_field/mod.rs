@@ -40,14 +40,16 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, Rgba, ScrollWheelEvent, SharedString, Subscription, UTF16Selection,
-    Window, div, prelude::*, px,
+    FocusHandle, Focusable, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent, SharedString, Subscription,
+    UTF16Selection, Window, div, prelude::*, px,
 };
 use mk_theme::{Radius, Theme, tokens::type_scale};
 
 pub use buf::{TextBuf, clean, middle_ellipsis};
 pub(crate) use element::{Laid, SingleLayout};
+#[cfg(test)]
+pub(crate) use element::{RunSpan, split_runs};
 
 use crate::motion::{Tween, duration, ease};
 use crate::undo_history::{EditIntent, UndoHistory};
@@ -207,6 +209,15 @@ pub enum EnterMode {
     Newline,
 }
 
+/// Inline styling of a byte range of the field text (tokens such as `/skills`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextHighlight {
+    /// Glyph color inside the range.
+    pub color: Hsla,
+    /// Rounded tint painted behind the range's glyph bounds per visual line.
+    pub background: Option<Hsla>,
+}
+
 /// Size preset of a [`TextField`] / [`TextArea`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FieldSize {
@@ -287,9 +298,12 @@ pub struct TextField {
     chrome: bool,
     mono: bool,
     font_size: Option<f32>,
+    line_height: Option<f32>,
     min_lines: usize,
     max_lines: usize,
     capture_nav: bool,
+    /// Inline highlights over byte ranges of `buf.text`, cleared on every text edit.
+    highlights: Vec<(Range<usize>, TextHighlight)>,
     history: UndoHistory<TextChange>,
     last_edit: Option<LastEdit>,
     ime_snapshot: Option<ImeSnapshot>,
@@ -303,6 +317,9 @@ pub struct TextField {
     // Layout of the last frame (area).
     laid: Rc<RefCell<Option<Laid>>>,
     scroll: Rc<Cell<Pixels>>,
+    // Caret offset the area last scrolled into view: it is only revealed again when it moves, so
+    // the wheel can scroll away from it (a long paste can be read from the top).
+    revealed_caret: Rc<Cell<Option<usize>>>,
     last_bounds: Option<Bounds<Pixels>>,
     selecting: bool,
     key_intercept: Option<Rc<KeyIntercept>>,
@@ -339,9 +356,11 @@ impl TextField {
             chrome: true,
             mono: false,
             font_size: None,
+            line_height: None,
             min_lines: 1,
             max_lines: 1,
             capture_nav: false,
+            highlights: Vec::new(),
             history: UndoHistory::new(),
             last_edit: None,
             ime_snapshot: None,
@@ -353,6 +372,7 @@ impl TextField {
             single: None,
             laid: Rc::new(RefCell::new(None)),
             scroll: Rc::new(Cell::new(px(0.0))),
+            revealed_caret: Rc::new(Cell::new(None)),
             last_bounds: None,
             selecting: false,
             key_intercept: None,
@@ -430,6 +450,13 @@ impl TextField {
     /// Text size in px (default: the theme's `ui_size_md`, 14 for the area).
     pub fn font_size(mut self, size: f32) -> Self {
         self.font_size = Some(size);
+        self
+    }
+
+    /// Explicit line height in px. The chat composer needs the web's `line-height: 1.3`
+    /// (`chat.css:158`, 31.2 px at 24 px) instead of the field's default `1.5` estimate.
+    pub fn line_height(mut self, height: f32) -> Self {
+        self.line_height = Some(height);
         self
     }
 
@@ -555,6 +582,7 @@ impl TextField {
         }
         self.history.set_ignoring(false);
         self.last_edit = None;
+        self.clear_highlights();
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
         true
@@ -581,6 +609,7 @@ impl TextField {
         }
         self.history.set_ignoring(false);
         self.last_edit = None;
+        self.clear_highlights();
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
         true
@@ -593,9 +622,39 @@ impl TextField {
         let text = clean(text, self.multiline);
         if self.buf.text != text {
             self.buf = TextBuf::with_text(&text);
+            self.clear_highlights();
             self.scroll.set(px(0.0));
+            self.revealed_caret.set(None);
             cx.notify();
         }
+    }
+
+    /// Styles byte `ranges` of [`TextField::text`] (`/skill` chips in the composer). Ranges are
+    /// clamped to char boundaries; empty and past-the-end ranges are ignored. Ignored while the
+    /// field is masked (`password`). Any text edit clears them: the caller re-sets them from the
+    /// new text on `Changed`.
+    pub fn set_highlights(
+        &mut self,
+        ranges: Vec<(Range<usize>, TextHighlight)>,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.buf.text.len();
+        let next: Vec<(Range<usize>, TextHighlight)> = ranges
+            .into_iter()
+            .filter_map(|(range, highlight)| {
+                let start = self.clamp_boundary(range.start);
+                let end = self.clamp_boundary(range.end);
+                (start < end && start < len).then_some((start..end, highlight))
+            })
+            .collect();
+        if self.highlights != next {
+            self.highlights = next;
+            cx.notify();
+        }
+    }
+
+    fn clear_highlights(&mut self) {
+        self.highlights.clear();
     }
 
     /// The text, leaving the field empty (no event) and clearing undo history.
@@ -603,7 +662,9 @@ impl TextField {
         self.clear_history();
         let t = std::mem::take(&mut self.buf.text);
         self.buf = TextBuf::default();
+        self.clear_highlights();
         self.scroll.set(px(0.0));
+        self.revealed_caret.set(None);
         cx.notify();
         t
     }
@@ -918,6 +979,9 @@ impl TextField {
                     intent: EditIntent::Atomic,
                 });
             }
+            if self.buf.text != before_text {
+                self.clear_highlights();
+            }
             cx.emit(TextFieldEvent::Changed);
         }
         cx.notify();
@@ -943,6 +1007,7 @@ impl TextField {
         };
         let old_text = self.buf.text[range.clone()].to_string();
         self.buf.replace(Some(range.clone()), "");
+        self.clear_highlights();
         let intent = if was_empty_sel {
             EditIntent::Backspace
         } else {
@@ -981,6 +1046,7 @@ impl TextField {
         };
         let old_text = self.buf.text[range.clone()].to_string();
         self.buf.replace(Some(range.clone()), "");
+        self.clear_highlights();
         let intent = if was_empty_sel {
             EditIntent::DeleteForward
         } else {
@@ -1246,7 +1312,11 @@ impl EntityInputHandler for TextField {
         let r = range_utf16.map(|r| self.buf.range_from_utf16(&r));
         let t = clean(new_text, self.multiline);
         if self.ime_snapshot.is_some() {
+            let before = self.buf.text.clone();
             self.buf.replace(r, &t);
+            if self.buf.text != before {
+                self.clear_highlights();
+            }
             self.commit_ime_snapshot();
             cx.emit(TextFieldEvent::Changed);
             cx.notify();
@@ -1262,6 +1332,9 @@ impl EntityInputHandler for TextField {
             EditIntent::Atomic
         };
         self.buf.replace(r, &t);
+        if self.buf.text != before_text {
+            self.clear_highlights();
+        }
         let (range, old_text, new_text) = TextBuf::diff_range(&before_text, &self.buf.text);
         if !old_text.is_empty() || !new_text.is_empty() {
             self.record_change(TextChange {
@@ -1311,6 +1384,7 @@ impl EntityInputHandler for TextField {
             .map(|r| r.start + range.start..r.end + range.start)
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.buf.reversed = false;
+        self.clear_highlights();
         if self.buf.marked.is_none() {
             self.commit_ime_snapshot();
         }
@@ -1580,7 +1654,9 @@ impl Render for TextField {
                 ty.ui_size_body
             };
             let fs = self.font_size.unwrap_or(default_font);
-            let lh = if is_lg && self.font_size.is_none() {
+            let lh = if let Some(h) = self.line_height {
+                h
+            } else if is_lg && self.font_size.is_none() {
                 type_scale::BODY_LARGE.line_height
             } else {
                 (fs * 1.5).round()
@@ -1606,7 +1682,9 @@ impl Render for TextField {
                 ty.ui_size_md
             };
             let fs = self.font_size.unwrap_or(default_font);
-            let lh = if is_lg && self.font_size.is_none() {
+            let lh = if let Some(h) = self.line_height {
+                h
+            } else if is_lg && self.font_size.is_none() {
                 type_scale::BODY_LARGE.line_height
             } else {
                 (fs * 1.38).round().max(18.0)

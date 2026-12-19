@@ -217,6 +217,7 @@ impl Theme {
         if contrast_ratio(theme.terminal.cursor, theme.terminal.background) < 3.0 {
             theme.terminal.cursor = r.on_surface;
         }
+        theme.palette = Some(id);
         theme
     }
 
@@ -228,6 +229,31 @@ impl Theme {
     /// The web kit's `--mk-*` semantic layer for this theme (see [`MkRoles::from_theme`]).
     pub fn mk_roles(&self) -> MkRoles {
         MkRoles::from_theme(self)
+    }
+
+    /// The exact Material 3 roles this theme paints with.
+    ///
+    /// - A theme built with [`Theme::from_palette`] returns that palette's roles for the theme's
+    ///   mode (`id.palette().roles(mode)`), untouched by the accent overrides `Colors` carries.
+    /// - The hand-tuned themes ([`Theme::dark`] / [`Theme::light`] / [`Theme::oled`]) return the roles
+    ///   of `oled`, the palette the web docs/playground set on `<html data-mk-theme="oled">`
+    ///   (`apps/playground/src/layouts/Layout.astro:44`, `css/themes/oled.css`): these themes
+    ///   reproduce that site, so components that read M3 roles (the chat background) match it.
+    ///
+    /// ```
+    /// use mk_theme::{Mode, PaletteId, Theme};
+    /// let t = Theme::from_palette(PaletteId::Blue, Mode::Dark);
+    /// assert_eq!(t.m3_roles(), *PaletteId::Blue.palette().roles(Mode::Dark));
+    /// assert_eq!(
+    ///     Theme::dark().m3_roles(),
+    ///     *PaletteId::Oled.palette().roles(Mode::Dark)
+    /// );
+    /// ```
+    pub fn m3_roles(&self) -> crate::tokens::M3Roles {
+        match self.palette {
+            Some(id) => *id.palette().roles(self.mode),
+            None => *PaletteId::Oled.palette().roles(self.mode),
+        }
     }
 }
 
@@ -408,6 +434,30 @@ mod tests {
         }
         assert!(Theme::from_palette_slug("pastel-pink", Mode::Dark).is_some());
         assert!(Theme::from_palette_slug("nope", Mode::Dark).is_none());
+    }
+
+    #[test]
+    fn m3_roles_are_the_palette_roles_or_the_web_default() {
+        for id in PaletteId::ALL {
+            for mode in [Mode::Light, Mode::Dark, Mode::Oled] {
+                let t = Theme::from_palette(id, mode);
+                assert_eq!(t.palette, Some(id));
+                assert_eq!(t.m3_roles(), *id.palette().roles(mode), "{id:?} {mode:?}");
+            }
+        }
+        for t in [Theme::dark(), Theme::light(), Theme::oled()] {
+            assert_eq!(t.palette, None);
+            assert_eq!(
+                t.m3_roles(),
+                *PaletteId::Oled.palette().roles(t.mode),
+                "{:?}",
+                t.mode
+            );
+        }
+        // The oled.css dark literals (`themes/oled.css:68,77`), the docs site's palette.
+        let d = Theme::dark().m3_roles();
+        assert_eq!(d.primary_container, 0xFFFFFF);
+        assert_eq!(d.tertiary_container, 0x181818);
     }
 
     #[test]

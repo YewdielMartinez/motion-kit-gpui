@@ -2,6 +2,7 @@
 //! example card, state cell, code block).
 
 pub mod components;
+pub mod customize;
 pub mod foundations;
 pub mod icons;
 pub mod motion;
@@ -49,6 +50,9 @@ pub const FORCED_RINGS: &[&str] = &[
     "tabs-focus-1",
     "tg-focus",
     "sl-focus",
+    "bs-focus",
+    "eq-focus",
+    "pbtn-focus",
     "sw-focus-1",
     "ck-focus",
     "rg-focus-1",
@@ -67,6 +71,8 @@ pub const FORCED_RINGS: &[&str] = &[
     "ch-focus",
     "ctt-focus",
     "rm-focus",
+    "pie-focus",
+    "radar-focus",
 ];
 
 /// Paragraphs of the selectable text demo.

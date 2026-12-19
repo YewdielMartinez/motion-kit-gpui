@@ -212,6 +212,9 @@ impl RenderOnce for SegmentedControl {
         let track = self.track.unwrap_or(c.surface_2);
         let selected_bg = self.theme.selected_fill();
         let selected_fg = self.theme.on_selected();
+        // In light mode the soft accent fill is too close to the track: outline the pill.
+        let selected_border = (self.theme.mode == mk_theme::Mode::Light)
+            .then(|| gpui::Hsla::from(c.accent).opacity(0.7));
 
         let on_change = self.on_change;
         let id = self.id;
@@ -371,7 +374,11 @@ impl RenderOnce for SegmentedControl {
             .when(self.disabled, |d| d.opacity(DISABLED_OPACITY))
             // A capsule radius of the segment's own height: the layer paints a raw quad, and a
             // radius past half its height (`Radius::FULL` = 999) left the pill invisible.
-            .child(indicator.layer(selected_bg, px(indicator_radius(height))))
+            .child(indicator.layer_outlined(
+                selected_bg,
+                selected_border,
+                px(indicator_radius(height)),
+            ))
             .children(items);
         crate::layout_probe::mark(
             root,

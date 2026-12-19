@@ -1080,6 +1080,48 @@ mod tests {
         assert!(!crate::render_log::visible("dlg"));
     }
 
+    struct SelectInDialog {
+        select: gpui::Entity<crate::Select>,
+    }
+
+    impl Render for SelectInDialog {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                Dialog::new("dlg-sel", &Theme::dark())
+                    .open(true)
+                    .child(self.select.clone()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_select_opens_inside_a_dialog(cx: &mut TestAppContext) {
+        // Both the dialog and the select's list are deferred draws: the list is deferred while
+        // the dialog's own deferred draw is being prepainted. That used to abort the app.
+        let _motion = reduced_motion_override(true);
+        let (view, vcx) = testing::open_window(cx, |_, cx| {
+            let select =
+                cx.new(|cx| {
+                    crate::Select::new("fmt", Theme::dark(), cx)
+                        .options((0..4).map(|i| {
+                            crate::SelectOption::new(format!("f{i}"), format!("Formato {i}"))
+                        }))
+                        .with_value("f0")
+                });
+            SelectInDialog { select }
+        });
+        vcx.run_until_parked();
+        testing::click_id(vcx, "fmt-trigger");
+        let select = view.read_with(vcx, |v, _| v.select.clone());
+        assert!(select.read_with(vcx, |s, _| s.is_open()));
+        render_frame(vcx);
+        let dialog = testing::bounds_of(vcx, "dlg-sel").expect("dialog");
+        let row = testing::bounds_of(vcx, "fmt-f3").expect("the list paints above the dialog");
+        assert!(dialog.intersects(&row) || row.top() >= dialog.top());
+        testing::click_id(vcx, "fmt-f3");
+        assert_eq!(select.read_with(vcx, |s, _| s.selected_index()), Some(3));
+    }
+
     #[gpui::test]
     fn dialog_sheet_opens_and_closes_idle(cx: &mut TestAppContext) {
         let _clock = freeze_clock();

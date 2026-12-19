@@ -13,7 +13,7 @@ pub mod motion;
 pub mod palette;
 pub mod tokens;
 
-pub use palette::{MkRoles, Palette, PaletteId};
+pub use palette::{M3Roles, MkRoles, Palette, PaletteId};
 
 /// One step of the Material 3 type scale (px; `weight` is the CSS weight 100..=900).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -246,6 +246,10 @@ impl Radius {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub mode: Mode,
+    /// The web kit palette this theme was built from (`Theme::from_palette`), if any. The hand-tuned
+    /// themes (`dark` / `light` / `oled`) carry `None`; [`Theme::m3_roles`] then answers with the
+    /// palette the web kit applies when nothing sets `data-mk-theme`.
+    pub palette: Option<PaletteId>,
     pub colors: Colors,
     pub terminal: TerminalColors,
     pub typography: Typography,
@@ -313,6 +317,7 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             mode: Mode::Dark,
+            palette: None,
             colors: Colors {
                 bg: rgb(0x131316),
                 surface_0: rgb(0x0D0E10),
@@ -360,6 +365,7 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             mode: Mode::Light,
+            palette: None,
             colors: Colors {
                 bg: rgb(0xFBF9FC),
                 surface_0: rgb(0xFFFFFF),
@@ -407,6 +413,7 @@ impl Theme {
     pub fn oled() -> Self {
         Self {
             mode: Mode::Oled,
+            palette: None,
             colors: Colors {
                 bg: rgb(0x000000),
                 surface_0: rgb(0x050505),

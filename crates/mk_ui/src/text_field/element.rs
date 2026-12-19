@@ -9,7 +9,7 @@ use gpui::{
     point, px, relative, size,
 };
 
-use super::{MASK, TextField};
+use super::{MASK, TextField, TextHighlight};
 
 /// The shaped line of the last frame and how it was fitted (single line).
 #[derive(Clone)]
@@ -82,37 +82,173 @@ impl Laid {
     }
 }
 
-/// Text runs for `shown`, underlining the IME composition `marked` (already in `shown` offsets).
-fn runs(shown_len: usize, base: &TextRun, marked: Option<std::ops::Range<usize>>) -> Vec<TextRun> {
-    let base = TextRun {
-        len: shown_len,
-        ..base.clone()
+/// One shaped span of the text: a byte range, the first highlight covering it (if any), and
+/// whether it belongs to the IME composition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunSpan {
+    pub range: std::ops::Range<usize>,
+    pub highlight: Option<usize>,
+    pub marked: bool,
+}
+
+/// Pure run splitter: cut `0..len` at the bounds of `highlights` and `marked`, and tag each piece
+/// with the first highlight covering it. Out-of-range bounds are clamped to `len`.
+pub(crate) fn split_runs(
+    len: usize,
+    highlights: &[std::ops::Range<usize>],
+    marked: Option<std::ops::Range<usize>>,
+) -> Vec<RunSpan> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let clip = |r: &std::ops::Range<usize>| {
+        let start = r.start.min(len);
+        let end = r.end.min(len);
+        (start < end).then_some(start..end)
     };
-    match marked {
-        Some(m) if m.end <= shown_len && m.start < m.end => [
-            TextRun {
-                len: m.start,
+    let mut cuts = vec![0usize, len];
+    for range in highlights.iter().filter_map(clip) {
+        cuts.push(range.start);
+        cuts.push(range.end);
+    }
+    if let Some(range) = marked.as_ref().and_then(clip) {
+        cuts.push(range.start);
+        cuts.push(range.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let highlight_ranges: Vec<_> = highlights.iter().filter_map(clip).collect();
+    let marked = marked.as_ref().and_then(clip);
+    let mut spans = Vec::with_capacity(cuts.len().saturating_sub(1));
+    for pair in cuts.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let highlight = highlight_ranges
+            .iter()
+            .position(|r| r.start <= start && end <= r.end);
+        let is_marked = marked
+            .as_ref()
+            .is_some_and(|m| m.start <= start && end <= m.end);
+        spans.push(RunSpan {
+            range: start..end,
+            highlight,
+            marked: is_marked,
+        });
+    }
+    spans
+}
+
+/// Text runs for `shown`, colored by `highlights` and underlining the IME composition `marked`
+/// (offsets already in `shown` bytes).
+fn runs(
+    shown_len: usize,
+    base: &TextRun,
+    marked: Option<std::ops::Range<usize>>,
+    highlights: &[(std::ops::Range<usize>, TextHighlight)],
+) -> Vec<TextRun> {
+    let ranges: Vec<_> = highlights.iter().map(|(range, _)| range.clone()).collect();
+    let marked = marked.filter(|m| m.start < m.end && m.end <= shown_len);
+    let spans = split_runs(shown_len, &ranges, marked);
+    if spans.is_empty() {
+        return vec![TextRun {
+            len: shown_len,
+            ..base.clone()
+        }];
+    }
+    spans
+        .into_iter()
+        .map(|span| {
+            let mut run = TextRun {
+                len: span.range.len(),
                 ..base.clone()
-            },
-            TextRun {
-                len: m.end - m.start,
-                underline: Some(UnderlineStyle {
+            };
+            if let Some(ix) = span.highlight {
+                run.color = highlights[ix].1.color;
+            }
+            if span.marked {
+                run.underline = Some(UnderlineStyle {
                     color: Some(base.color),
                     thickness: px(1.0),
                     wavy: false,
-                }),
-                ..base.clone()
-            },
-            TextRun {
-                len: shown_len - m.end,
-                ..base
-            },
-        ]
-        .into_iter()
-        .filter(|r| r.len > 0)
-        .collect(),
-        _ => vec![base],
+                });
+            }
+            run
+        })
+        .collect()
+}
+
+/// One visual row of a shaped [`WrappedLine`]: its local byte range, the x where the row starts in
+/// the unwrapped line, and its row index (for the y offset).
+fn wrapped_rows(line: &WrappedLine) -> Vec<(std::ops::Range<usize>, Pixels, usize)> {
+    let len = line.len();
+    let mut rows = Vec::with_capacity(line.wrap_boundaries().len() + 1);
+    let mut start = 0usize;
+    let mut row = 0usize;
+    for boundary in line.wrap_boundaries() {
+        let cut = line
+            .runs()
+            .get(boundary.run_ix)
+            .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+            .map(|glyph| glyph.index.min(len));
+        let Some(cut) = cut else { continue };
+        if cut <= start || cut > len {
+            continue;
+        }
+        let x = line.unwrapped_layout.x_for_index(start);
+        rows.push((start..cut, x, row));
+        start = cut;
+        row += 1;
     }
+    let x = line.unwrapped_layout.x_for_index(start);
+    rows.push((start..len, x, row));
+    rows
+}
+
+/// Rounded tinted quads behind each highlighted range, split per visual row so wrapped ranges
+/// follow the line breaks.
+fn highlight_backgrounds(
+    line: &WrappedLine,
+    line_start: usize,
+    highlights: &[(std::ops::Range<usize>, TextHighlight)],
+    origin_x: Pixels,
+    origin_y: Pixels,
+    line_height: Pixels,
+) -> Vec<PaintQuad> {
+    let mut quads = Vec::new();
+    let line_end = line_start + line.len();
+    let rows = wrapped_rows(line);
+    for (range, highlight) in highlights {
+        let Some(background) = highlight.background else {
+            continue;
+        };
+        let start = range.start.max(line_start);
+        let end = range.end.min(line_end);
+        if start >= end {
+            continue;
+        }
+        let local = (start - line_start)..(end - line_start);
+        for (row_range, row_start_x, row) in &rows {
+            let a = local.start.max(row_range.start);
+            let b = local.end.min(row_range.end);
+            if a >= b {
+                continue;
+            }
+            let x0 = line.unwrapped_layout.x_for_index(a) - *row_start_x;
+            let x1 = line.unwrapped_layout.x_for_index(b) - *row_start_x;
+            if x1 <= x0 {
+                continue;
+            }
+            let pad = px(2.0);
+            let bounds = Bounds::new(
+                point(origin_x + x0 - pad, origin_y + line_height * *row as f32),
+                size((x1 - x0) + pad * 2.0, line_height),
+            );
+            quads.push(fill(bounds, background).corner_radii(px(3.0)));
+        }
+    }
+    quads
 }
 
 fn base_run(style: &gpui::TextStyle, color: gpui::Rgba) -> TextRun {
@@ -138,6 +274,7 @@ pub(crate) struct LinePrepaint {
     layout: SingleLayout,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    highlight_bgs: Vec<PaintQuad>,
 }
 
 impl IntoElement for LineElement {
@@ -220,7 +357,12 @@ impl gpui::Element for LineElement {
             .as_ref()
             .filter(|_| !empty)
             .map(|m| input.offset_to_display(m.start)..input.offset_to_display(m.end));
-        let run_list = runs(shown.len(), &base, marked);
+        let highlights: &[(std::ops::Range<usize>, TextHighlight)] = if empty || input.password {
+            &[]
+        } else {
+            &input.highlights
+        };
+        let run_list = runs(shown.len(), &base, marked, highlights);
         let mut line = window
             .text_system()
             .shape_line(shown.clone(), font_size, &run_list, None);
@@ -269,6 +411,28 @@ impl gpui::Element for LineElement {
         let sel = input.offset_to_display(input.buf.sel.start)
             ..input.offset_to_display(input.buf.sel.end);
         let origin_x = bounds.left() - scroll;
+        let mut highlight_bgs = Vec::new();
+        if !empty && !input.password && !ellipsized {
+            for (range, highlight) in &input.highlights {
+                let Some(background) = highlight.background else {
+                    continue;
+                };
+                let x0 = line.x_for_index(range.start);
+                let x1 = line.x_for_index(range.end);
+                if x1 <= x0 {
+                    continue;
+                }
+                let quad = fill(
+                    Bounds::new(
+                        point(origin_x + x0 - px(2.0), bounds.top()),
+                        size((x1 - x0) + px(4.0), bounds.size.height),
+                    ),
+                    background,
+                )
+                .corner_radii(px(3.0));
+                highlight_bgs.push(quad);
+            }
+        }
         let (selection, cursor) = if ellipsized && !empty {
             (None, None)
         } else if sel.is_empty() {
@@ -306,6 +470,7 @@ impl gpui::Element for LineElement {
             },
             cursor,
             selection,
+            highlight_bgs,
         }
     }
 
@@ -332,6 +497,9 @@ impl gpui::Element for LineElement {
         }
         let (scroll, line_h) = (pre.layout.scroll_x, window.line_height());
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for quad in pre.highlight_bgs.drain(..) {
+                window.paint_quad(quad);
+            }
             if let Some(sel) = pre.selection.take() {
                 window.paint_quad(sel);
             }
@@ -417,10 +585,16 @@ impl gpui::Element for AreaElement {
             c.text
         };
         let base = base_run(&style, color);
+        let highlights: &[(std::ops::Range<usize>, TextHighlight)] = if empty || input.password {
+            &[]
+        } else {
+            &input.highlights
+        };
         let run_list = runs(
             shown.len(),
             &base,
             input.buf.marked.clone().filter(|_| !empty),
+            highlights,
         );
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_h = window.line_height();
@@ -428,6 +602,7 @@ impl gpui::Element for AreaElement {
         let max_h = line_h * input.max_lines as f32;
         let laid = input.laid.clone();
         let scroll = input.scroll.clone();
+        let revealed = input.revealed_caret.clone();
         let caret = input.buf.cursor();
 
         let measure = move |known: gpui::Size<Option<Pixels>>,
@@ -457,14 +632,18 @@ impl gpui::Element for AreaElement {
             };
             let total = l.total_height();
             let h = total.max(min_h).min(max_h);
-            // Keep the caret inside the visible part.
+            // Keep the caret inside the visible part when it moves; otherwise leave the wheel's
+            // scroll alone (re-revealing on every layout pinned the view to the caret).
             let mut s = scroll.get();
-            let cy = l.position_for_index(caret).y;
-            if cy < s {
-                s = cy;
-            }
-            if cy + line_h > s + h {
-                s = cy + line_h - h;
+            if revealed.get() != Some(caret) {
+                revealed.set(Some(caret));
+                let cy = l.position_for_index(caret).y;
+                if cy < s {
+                    s = cy;
+                }
+                if cy + line_h > s + h {
+                    s = cy + line_h - h;
+                }
             }
             scroll.set(s.max(px(0.0)).min((total - h).max(px(0.0))));
             let w = width.unwrap_or_else(|| {
@@ -502,7 +681,7 @@ impl gpui::Element for AreaElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus, theme, sel, caret, laid_rc, scroll, disabled, invalid) = {
+        let (focus, theme, sel, caret, laid_rc, scroll, disabled, invalid, password, highlights) = {
             let i = self.input.read(cx);
             (
                 i.focus.clone(),
@@ -513,6 +692,8 @@ impl gpui::Element for AreaElement {
                 i.scroll.get(),
                 i.disabled,
                 i.is_invalid(),
+                i.password,
+                i.highlights.clone(),
             )
         };
         if !disabled {
@@ -528,6 +709,22 @@ impl gpui::Element for AreaElement {
         if let Some(laid) = &laid {
             let top = bounds.top() - scroll;
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if !laid.placeholder && !password && !highlights.is_empty() {
+                    let mut y = px(0.0);
+                    for (i, line) in laid.lines.iter().enumerate() {
+                        for quad in highlight_backgrounds(
+                            line,
+                            laid.starts[i],
+                            &highlights,
+                            bounds.left(),
+                            top + y,
+                            laid.line_h,
+                        ) {
+                            window.paint_quad(quad);
+                        }
+                        y += laid.height_of(i);
+                    }
+                }
                 if !sel.is_empty() && !laid.placeholder {
                     let mut tint = accent;
                     tint.a = 0.3;

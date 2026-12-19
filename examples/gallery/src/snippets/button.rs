@@ -22,6 +22,14 @@ fn button_variants(theme: &Theme) -> impl IntoElement {
     // [/]
 }
 
+fn button_celebrate(theme: &Theme) -> impl IntoElement {
+    // [button-celebrate]
+    Button::primary("complete", theme, "Completar paso")
+        .celebrate(true)
+        .on_click(|_, _, _| {})
+    // [/]
+}
+
 fn button_states(theme: &Theme) -> impl IntoElement {
     // [button-states]
     div()

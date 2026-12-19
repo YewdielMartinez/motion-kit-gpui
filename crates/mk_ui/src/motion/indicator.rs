@@ -298,6 +298,17 @@ impl SlideIndicator {
     /// siblings and requests frames only while it moves. Put it **first** in the row. Paints nothing
     /// while no item is selected or measured.
     pub fn layer<C: Into<Hsla>>(&self, color: C, radius: Pixels) -> impl IntoElement + use<C> {
+        self.layer_outlined(color, None, radius)
+    }
+
+    /// [`SlideIndicator::layer`] with an optional 1 px `border` around the pill (light themes,
+    /// where a soft fill alone barely separates from the track).
+    pub fn layer_outlined<C: Into<Hsla>>(
+        &self,
+        color: C,
+        border: Option<Hsla>,
+        radius: Pixels,
+    ) -> impl IntoElement + use<C> {
         let this = self.clone();
         let color = color.into();
         canvas(
@@ -306,7 +317,11 @@ impl SlideIndicator {
                 let at = now();
                 if let Some(rect) = this.sync_at(bounds.origin, at) {
                     let on_window = Bounds::new(bounds.origin + rect.origin, rect.size);
-                    window.paint_quad(fill(on_window, color).corner_radii(radius));
+                    let quad = fill(on_window, color).corner_radii(radius);
+                    window.paint_quad(match border {
+                        Some(b) => quad.border_widths(px(1.0)).border_color(b),
+                        None => quad,
+                    });
                     if this.is_running_at(at) {
                         request_frame(window);
                     }

@@ -1,0 +1,517 @@
+{
+ "canvas": 512,
+ "bar_width": 10,
+ "bar_step": 15,
+ "framed_transform": {
+  "tx": 84,
+  "ty": 80,
+  "scale": 0.8
+ },
+ "mark_transform": {
+  "tx": 50,
+  "ty": 47,
+  "scale": 0.96
+ },
+ "columns": [
+  {
+   "x": 0,
+   "segments": [
+    {
+     "y": 255,
+     "height": 70,
+     "class": "w"
+    }
+   ]
+  },
+  {
+   "x": 15,
+   "segments": [
+    {
+     "y": 235,
+     "height": 125,
+     "class": "w"
+    }
+   ]
+  },
+  {
+   "x": 30,
+   "segments": [
+    {
+     "y": 220,
+     "height": 105,
+     "class": "w"
+    }
+   ]
+  },
+  {
+   "x": 45,
+   "segments": [
+    {
+     "y": 210,
+     "height": 105,
+     "class": "w"
+    },
+    {
+     "y": 330,
+     "height": 25,
+     "class": "l"
+    }
+   ]
+  },
+  {
+   "x": 60,
+   "segments": [
+    {
+     "y": 200,
+     "height": 110,
+     "class": "w"
+    },
+    {
+     "y": 320,
+     "height": 35,
+     "class": "l"
+    }
+   ]
+  },
+  {
+   "x": 75,
+   "segments": [
+    {
+     "y": 190,
+     "height": 110,
+     "class": "w"
+    },
+    {
+     "y": 315,
+     "height": 35,
+     "class": "l"
+    }
+   ]
+  },
+  {
+   "x": 90,
+   "segments": [
+    {
+     "y": 185,
+     "height": 105,
+     "class": "w"
+    },
+    {
+     "y": 310,
+     "height": 35,
+     "class": "l"
+    }
+   ]
+  },
+  {
+   "x": 105,
+   "segments": [
+    {
+     "y": 175,
+     "height": 110,
+     "class": "w"
+    },
+    {
+     "y": 300,
+     "height": 40,
+     "class": "l"
+    }
+   ]
+  },
+  {
+   "x": 120,
+   "segments": [
+    {
+     "y": 165,
+     "height": 110,
+     "class": "w"
+    },
+    {
+     "y": 290,
+     "height": 40,
+     "class": "l"
+    }
+   ]
+  },
+  {
+   "x": 135,
+   "segments": [
+    {
+     "y": 150,
+     "height": 110,
+     "class": "w"
+    },
+    {
+     "y": 275,
+     "height": 40,
+     "class": "l"
+    }
+   ]
+  },
+  {
+   "x": 150,
+   "segments": [
+    {
+     "y": 135,
+     "height": 115,
+     "class": "w"
+    },
+    {
+     "y": 265,
+     "height": 40,
+     "class": "l"
+    },
+    {
+     "y": 315,
+     "height": 95,
+     "class": "m"
+    }
+   ]
+  },
+  {
+   "x": 165,
+   "segments": [
+    {
+     "y": 120,
+     "height": 115,
+     "class": "w"
+    },
+    {
+     "y": 250,
+     "height": 40,
+     "class": "l"
+    },
+    {
+     "y": 290,
+     "height": 130,
+     "class": "m"
+    }
+   ]
+  },
+  {
+   "x": 180,
+   "segments": [
+    {
+     "y": 60,
+     "height": 35,
+     "class": "l"
+    },
+    {
+     "y": 95,
+     "height": 125,
+     "class": "w"
+    },
+    {
+     "y": 235,
+     "height": 40,
+     "class": "l"
+    },
+    {
+     "y": 275,
+     "height": 150,
+     "class": "m"
+    }
+   ]
+  },
+  {
+   "x": 195,
+   "segments": [
+    {
+     "y": 40,
+     "height": 60,
+     "class": "l"
+    },
+    {
+     "y": 100,
+     "height": 100,
+     "class": "w"
+    },
+    {
+     "y": 215,
+     "height": 50,
+     "class": "l"
+    },
+    {
+     "y": 265,
+     "height": 165,
+     "class": "m"
+    }
+   ]
+  },
+  {
+   "x": 210,
+   "segments": [
+    {
+     "y": 35,
+     "height": 70,
+     "class": "l"
+    },
+    {
+     "y": 125,
+     "height": 145,
+     "class": "l"
+    },
+    {
+     "y": 270,
+     "height": 160,
+     "class": "m"
+    }
+   ]
+  },
+  {
+   "x": 225,
+   "segments": [
+    {
+     "y": 25,
+     "height": 75,
+     "class": "l"
+    },
+    {
+     "y": 130,
+     "height": 140,
+     "class": "l"
+    },
+    {
+     "y": 270,
+     "height": 90,
+     "class": "m"
+    },
+    {
+     "y": 360,
+     "height": 65,
+     "class": "d"
+    },
+    {
+     "y": 425,
+     "height": 10,
+     "class": "m"
+    }
+   ]
+  },
+  {
+   "x": 240,
+   "segments": [
+    {
+     "y": 25,
+     "height": 65,
+     "class": "l"
+    },
+    {
+     "y": 120,
+     "height": 145,
+     "class": "l"
+    },
+    {
+     "y": 265,
+     "height": 60,
+     "class": "m"
+    },
+    {
+     "y": 325,
+     "height": 110,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 255,
+   "segments": [
+    {
+     "y": 20,
+     "height": 245,
+     "class": "l"
+    },
+    {
+     "y": 265,
+     "height": 35,
+     "class": "m"
+    },
+    {
+     "y": 300,
+     "height": 135,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 270,
+   "segments": [
+    {
+     "y": 20,
+     "height": 240,
+     "class": "l"
+    },
+    {
+     "y": 260,
+     "height": 15,
+     "class": "m"
+    },
+    {
+     "y": 275,
+     "height": 160,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 285,
+   "segments": [
+    {
+     "y": 25,
+     "height": 230,
+     "class": "l"
+    },
+    {
+     "y": 255,
+     "height": 180,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 300,
+   "segments": [
+    {
+     "y": 25,
+     "height": 220,
+     "class": "l"
+    },
+    {
+     "y": 245,
+     "height": 190,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 315,
+   "segments": [
+    {
+     "y": 20,
+     "height": 190,
+     "class": "l"
+    },
+    {
+     "y": 210,
+     "height": 5,
+     "class": "m"
+    },
+    {
+     "y": 215,
+     "height": 220,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 330,
+   "segments": [
+    {
+     "y": 10,
+     "height": 180,
+     "class": "l"
+    },
+    {
+     "y": 215,
+     "height": 215,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 345,
+   "segments": [
+    {
+     "y": 0,
+     "height": 30,
+     "class": "l"
+    },
+    {
+     "y": 40,
+     "height": 130,
+     "class": "l"
+    },
+    {
+     "y": 225,
+     "height": 205,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 360,
+   "segments": [
+    {
+     "y": 30,
+     "height": 30,
+     "class": "l"
+    },
+    {
+     "y": 70,
+     "height": 25,
+     "class": "l"
+    },
+    {
+     "y": 235,
+     "height": 190,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 375,
+   "segments": [
+    {
+     "y": 25,
+     "height": 30,
+     "class": "l"
+    },
+    {
+     "y": 70,
+     "height": 20,
+     "class": "l"
+    },
+    {
+     "y": 250,
+     "height": 170,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 390,
+   "segments": [
+    {
+     "y": 25,
+     "height": 25,
+     "class": "l"
+    },
+    {
+     "y": 265,
+     "height": 150,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 405,
+   "segments": [
+    {
+     "y": 285,
+     "height": 120,
+     "class": "d"
+    }
+   ]
+  },
+  {
+   "x": 420,
+   "segments": [
+    {
+     "y": 320,
+     "height": 65,
+     "class": "d"
+    }
+   ]
+  }
+ ]
+}

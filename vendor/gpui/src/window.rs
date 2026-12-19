@@ -36,7 +36,6 @@ use std::{
     any::{Any, TypeId},
     borrow::Cow,
     cell::{Cell, RefCell},
-    cmp,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -930,6 +929,59 @@ fn default_bounds(display_id: Option<DisplayId>, cx: &mut App) -> Bounds<Pixels>
         })
 }
 
+/// Gap between a tooltip and the element (or pointer) it describes.
+const TOOLTIP_GAP: Pixels = px(6.);
+/// Room left under the pointer for the cursor itself when the tooltip follows the mouse.
+const TOOLTIP_CURSOR_CLEARANCE: Pixels = px(20.);
+/// Distance a tooltip keeps from the window edges.
+const TOOLTIP_MARGIN: Pixels = px(4.);
+/// Elements up to this size get the tooltip centred on them; a larger one (a row, a panel) keeps
+/// it at the pointer, so it does not appear far from where the user is looking.
+const TOOLTIP_ANCHOR_MAX: Size<Pixels> = Size {
+    width: px(320.),
+    height: px(64.),
+};
+
+/// Where a tooltip of `size` goes: centred below its element (above when it does not fit below),
+/// or below the pointer when the element is unknown or large, and always inside `window`.
+fn place_tooltip(
+    mouse: Point<Pixels>,
+    anchor: Option<Bounds<Pixels>>,
+    size: Size<Pixels>,
+    window: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let anchor =
+        anchor.filter(|a| a.size.height <= TOOLTIP_ANCHOR_MAX.height && a.contains(&mouse));
+    let (center_x, below, above) = match anchor {
+        Some(a) => {
+            let x = if a.size.width <= TOOLTIP_ANCHOR_MAX.width {
+                a.center().x
+            } else {
+                mouse.x
+            };
+            (x, a.bottom() + TOOLTIP_GAP, a.top() - TOOLTIP_GAP)
+        }
+        None => (
+            mouse.x,
+            mouse.y + TOOLTIP_CURSOR_CLEARANCE,
+            mouse.y - TOOLTIP_GAP,
+        ),
+    };
+    let min_x = window.left() + TOOLTIP_MARGIN;
+    let max_x = window.right() - TOOLTIP_MARGIN - size.width;
+    let x = (center_x - size.width / 2.).min(max_x).max(min_x);
+    let fits_below = below + size.height <= window.bottom() - TOOLTIP_MARGIN;
+    let fits_above = above - size.height >= window.top() + TOOLTIP_MARGIN;
+    let y = if fits_below || !fits_above {
+        below
+            .min(window.bottom() - TOOLTIP_MARGIN - size.height)
+            .max(window.top())
+    } else {
+        above - size.height
+    };
+    Bounds::new(point(x, y), size)
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -1139,12 +1191,12 @@ impl Window {
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
-                                return Some(*area);
-                            }
-                        }
-                        None
+                        // WM_NCHITTEST arrives before the mouse-move that would refresh
+                        // `mouse_hit_test`, and once the cursor is over a caption area Windows
+                        // stops sending client mouse-moves; hit-test the live cursor instead of
+                        // the last known one so drag areas answer reliably.
+                        let position = window.platform_window.mouse_position();
+                        window.window_control_area_at(position)
                     })
                     .log_err()
                     .unwrap_or(None)
@@ -2044,10 +2096,7 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
 
-        let mut sorted_deferred_draws =
-            (0..self.next_frame.deferred_draws.len()).collect::<SmallVec<[_; 8]>>();
-        sorted_deferred_draws.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
-        self.prepaint_deferred_draws(&sorted_deferred_draws, cx);
+        let sorted_deferred_draws = self.prepaint_deferred_draws(cx);
 
         let mut prompt_element = None;
         let mut active_drag_element = None;
@@ -2106,36 +2155,16 @@ impl Window {
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
 
-            let mut tooltip_bounds =
-                Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
             let window_bounds = Bounds {
                 origin: Point::default(),
                 size: self.viewport_size(),
             };
-
-            if tooltip_bounds.right() > window_bounds.right() {
-                let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
-                if new_x >= Pixels::ZERO {
-                    tooltip_bounds.origin.x = new_x;
-                } else {
-                    tooltip_bounds.origin.x = cmp::max(
-                        Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
-                    );
-                }
-            }
-
-            if tooltip_bounds.bottom() > window_bounds.bottom() {
-                let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
-                if new_y >= Pixels::ZERO {
-                    tooltip_bounds.origin.y = new_y;
-                } else {
-                    tooltip_bounds.origin.y = cmp::max(
-                        Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
-                    );
-                }
-            }
+            let tooltip_bounds = place_tooltip(
+                mouse_position,
+                tooltip_request.tooltip.anchor_bounds,
+                tooltip_size,
+                window_bounds,
+            );
 
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
@@ -2159,41 +2188,57 @@ impl Window {
         None
     }
 
-    fn prepaint_deferred_draws(&mut self, deferred_draw_indices: &[usize], cx: &mut App) {
+    /// Prepaints the deferred draws in rounds: a deferred element (a dialog) may itself defer one
+    /// (a select's menu inside it), which lands in the next round and paints above its parent.
+    /// Returns the paint order: each round sorted by priority, rounds in nesting order.
+    fn prepaint_deferred_draws(&mut self, cx: &mut App) -> SmallVec<[usize; 8]> {
         assert_eq!(self.element_id_stack.len(), 0);
 
-        let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
-        for deferred_draw_ix in deferred_draw_indices {
-            let deferred_draw = &mut deferred_draws[*deferred_draw_ix];
-            self.element_id_stack
-                .clone_from(&deferred_draw.element_id_stack);
-            self.text_style_stack
-                .clone_from(&deferred_draw.text_style_stack);
-            self.next_frame
-                .dispatch_tree
-                .set_active_node(deferred_draw.parent_node);
+        let mut order = SmallVec::<[usize; 8]>::new();
+        let mut start = 0;
+        let mut depth = 0;
+        while start < self.next_frame.deferred_draws.len() {
+            assert!(depth < 10, "deferred draws nested more than 10 levels");
+            depth += 1;
+            let end = self.next_frame.deferred_draws.len();
+            let mut round = (start..end).collect::<SmallVec<[usize; 8]>>();
+            round.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
+            for &ix in &round {
+                let deferred_draw = &mut self.next_frame.deferred_draws[ix];
+                let mut element = deferred_draw.element.take();
+                let (view, offset, parent_node) = (
+                    deferred_draw.current_view,
+                    deferred_draw.absolute_offset,
+                    deferred_draw.parent_node,
+                );
+                let reuse_range = deferred_draw.prepaint_range.clone();
+                self.element_id_stack
+                    .clone_from(&deferred_draw.element_id_stack);
+                self.text_style_stack
+                    .clone_from(&deferred_draw.text_style_stack);
+                self.next_frame.dispatch_tree.set_active_node(parent_node);
 
-            let prepaint_start = self.prepaint_index();
-            if let Some(element) = deferred_draw.element.as_mut() {
-                self.with_rendered_view(deferred_draw.current_view, |window| {
-                    window.with_absolute_element_offset(deferred_draw.absolute_offset, |window| {
-                        element.prepaint(window, cx)
-                    });
-                })
-            } else {
-                self.reuse_prepaint(deferred_draw.prepaint_range.clone());
+                let prepaint_start = self.prepaint_index();
+                if let Some(element) = element.as_mut() {
+                    self.with_rendered_view(view, |window| {
+                        window.with_absolute_element_offset(offset, |window| {
+                            element.prepaint(window, cx)
+                        });
+                    })
+                } else {
+                    self.reuse_prepaint(reuse_range);
+                }
+                let prepaint_end = self.prepaint_index();
+                let deferred_draw = &mut self.next_frame.deferred_draws[ix];
+                deferred_draw.element = element;
+                deferred_draw.prepaint_range = prepaint_start..prepaint_end;
             }
-            let prepaint_end = self.prepaint_index();
-            deferred_draw.prepaint_range = prepaint_start..prepaint_end;
+            order.extend(round);
+            start = end;
+            self.element_id_stack.clear();
+            self.text_style_stack.clear();
         }
-        assert_eq!(
-            self.next_frame.deferred_draws.len(),
-            0,
-            "cannot call defer_draw during deferred drawing"
-        );
-        self.next_frame.deferred_draws = deferred_draws;
-        self.element_id_stack.clear();
-        self.text_style_stack.clear();
+        order
     }
 
     fn paint_deferred_draws(&mut self, deferred_draw_indices: &[usize], cx: &mut App) {
@@ -3321,6 +3366,18 @@ impl Window {
         };
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
+    }
+
+    /// The window control area (drag, minimize, maximize, close) the platform would report at
+    /// `position` in the last rendered frame, or `None` for client area. Interactive elements that
+    /// `occlude()` hide the areas below them.
+    pub fn window_control_area_at(&self, position: Point<Pixels>) -> Option<WindowControlArea> {
+        let hit = self.rendered_frame.hit_test(position);
+        self.rendered_frame
+            .window_control_hitboxes
+            .iter()
+            .find(|(_, hitbox)| hit.ids.contains(&hitbox.id))
+            .map(|(area, _)| *area)
     }
 
     /// Set a hitbox which will act as a control area of the platform window.
@@ -5104,5 +5161,69 @@ pub fn outline(
         border_widths: (1.).into(),
         border_color: border_color.into(),
         border_style,
+    }
+}
+
+#[cfg(test)]
+mod tooltip_placement_tests {
+    use super::*;
+
+    fn window() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))
+    }
+
+    #[test]
+    fn a_small_element_gets_the_tooltip_centred_below_it() {
+        let button = Bounds::new(point(px(100.), px(10.)), size(px(24.), px(24.)));
+        let b = place_tooltip(
+            point(px(105.), px(20.)),
+            Some(button),
+            size(px(80.), px(24.)),
+            window(),
+        );
+        assert_eq!(b.origin, point(px(72.), px(40.)));
+    }
+
+    #[test]
+    fn it_goes_above_when_it_does_not_fit_below() {
+        let button = Bounds::new(point(px(100.), px(570.)), size(px(24.), px(24.)));
+        let b = place_tooltip(
+            point(px(105.), px(580.)),
+            Some(button),
+            size(px(80.), px(24.)),
+            window(),
+        );
+        assert_eq!(b.bottom(), px(564.));
+    }
+
+    #[test]
+    fn it_stays_inside_the_window_horizontally() {
+        let button = Bounds::new(point(px(780.), px(10.)), size(px(20.), px(20.)));
+        let b = place_tooltip(
+            point(px(790.), px(15.)),
+            Some(button),
+            size(px(200.), px(24.)),
+            window(),
+        );
+        assert_eq!(b.right(), px(796.));
+    }
+
+    #[test]
+    fn a_tall_element_or_none_keeps_it_under_the_pointer_clear_of_the_cursor() {
+        let row = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(300.)));
+        let b = place_tooltip(
+            point(px(400.), px(100.)),
+            Some(row),
+            size(px(100.), px(24.)),
+            window(),
+        );
+        assert_eq!(b.origin, point(px(350.), px(120.)));
+        let b = place_tooltip(
+            point(px(400.), px(100.)),
+            None,
+            size(px(100.), px(24.)),
+            window(),
+        );
+        assert_eq!(b.origin, point(px(350.), px(120.)));
     }
 }

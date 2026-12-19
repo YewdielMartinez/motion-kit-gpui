@@ -140,7 +140,7 @@ pub static REGISTRY: &[PageDef] = &[
         same("Button"),
         components::button::render,
     )
-    .snippets(&["button-variants", "button-states"]),
+    .snippets(&["button-variants", "button-states", "button-celebrate"]),
     PageDef::new(
         "action-button",
         Components,
@@ -155,8 +155,23 @@ pub static REGISTRY: &[PageDef] = &[
         components::loading_button::render,
     )
     .snippets(&["loading-button"]),
+    PageDef::new(
+        "like-button",
+        Components,
+        same("LikeButton"),
+        components::like_button::render,
+    )
+    .aliases(&["like", "me-gusta"])
+    .snippets(&["like-button"]),
     PageDef::new("pill", Components, same("Pill"), components::pill::render)
         .snippets(&["pill-tabs", "pill-nav"]),
+    PageDef::new(
+        "pill-button",
+        Components,
+        same("PillButton"),
+        components::pill_button::render,
+    )
+    .snippets(&["pill-button", "pill-button-expand"]),
     PageDef::new(
         "icon-button",
         Components,
@@ -207,6 +222,30 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .aliases(&["range-slider"])
     .snippets(&["slider", "range-slider"]),
+    PageDef::new(
+        "bidirectional-slider",
+        Components,
+        same("BidirectionalSlider"),
+        components::bidirectional_slider::render,
+    )
+    .aliases(&["bislider", "balance-slider"])
+    .snippets(&["bidirectional-slider"]),
+    PageDef::new(
+        "bar-slider",
+        Components,
+        same("BarSlider"),
+        components::bar_slider::render,
+    )
+    .aliases(&["equalizer-slider", "equalizer"])
+    .snippets(&["bar-slider"]),
+    PageDef::new(
+        "slide-confirm",
+        Components,
+        same("SlideConfirm"),
+        components::slide_confirm::render,
+    )
+    .aliases(&["slideconfirm", "slide_confirm", "slide-to-confirm"])
+    .snippets(&["slide-confirm"]),
     PageDef::new(
         "number-stepper",
         Components,
@@ -537,6 +576,22 @@ pub static REGISTRY: &[PageDef] = &[
     .aliases(&["pagedots", "page_dots", "morphing-page-dots"])
     .snippets(&["page-dots"]),
     PageDef::new(
+        "star-rating",
+        Components,
+        same("StarRating"),
+        components::star_rating::render,
+    )
+    .aliases(&["stars", "star_rating", "star"])
+    .snippets(&["star-rating"]),
+    PageDef::new(
+        "rating-scale",
+        Components,
+        same("RatingScale"),
+        components::rating_scale::render,
+    )
+    .aliases(&["rating_scale", "nps", "scale"])
+    .snippets(&["rating-scale", "rating-scale-sentiment"]),
+    PageDef::new(
         "drilldown-menu",
         Components,
         same("DrilldownMenu"),
@@ -675,6 +730,41 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .aliases(&["charttooltip"])
     .snippets(&["chart-tooltip"]),
+    PageDef::new("chat", Components, same("Chat"), components::chat::render).snippets(&[
+        "chat",
+        "chat-colors",
+        "chat-metrics",
+        "chat-full",
+    ]),
+    PageDef::new(
+        "chat-background",
+        Components,
+        same("ChatBackground"),
+        components::chat_background::render,
+    )
+    .aliases(&["chat-bg", "chatbackground"])
+    .snippets(&[
+        "chat-background",
+        "chat-background-configured",
+        "chat-background-options",
+        "chat-background-live",
+    ]),
+    PageDef::new(
+        "pie-chart",
+        Components,
+        same("PieChart"),
+        components::pie_chart::render,
+    )
+    .aliases(&["pie", "piechart", "donut"])
+    .snippets(&["pie-chart"]),
+    PageDef::new(
+        "radar-chart",
+        Components,
+        same("RadarChart"),
+        components::radar_chart::render,
+    )
+    .aliases(&["radar", "radarchart"])
+    .snippets(&["radar-chart"]),
     PageDef::new(
         "radial-meter",
         Components,
@@ -705,6 +795,14 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .aliases(&["hovercard"])
     .snippets(&["hover-card"]),
+    PageDef::new(
+        "hold-button",
+        Components,
+        same("HoldButton"),
+        components::hold_button::render,
+    )
+    .aliases(&["holdbutton", "hold_button", "hold-confirm"])
+    .snippets(&["hold-button"]),
     PageDef::new(
         "attachments",
         Components,
@@ -743,6 +841,38 @@ pub static REGISTRY: &[PageDef] = &[
     )
     .aliases(&["agentdots", "voice-dots"])
     .snippets(&["agent-dots"]),
+    PageDef::new(
+        "ai-mascot",
+        Components,
+        same("AiMascot"),
+        components::ai_mascot::render,
+    )
+    .aliases(&["aimascot", "assistant", "mascot"])
+    .snippets(&["ai-mascot"]),
+    PageDef::new(
+        "voice-aura",
+        Components,
+        same("VoiceAura"),
+        components::voice_aura::render,
+    )
+    .aliases(&["voiceaura", "aura"])
+    .snippets(&["voice-aura", "voice-aura-colors", "voice-aura-show"]),
+    PageDef::new(
+        "waveform-player",
+        Components,
+        same("WaveformPlayer"),
+        components::waveform_player::render,
+    )
+    .aliases(&["waveform", "waveformplayer", "wave_player"])
+    .snippets(&["waveform-player"]),
+    PageDef::new(
+        "voice-message-bubble",
+        Components,
+        same("VoiceMessageBubble"),
+        components::voice_message_bubble::render,
+    )
+    .aliases(&["voice-message", "voicemessage", "voice_bubble"])
+    .snippets(&["voice-message-bubble"]),
     // --- Paneles -------------------------------------------------------------------------
     PageDef::new(
         "paneles",

@@ -221,3 +221,23 @@ ningún asistente como coautor. Cada agente deja sus cambios sin commitear, list
 un mensaje de commit en su informe. El trabajo en paralelo sigue siendo seguro porque cada agente tiene
 archivos propios (reglas de arriba); el integrador de cada lote revisa el conjunto antes de que el
 usuario lo commitee.
+
+## Pendiente: traer al kit lo nuevo de Selachi y Dronte (decisión del usuario, 2026-12-19)
+
+motion-kit-gpui es la base común del workspace del usuario: todos sus proyectos deben compartir la misma
+línea de diseño. Los iconos y componentes nuevos que nazcan en Selachi o en Dronte se mueven aquí y las
+apps pasan a usarlos desde el kit, sin copias locales.
+
+1. Inventario de lo que no es propio de cada app:
+   - Iconos (en sus dos estilos, píxel y línea): `dronte/assets/icons` y `icons-stroke` (shield,
+     diagram, maximize-editor, maximize-results, new-query, export, format-*, type-*, engine-*…) y
+     los iconos propios de Selachi en `ui_kit`.
+   - Componentes: barras compactas (`dronte_app::widgets::compact`), popover anclado al botón con
+     cierre por interruptor, rejilla de tarjetas para elegir una opción, altos de fila derivados
+     de la tipografía (`widgets::rows`), cabecera plegable de lista con «Quitar terminadas»
+     (delegaciones de Selachi) y lo equivalente en `ui_kit` de Selachi.
+2. Portar cada pieza a `mk_icons` / `mk_ui` con su test y su entrada en la galería y en
+   `docs/inventario-componentes.md`.
+3. Cambiar Selachi y Dronte para que usen la versión del kit y borrar las copias locales.
+
+Sin commit ni push: los hace el usuario.

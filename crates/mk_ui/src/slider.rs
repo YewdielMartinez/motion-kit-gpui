@@ -62,6 +62,12 @@ const BUBBLE_POP_OUT: Duration = Duration::from_millis(200);
 const BUBBLE_HIDE_DELAY: Duration = Duration::from_millis(350);
 /// The bubble's gap above the thumb (`bottom: calc(100% + 10px)`).
 const BUBBLE_GAP: f32 = 10.0;
+/// Origin notch width (`width: 2px`, `bidirectional-slider.css:55`).
+const ORIGIN_NOTCH_W: f32 = 2.0;
+/// Crossing the origin pops its notch: `fromTo(notch, { scale: 1.8 }, { scale: 1, duration: 0.5,
+/// ease: 'elastic.out(1, 0.4)' })` (`bidirectional-slider/engine.ts:192,175`).
+const ORIGIN_BUMP_SCALE: f32 = 1.8;
+const ORIGIN_BUMP: Duration = Duration::from_millis(500);
 
 /// Moves `shown` toward `target` (a `0..=1` fraction): tight while `dragging`, a `SWATCH` glide
 /// otherwise. A no-op while the target is unchanged.
@@ -81,6 +87,24 @@ pub(crate) fn nudge_scale_at(nudged_at: Option<Instant>, at: Instant) -> f32 {
         return 1.0;
     }
     THUMB_NUDGE_SCALE + (1.0 - THUMB_NUDGE_SCALE) * ease::CLICK.solve(t)
+}
+
+/// Whether a move from `before` to `value` crosses the origin or lands on it
+/// (`(before - origin) * (value - origin) < 0 || (before !== origin && value === origin)`,
+/// `bidirectional-slider/engine.ts:192`). Pure, so it is unit tested.
+pub(crate) fn origin_crossed(before: f32, value: f32, origin: f32) -> bool {
+    (before - origin) * (value - origin) < 0.0 || (before != origin && value == origin)
+}
+
+/// The origin-notch bump at `at`: `scale 1.8 -> 1`, 0.5 s `elastic.out(1, 0.4)`
+/// (`bidirectional-slider/engine.ts:175,192`). `1.0` without a bump.
+pub(crate) fn origin_bump_scale_at(bumped_at: Option<Instant>, at: Instant) -> f32 {
+    let Some(start) = bumped_at else { return 1.0 };
+    let t = motion::progress(start, ORIGIN_BUMP, at);
+    if t >= 1.0 {
+        return 1.0;
+    }
+    ORIGIN_BUMP_SCALE + (1.0 - ORIGIN_BUMP_SCALE) * motion::elastic_out(1.0, 0.4).solve(t)
 }
 
 actions!(
@@ -412,6 +436,10 @@ struct SliderState {
     /// The fraction drawn now (it trails the value while gliding).
     shown: Tween<f32>,
     nudged_at: Option<Instant>,
+    /// The value of the previous render, to detect an origin crossing.
+    origin_prev: f32,
+    /// The last origin crossing, which pops the notch.
+    origin_bumped_at: Option<Instant>,
     bubble: BubbleState,
 }
 
@@ -433,6 +461,7 @@ pub struct Slider {
     max: f32,
     value: f32,
     default: Option<f32>,
+    origin: Option<f32>,
     step: Option<f32>,
     width: f32,
     focusable: bool,
@@ -453,6 +482,7 @@ impl Slider {
             max: 1.0,
             value: 0.0,
             default: None,
+            origin: None,
             step: None,
             width: 200.0,
             focusable: true,
@@ -491,6 +521,15 @@ impl Slider {
     /// Marks the factory default on the track; double clicking restores it.
     pub fn default_value(mut self, default: f32) -> Self {
         self.default = Some(default);
+        self
+    }
+
+    /// Grows the fill from `origin` toward the value instead of from the track's start (the web
+    /// `bidirectional-slider`, `engine.ts:147-152`), and draws a notch at the origin that pops
+    /// (0.5 s `elastic.out(1, 0.4)`) when crossing it. Additive: without it the fill runs from the
+    /// start, as before.
+    pub fn origin(mut self, origin: f32) -> Self {
+        self.origin = Some(origin);
         self
     }
 
@@ -541,6 +580,7 @@ impl RenderOnce for Slider {
         let ring = self.theme.focus_ring();
         let t = self.fraction(self.value);
         let default_t = self.default.map(|d| self.fraction(d));
+        let origin_t = self.origin.map(|o| self.fraction(o));
         let (min, max, step, default, width, disabled) = (
             self.min,
             self.max,
@@ -563,17 +603,20 @@ impl RenderOnce for Slider {
         );
         let initial_show = self.bubble && self.bubble_always;
         let theme = self.theme;
+        let origin = self.origin;
         let state_entity = window.use_keyed_state(state_key, cx, |_, _| SliderState {
             pressed: false,
             dragging: false,
             thumb_scale: Tween::new(1.0),
             shown: Tween::new(t),
             nudged_at: None,
+            origin_prev: self.value,
+            origin_bumped_at: None,
             bubble: BubbleState::new(formatted.as_ref(), initial_show, &theme),
         });
         let has_drag = cx.has_active_drag();
         let at = motion::now();
-        let (shown_t, thumb_scale, bubble_el) = state_entity.update(cx, |s, _| {
+        let (shown_t, thumb_scale, origin_bump, bubble_el) = state_entity.update(cx, |s, _| {
             if s.dragging && !has_drag {
                 s.dragging = false;
                 s.pressed = false;
@@ -596,6 +639,19 @@ impl RenderOnce for Slider {
                 motion::request_frame(window);
             }
             let thumb_scale = s.thumb_scale.tick(window) * nudge;
+            let origin_bump = if let Some(origin) = origin {
+                if !motion::reduced_motion() && origin_crossed(s.origin_prev, self.value, origin) {
+                    s.origin_bumped_at = Some(at);
+                }
+                s.origin_prev = self.value;
+                let scale = origin_bump_scale_at(s.origin_bumped_at, at);
+                if scale != 1.0 {
+                    motion::request_frame(window);
+                }
+                scale
+            } else {
+                1.0
+            };
             let should_show =
                 self.bubble && (self.bubble_always || pressed || (!disabled && is_focused));
             let bubble = if self.bubble {
@@ -604,7 +660,7 @@ impl RenderOnce for Slider {
             } else {
                 None
             };
-            (shown_t, thumb_scale, bubble)
+            (shown_t, thumb_scale, origin_bump, bubble)
         });
 
         let on_change = self.on_change;
@@ -648,8 +704,12 @@ impl RenderOnce for Slider {
         let down_bounds = bounds_cell.clone();
         let inner_w = (width - KNOB).max(0.0);
         let thumb_cx = KNOB / 2.0 + inner_w * shown_t;
-        // A single value's fill runs from the track's start to the thumb centre.
-        let fill_w = if shown_t > 0.0 { thumb_cx } else { 0.0 };
+        let origin_cx = origin_t.map(|ot| KNOB / 2.0 + inner_w * ot);
+        // A single value's fill runs from the track's start (or the origin) to the thumb centre.
+        let (fill_left, fill_w) = match origin_cx {
+            Some(ox) => (thumb_cx.min(ox), (thumb_cx - ox).abs()),
+            None => (0.0, if shown_t > 0.0 { thumb_cx } else { 0.0 }),
+        };
         let track_top = (HEIGHT - TRACK_H) / 2.0;
 
         let st_down = state_entity.clone();
@@ -696,12 +756,26 @@ impl RenderOnce for Slider {
                 d.child(
                     div()
                         .absolute()
-                        .left_0()
+                        .left(px(fill_left))
                         .top(px(track_top))
                         .h(px(TRACK_H))
                         .w(px(fill_w))
                         .rounded_full()
                         .bg(c.accent),
+                )
+            })
+            // Origin notch (`width: 2px`, `background: text 30 %`, pops on crossing).
+            .when_some(origin_cx, |d, ox| {
+                let w = ORIGIN_NOTCH_W * origin_bump;
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(ox - w / 2.0))
+                        .top(px(track_top - 2.0))
+                        .w(px(w))
+                        .h(px(TRACK_H + 4.0))
+                        .rounded(px(1.0))
+                        .bg(Rgba { a: 0.30, ..c.text }),
                 )
             })
             // Default mark.
@@ -1343,6 +1417,31 @@ mod tests {
         assert_eq!(default_format(-0.001, -10.0, 10.0, Some(1.0)), "0");
     }
 
+    #[test]
+    fn origin_crossed_detects_crossing_and_arrival() {
+        assert!(!origin_crossed(10.0, 20.0, 0.0), "same side");
+        assert!(origin_crossed(-5.0, 5.0, 0.0), "crosses upward");
+        assert!(origin_crossed(5.0, -5.0, 0.0), "crosses downward");
+        assert!(origin_crossed(10.0, 0.0, 0.0), "arrives at origin");
+        assert!(
+            !origin_crossed(0.0, 10.0, 0.0),
+            "leaving origin does not pop"
+        );
+        assert!(!origin_crossed(0.0, 0.0, 0.0));
+        // Origin not at zero.
+        assert!(origin_crossed(40.0, 60.0, 50.0));
+    }
+
+    #[test]
+    fn origin_bump_starts_above_one_and_settles() {
+        let at = Instant::now();
+        assert_eq!(origin_bump_scale_at(None, at), 1.0);
+        let s = origin_bump_scale_at(Some(at), at);
+        assert!((s - ORIGIN_BUMP_SCALE).abs() < 1e-4, "starts at 1.8");
+        let s = origin_bump_scale_at(Some(at), at + ORIGIN_BUMP);
+        assert_eq!(s, 1.0, "settles at 1 after 0.5 s");
+    }
+
     type BuildFn = Box<dyn Fn(&mut Window, &mut Context<Host>) -> AnyElement>;
     use gpui::AnyElement;
 
@@ -1468,6 +1567,36 @@ mod tests {
         let _reduced = mtest::reduced_motion_override(true);
         testing::press(vcx, "right");
         assert_eq!(v.get(), 60.0);
+        mtest::assert_idle(vcx);
+    }
+
+    #[gpui::test]
+    fn slider_with_origin_keys_glide_and_settle_idle(cx: &mut TestAppContext) {
+        let _clock = mtest::freeze_clock();
+        let t = Theme::dark();
+        let v = Rc::new(Cell::new(-40.0f32));
+        let vv = v.clone();
+        let (_h, vcx) = open_host(cx, move |_, _| {
+            let v2 = vv.clone();
+            Slider::new("sl-origin", &t)
+                .range(-100.0, 100.0)
+                .value(vv.get())
+                .origin(0.0)
+                .step(10.0)
+                .on_change(move |x, w, _| {
+                    v2.set(x);
+                    w.refresh();
+                })
+                .into_any_element()
+        });
+        mtest::assert_idle(vcx);
+
+        // Tab focuses; four steps from -40 reach the origin (pop) and then +10.
+        testing::press(vcx, "tab right");
+        assert_eq!(v.get(), -30.0);
+        testing::press(vcx, "right right right right");
+        assert_eq!(v.get(), 10.0, "crossed the origin");
+        mtest::settle(vcx);
         mtest::assert_idle(vcx);
     }
 

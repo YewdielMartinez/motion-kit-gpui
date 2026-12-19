@@ -26,6 +26,8 @@
 
 mod motion;
 mod paint;
+mod pie;
+mod radar;
 mod scale;
 
 use std::cell::Cell;
@@ -55,6 +57,8 @@ use crate::layout_probe::{self, BoxKind};
 use crate::motion as kit_motion;
 
 pub use self::motion::CHART_ENTER_DURATION;
+pub use self::pie::{PieChart, PieSlice};
+pub use self::radar::{RadarChart, RadarGrid, RadarSeries};
 pub use self::scale::{
     ChartDomain, compute_chart_domain, contiguous_runs, nearest_point_index, value_to_y, x_of_index,
 };

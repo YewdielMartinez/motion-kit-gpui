@@ -111,6 +111,17 @@ fn bubble_colors(theme: &Theme) -> (Rgba, Rgba, Rgba) {
     (bg, fg, border)
 }
 
+/// Average glyph advance of the tooltip font as a fraction of its size (DM Sans/Inter ≈ 0.55).
+const AVG_GLYPH: f32 = 0.55;
+/// Horizontal padding + border of the bubble, in px.
+const BUBBLE_CHROME_X: f32 = 10.4 * 2.0 + 2.0;
+
+/// Width of a wrapping bubble: the longest line's estimated width, never wider than `limit`.
+fn wrapped_width(text: &str, limit: f32) -> f32 {
+    let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
+    (longest * TEXT_SIZE * AVG_GLYPH + BUBBLE_CHROME_X).min(limit)
+}
+
 fn bubble_box(theme: &Theme, text: &SharedString, max_width: Option<f32>, opacity: f32) -> Div {
     let (bg, fg, border) = bubble_colors(theme);
     let ty = theme.typography;
@@ -119,10 +130,14 @@ fn bubble_box(theme: &Theme, text: &SharedString, max_width: Option<f32>, opacit
     let short =
         max_width.is_none() && !text.contains('\n') && text.chars().count() <= SINGLE_LINE_CHARS;
     let limit = max_width.unwrap_or(MAX_W);
+    // gpui lays tooltips out at min-content, so a bare `max_w` collapses a long hint into a column
+    // of single words; a definite width (estimated from the longest line, capped at `limit`) keeps
+    // the wrap at the intended width.
+    let wrap_width = wrapped_width(text, limit);
     div()
         .relative()
         .when(short, |d| d.whitespace_nowrap())
-        .when(!short, |d| d.max_w(px(limit)))
+        .when(!short, |d| d.w(px(wrap_width)))
         .px(px(10.4))
         .py(px(6.4))
         .rounded(px(Radius::XS))
@@ -1208,6 +1223,20 @@ mod tests {
         settle,
     };
     use crate::testing::{bounds_of, open_window, press};
+
+    #[test]
+    fn long_hint_gets_a_definite_width_capped_at_the_limit() {
+        // Tooltips are laid out at min-content; without a definite width a long hint collapses
+        // to its widest word.
+        let long =
+            "Pide la contraseña de la conexión antes de ejecutar cualquier escritura en producción";
+        assert_eq!(wrapped_width(long, MAX_W), MAX_W);
+        let medium = "Filtra campos por nombre; empieza con > para buscar en valores";
+        let w = wrapped_width(medium, MAX_W);
+        assert!(w > 200.0 && w <= MAX_W, "{w}");
+        // Width follows the longest line, not the whole text.
+        assert!(wrapped_width("corta\notra", MAX_W) < 100.0);
+    }
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)

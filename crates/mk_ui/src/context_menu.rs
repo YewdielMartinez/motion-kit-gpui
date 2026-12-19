@@ -180,6 +180,7 @@ pub struct ContextMenu {
     target: Option<AnyElement>,
     items: Vec<MenuItem>,
     density: MenuDensity,
+    max_height: Option<f32>,
     fill: bool,
     focusable: bool,
     disabled: bool,
@@ -195,6 +196,7 @@ impl ContextMenu {
             target: None,
             items: Vec::new(),
             density: MenuDensity::Default,
+            max_height: None,
             fill: false,
             focusable: false,
             disabled: false,
@@ -223,6 +225,12 @@ impl ContextMenu {
     /// Row height and corner-radius preset.
     pub fn density(mut self, density: MenuDensity) -> Self {
         self.density = density;
+        self
+    }
+
+    /// Maximum panel height before the list scrolls (default: the menu's `360.0`).
+    pub fn max_height(mut self, max_height: f32) -> Self {
+        self.max_height = Some(max_height);
         self
     }
 
@@ -358,8 +366,11 @@ impl RenderOnce for ContextMenu {
         }
         let handle_close = self.handle.clone();
         let st_close = state;
-        Menu::new(SharedString::from(format!("{id}-menu")), &theme)
-            .open(open && enabled)
+        let mut menu = Menu::new(SharedString::from(format!("{id}-menu")), &theme);
+        if let Some(h) = self.max_height {
+            menu = menu.max_height(h);
+        }
+        menu.open(open && enabled)
             .anchor_at(Some(Bounds::new(anchor, size(px(0.0), px(0.0)))))
             .fill(self.fill)
             .density(self.density)
@@ -716,6 +727,54 @@ mod tests {
         assert_eq!(
             view.read_with(vcx, |h, _| h.log.borrow().clone()),
             ["delete"]
+        );
+    }
+
+    struct LongHost {
+        max_height: Option<f32>,
+    }
+
+    impl Render for LongHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let t = Theme::dark();
+            let items = (0..16).map(|i| MenuItem::action(format!("i{i}"), format!("Acción {i}")));
+            let mut menu = ContextMenu::new("long", &t)
+                .fill(true)
+                .items(items)
+                .target(div().size_full());
+            if let Some(h) = self.max_height {
+                menu = menu.max_height(h);
+            }
+            div().size_full().relative().child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w(px(200.0))
+                    .h(px(60.0))
+                    .child(menu),
+            )
+        }
+    }
+
+    fn long_menu_span(cx: &mut TestAppContext, max_height: Option<f32>) -> f32 {
+        let _r = reduced_motion_override(true);
+        let (_view, vcx) = testing::open_window(cx, move |_, _| LongHost { max_height });
+        right_click(vcx, point(px(20.0), px(10.0)));
+        assert!(
+            testing::bounds_of(vcx, "long-menu-i0").is_some(),
+            "menu opened"
+        );
+        let panel = testing::bounds_of(vcx, "menu-panel").expect("menu panel");
+        f32::from(panel.size.height)
+    }
+
+    #[gpui::test]
+    fn a_raised_max_height_shows_every_row_of_a_long_menu(cx: &mut TestAppContext) {
+        let span = long_menu_span(cx, Some(640.0));
+        assert!(
+            span > 450.0,
+            "16 rows shown without the 360 px clamp: {span}"
         );
     }
 }

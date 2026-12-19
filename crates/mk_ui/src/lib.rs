@@ -28,7 +28,7 @@
 //! | Text | [`SelectableText`] + [`SelectionGroup`] (drag, word and paragraph selection, `Ctrl+C`, `Ctrl+A`, links) |
 //! | Lists | [`VirtualList`], [`ListRow`], [`RadioRow`], [`FocusCard`], [`EmptyState`], [`DropZone`] |
 //! | Layout | [`Toolbar`] ([`ToolbarItem`]), [`Breadcrumb`] ([`BreadcrumbItem`]), [`ScrollArea`] ([`ScrollAxis`]), [`Resizable`] ([`ResizablePane`], [`SplitDirection`]), [`SplitView`], [`Pagination`], [`StepIndicator`] + [`Steps`] ([`StepItem`], [`StepLayout`]), [`SectionLabel`], [`Card`], [`Disclosure`], [`Accordion`] ([`AccordionMode`], [`AccordionItem`]), [`MeasuredWidth`] + [`WidthClass`] |
-//! | Motion | [`motion`] (all of it; the main items are also at the crate root): values [`Tween`], [`SpringValue`], [`Stagger`]; element effects [`press_squash`], [`shake`], [`ring_pulse`], [`enter`] / [`exit`] ([`Enter`], [`Exit`]), [`collapse`]; text [`RollingText`], [`TweenNumber`], [`NumberFormat`]; origin [`SlideIndicator`] ([`IndicatorMotion`]), [`Morph`]; canvas [`Burst`], [`DrawPath`], [`Confetti`]; plus [`state_layer`], [`DISABLED_OPACITY`], [`elevation`], [`reduced_motion`] / [`set_motion_preference`] |
+//! | Motion | [`motion`] (all of it; the main items are also at the crate root): values [`Tween`], [`SpringValue`], [`Stagger`]; element effects [`press_squash`], [`shake`], [`ring_pulse`], [`enter`] / [`exit`] ([`Enter`], [`Exit`]), [`collapse`]; text [`RollingText`], [`TweenNumber`], [`NumberFormat`]; origin [`SlideIndicator`] ([`IndicatorMotion`]), [`Morph`]; canvas [`Burst`], [`DrawPath`], [`Confetti`], [`AiMascot`] ([`AiMascotState`], [`AiMascotCharacter`], [`AiMascotPalette`]); plus [`state_layer`], [`DISABLED_OPACITY`], [`elevation`], [`reduced_motion`] / [`set_motion_preference`] |
 //! | Tests | [`testing`], [`layout_audit`] (feature `test-support`) |
 //!
 //! # Motion
@@ -58,18 +58,23 @@
 mod action_button;
 pub mod activity_feed;
 pub mod agent_dots;
+pub mod ai_mascot;
 pub mod animated_check;
 pub mod async_state;
 pub mod attachments;
 pub mod badge;
 pub mod badge_button;
 mod badge_pop;
+pub mod bar_slider;
+pub mod bidirectional_slider;
 pub mod branch_nav;
 pub mod breadcrumb;
 mod button;
 mod calendar;
 pub mod chart;
 pub mod chart_tooltip;
+pub mod chat;
+pub mod chat_background;
 mod checkbox;
 mod chip;
 pub mod code_block;
@@ -96,11 +101,13 @@ mod field;
 pub mod file_explorer;
 pub mod focus;
 pub mod heatmap;
+pub mod hold_button;
 pub mod hover_card;
 pub mod json_viewer;
 #[cfg(any(test, feature = "test-support"))]
 pub mod layout_audit;
 pub mod layout_probe;
+pub mod like_button;
 mod list;
 pub mod loading_button;
 mod measure;
@@ -117,12 +124,14 @@ pub mod pagination;
 mod paint;
 pub mod password_field;
 mod pill;
+pub mod pill_button;
 mod popover;
 pub mod positioner;
 mod press_wiring;
 pub mod progress;
 pub mod radial_meter;
 mod range_calendar;
+pub mod rating_scale;
 pub mod resizable;
 mod rows;
 pub mod save_status;
@@ -135,9 +144,11 @@ pub mod selectable;
 mod setting_row;
 pub mod sidebar_toggle;
 pub mod skeleton;
+pub mod slide_confirm;
 mod slider;
 pub mod sparkline;
 pub mod split_view;
+pub mod star_rating;
 pub mod stat_card;
 pub mod status;
 pub mod steps;
@@ -156,6 +167,9 @@ pub mod toolbar;
 pub mod tooltip;
 pub mod tree_view;
 pub mod undo_history;
+pub mod voice_aura;
+pub mod voice_message_bubble;
+pub mod waveform_player;
 
 /// Test-only log of which overlays were rendered visible in the last frame: gpui never clears the
 /// `debug_bounds` of a frame, so "is this element gone" cannot be asked of `testing::bounds_of`.
@@ -197,6 +211,18 @@ pub use agent_dots::{
     AGENT_DOTS_WEB_DAMPING, AGENT_DOTS_WEB_FALL_STIFFNESS, AGENT_DOTS_WEB_FRAME,
     AGENT_DOTS_WEB_RISE_STIFFNESS, AgentDots, AgentDotsState, agent_dot_pose, simulated_level,
 };
+pub use ai_mascot::{
+    AI_MASCOT_BLOB_BODY_SPRING, AI_MASCOT_BLOB_EARS_SPRING, AI_MASCOT_BLOB_EYES_SPRING,
+    AI_MASCOT_BLOB_FACE_SPRING, AI_MASCOT_BLOB_JELLY_SPRING, AI_MASCOT_BLOB_LIGHT_SPRING,
+    AI_MASCOT_BLOB_LIPS_SPRING, AI_MASCOT_DOT_ARC, AI_MASCOT_DOT_GAP, AI_MASCOT_DOT_HOP,
+    AI_MASCOT_DOT_R, AI_MASCOT_DOT_RATE, AI_MASCOT_DOT_Y, AI_MASCOT_GRAVITY,
+    AI_MASCOT_JELLY_BODY_SPRING, AI_MASCOT_JELLY_EYES_SPRING, AI_MASCOT_JELLY_FACE_SPRING,
+    AI_MASCOT_JELLY_LIGHT_SPRING, AI_MASCOT_JELLY_LIPS_SPRING, AI_MASCOT_JELLY_SPRING,
+    AI_MASCOT_JUMP, AI_MASCOT_MELT_C, AI_MASCOT_MELT_K, AI_MASCOT_MOTES, AI_MASCOT_RING_C,
+    AI_MASCOT_RING_K, AI_MASCOT_RING_LIMIT, AI_MASCOT_RING_POINTS, AI_MASCOT_RING_S,
+    AI_MASCOT_RINGS, AI_MASCOT_SPARKS, AI_MASCOT_WINDUP, AiMascot, AiMascotCharacter,
+    AiMascotPalette, AiMascotState,
+};
 pub use animated_check::{
     ANIMATED_CHECK_DELAY, ANIMATED_CHECK_DURATION, AnimatedCheck, animated_check_done_at,
 };
@@ -209,6 +235,8 @@ pub use attachments::{
 };
 pub use badge::{Badge, BadgeSize, BadgeTone, badge_colors};
 pub use badge_button::BadgeButton;
+pub use bar_slider::BarSlider;
+pub use bidirectional_slider::{BidirectionalIcons, BidirectionalSlider};
 pub use branch_nav::{
     BRANCH_NAV_CHEVRON_DURATION, BRANCH_NAV_DRAW_DURATION, BRANCH_NAV_FOLD_DURATION,
     BRANCH_NAV_GAP, BRANCH_NAV_GUTTER, BRANCH_NAV_ICON_DOWN, BRANCH_NAV_ICON_UP,
@@ -223,12 +251,28 @@ pub use calendar::{
     FLOW_DURATION, SLIDE_DISTANCE, SLIDE_GAP, SLIDE_IN, SLIDE_OUT, SLIDE_TOTAL,
 };
 pub use chart::{
-    CHART_ENTER_DURATION, Chart, ChartDomain, ChartKind, ChartSeries, chart_series_color,
-    compute_chart_domain, contiguous_runs, nearest_point_index, value_to_y, x_of_index,
+    CHART_ENTER_DURATION, Chart, ChartDomain, ChartKind, ChartSeries, PieChart, PieSlice,
+    RadarChart, RadarGrid, RadarSeries, chart_series_color, compute_chart_domain, contiguous_runs,
+    nearest_point_index, value_to_y, x_of_index,
 };
 pub use chart_tooltip::{
     CHART_TOOLTIP_POP_DURATION, ChartTooltip, ChartTooltipEntry, DeltaTrend, compute_delta_pct,
     compute_share_pct, default_format_value, format_delta,
+};
+pub use chat::{
+    CHAT_ACTION_ICON_SET, CHAT_BUBBLE_ENTER, CHAT_BUBBLE_STAGGER, CHAT_COMPOSER_MIN_HEIGHT,
+    CHAT_PENDING_DELAY, CHAT_SCROLL_DURATION, Chat, ChatColorField, ChatColors, ChatConfirmButton,
+    ChatEvent, ChatMessage, ChatMetrics, ChatRole,
+};
+pub use chat_background::{
+    CHAT_BACKGROUND_BASE_SIZE, CHAT_BACKGROUND_BLOB_OPACITY, CHAT_BACKGROUND_BLOB_OPACITY_ENERGY,
+    CHAT_BACKGROUND_BUSY_ENERGY, CHAT_BACKGROUND_BUSY_OFF, CHAT_BACKGROUND_BUSY_ON,
+    CHAT_BACKGROUND_BUSY_SCALE, CHAT_BACKGROUND_CHANGE, CHAT_BACKGROUND_DOT_ALPHA,
+    CHAT_BACKGROUND_FADE, CHAT_BACKGROUND_GRAIN, CHAT_BACKGROUND_GRID_ALPHA, CHAT_BACKGROUND_LEAN,
+    CHAT_BACKGROUND_OPACITY, CHAT_BACKGROUND_PATTERN_GAP, CHAT_BACKGROUND_PATTERN_SIZE,
+    CHAT_BACKGROUND_SATURATE, CHAT_BACKGROUND_SATURATE_PERCENT, CHAT_BACKGROUND_SCALE_ENERGY,
+    ChatBackground, ChatBackgroundOptions, ChatBackgroundPreset, ChatBackgroundResolved,
+    ChatBackgroundVariant, busy_progress, layer_opacity, layer_scale, orbit_seconds, saturate,
 };
 pub use checkbox::{Checkbox, RadioCard, RadioCards, RadioGroup};
 pub use chip::{Chip, ChipKind, ChipTagSize};
@@ -283,6 +327,12 @@ pub use file_explorer::{
 };
 pub use focus::{FocusNext, FocusPrev, InputModality, debug_force_focus_ring, input_modality};
 pub use heatmap::{Heatmap, HeatmapDay, HeatmapPalette, heatmap_level, heatmap_level_color};
+pub use hold_button::{
+    HOLD_BURST_COUNT, HOLD_BURST_DISTANCE, HOLD_CHECK_DELAY, HOLD_CHECK_DURATION,
+    HOLD_COLOR_DURATION, HOLD_DURATION, HOLD_FONT_SIZE, HOLD_GAP, HOLD_LABEL_IN, HOLD_LABEL_OUT,
+    HOLD_MIN_HEIGHT, HOLD_MIN_WIDTH, HOLD_PADDING_X, HOLD_RADIUS, HOLD_RELEASE_DURATION,
+    HOLD_RESET_AFTER, HOLD_RESET_DURATION, HOLD_SCALE, HoldButton, HoldPhase, HoldTone,
+};
 pub use hover_card::{
     HOVER_CARD_CLOSE_DELAY, HOVER_CARD_EDGE, HOVER_CARD_ENTER_DURATION, HOVER_CARD_ENTER_EASE,
     HOVER_CARD_ENTER_SCALE, HOVER_CARD_ENTER_TRAVEL, HOVER_CARD_EXIT_DURATION,
@@ -291,6 +341,10 @@ pub use hover_card::{
     HoverCardPose, HoverCardPreview, hover_card_enter_pose, hover_card_exit_pose,
 };
 pub use json_viewer::{JsonParseError, JsonValue, JsonViewer, json_to_tree, parse_json};
+pub use like_button::{
+    LIKE_COLOR, LIKE_COLOR_2, LIKE_HEIGHT, LIKE_ICON_SIZE, LIKE_RADIUS, LikeButton, LikePose,
+    format_like_count, like_pose_at, next_like_count,
+};
 pub use list::{ListRow, RowStatus, Spinner, StatusGlyph, UniformListScrollHandle, VirtualList};
 pub use loading_button::{
     ERROR_SHAKE_DURATION, LOADING_WIDTH_DURATION, LoadingButton, LoadingState,
@@ -337,6 +391,7 @@ pub use password_field::{
     STRENGTH_LABELS, score_password,
 };
 pub use pill::{Pill, PillSize};
+pub use pill_button::PillButton;
 pub use popover::{Cancel as PopoverCancel, Placement, Popover, SHEET_BELOW_WIDTH};
 pub use positioner::{
     Align, PositionRequest, Positioned, ResolvedPosition, Side, clamp_to_bounds,
@@ -354,6 +409,18 @@ pub use range_calendar::{
     BAND_DAY, BAND_GAP, BAND_SPREAD, MONTH_GAP as RANGE_MONTH_GAP,
     POP_DURATION as RANGE_POP_DURATION, POP_SCALE, RANGE_DAY, RANGE_ROW_GAP, RangeCalendar,
     RangeCalendarEvent, RangeSelection, band_duration, band_gap,
+};
+pub use rating_scale::{
+    BODY_GAP, DISABLED_OPACITY as RATING_SCALE_DISABLED_OPACITY, HOVER_LIFT, MARK_POP_DURATION,
+    MARK_POP_SCALE, MESSAGE_SIZE, MOOD_BACK, MOOD_OUT, OPTION_FLEX_BASIS, OPTION_MIN_HEIGHT,
+    OPTIONS_GAP, RADIUS_DURATION, RADIUS_HOVER as RATING_RADIUS_HOVER,
+    RADIUS_REST as RATING_RADIUS_REST, RADIUS_SELECTED as RATING_RADIUS_SELECTED,
+    RADIUS_SENTIMENT as RATING_RADIUS_SENTIMENT,
+    RADIUS_SENTIMENT_SELECTED as RATING_RADIUS_SENTIMENT_SELECTED, ROLL_DURATION, ROOT_SIZE,
+    RatingScale, RatingScaleVariant, SENTIMENT_COPY_SIZE, SENTIMENT_FLEX_BASIS, SENTIMENT_GAP,
+    SENTIMENT_MARK, SENTIMENTS, WAVE_AMPLITUDE, WAVE_BACK, WAVE_MAX_DELAY, WAVE_OUT, WAVE_STAGGER,
+    mood_of, normalize as normalize_rating, option_radius, rating_key_target, scale_caption,
+    wave_delay, wave_offset,
 };
 pub use resizable::{
     Resizable, ResizablePane, SplitDirection, clamp_pane_ratios, normalize_ratios,
@@ -385,11 +452,29 @@ pub use skeleton::{
     SKELETON_PERIOD, Skeleton, SkeletonAnimation, SkeletonKind, skeleton_pulse_at,
     skeleton_shimmer_at,
 };
+pub use slide_confirm::{
+    SLIDE_ACROSS, SLIDE_BLUR_RETURN, SLIDE_BURST_COUNT, SLIDE_BURST_DISTANCE, SLIDE_CHECK_DELAY,
+    SLIDE_CHECK_DURATION, SLIDE_DEFAULT_THRESHOLD, SLIDE_ERROR_DURATION, SLIDE_ERROR_FADE,
+    SLIDE_ERROR_SHAKE, SLIDE_GRAB_IN, SLIDE_GRAB_OUT, SLIDE_GRAB_SCALE, SLIDE_HEIGHT, SLIDE_HOME,
+    SLIDE_ICON_SIZE, SLIDE_INSET, SLIDE_KEY_PAGE_VALUE, SLIDE_KEY_STEP, SLIDE_KEY_STEP_VALUE,
+    SLIDE_LABEL_IN, SLIDE_LABEL_OUT, SLIDE_LABEL_SIZE, SLIDE_MIN_THRESHOLD, SLIDE_MIN_WIDTH,
+    SLIDE_RESET, SLIDE_RESET_AFTER, SLIDE_RETURN, SLIDE_SNAP, SLIDE_SWEEP_OUT, SLIDE_THUMB,
+    SLIDE_WIPE, SlideConfirm, SlideConfirmState, fill_width, rubber_at, slide_key_value,
+    slide_travel, thumb_left,
+};
 pub use slider::{RangeSlider, Slider};
 pub use sparkline::{
     SPARKLINE_DOT_POP_DURATION, SPARKLINE_DRAW_DURATION, Sparkline, sparkline_points,
 };
 pub use split_view::SplitView;
+pub use star_rating::{
+    BURST_COUNT, BURST_DISTANCE, BURST_SIZE, CAPTION_FONT_SIZE, CAPTION_GAP, CAPTION_IN,
+    CAPTION_MIN_WIDTH, CAPTION_OUT, CHOOSE_DURATION, CHOOSE_ROTATION, CHOOSE_SCALE, DEFAULT_LABELS,
+    DISABLED_STAR_OPACITY as STAR_DISABLED_OPACITY, PREVIEW_DURATION, PREVIEW_MIX, PREVIEW_SCALE,
+    PREVIEW_STAGGER, PREVIOUS_DURATION, PREVIOUS_SCALE, PREVIOUS_STAGGER, STAR_COLOR, STAR_GAP,
+    STAR_HIT_PADDING, STAR_SIZE, StarRating, caption_text, choose_rotation, choose_scale,
+    format_value as format_rating_value, preview_scale, previous_scale, star_fill, star_key_target,
+};
 pub use stat_card::{StatCard, TrendDirection};
 pub use status::{STATUS_PULSE_PERIOD_MS, StatusDot, StatusPill, StatusTone, status_pulse_at};
 pub use steps::{
@@ -402,7 +487,7 @@ pub use tabs::{TabItem, Tabs, TabsVariant};
 pub use tag_input::{TagInput, TagInputEvent, TagInputLabels, TagInputSize, TagInputVariant};
 pub use text_field::{
     EnterMode, FieldSize, Nav, TextArea, TextBuf, TextChange, TextField, TextFieldAlt,
-    TextFieldBoundary, TextFieldEvent,
+    TextFieldBoundary, TextFieldEvent, TextHighlight,
 };
 pub use theme_picker::{RADIUS_HOVER, ThemePicker};
 pub use time_field::{TimeField, TimeFieldState, out_of_range};
@@ -423,6 +508,17 @@ pub use tree_view::{
     CheckState, FlatTreeRow, TreeNode, TreeView, flatten_tree, toggle_check_subtree,
 };
 pub use undo_history::{EditIntent, History, UndoHistory};
+pub use voice_aura::{
+    VOICE_AURA_ATTACK, VOICE_AURA_BLOB_STOPS, VOICE_AURA_BLOBS, VOICE_AURA_COLOR_FADE,
+    VOICE_AURA_FLOOR_STOPS, VOICE_AURA_HEIGHT, VOICE_AURA_HIDE, VOICE_AURA_HIDE_EASE,
+    VOICE_AURA_LIGHT_STRENGTH, VOICE_AURA_LOOK_RATE, VOICE_AURA_LOOKS, VOICE_AURA_MAX_FRAME_DELTA,
+    VOICE_AURA_RELEASE, VOICE_AURA_SHOW, VOICE_AURA_SHOW_EASE, VOICE_AURA_WEB_FRAME, VoiceAura,
+    VoiceAuraBlob, VoiceAuraBlobPose, VoiceAuraColors, VoiceAuraLook, VoiceAuraState, mix,
+    voice_aura_blob_pose, voice_aura_clock_step, voice_aura_height, voice_aura_level_step,
+    voice_aura_look, voice_aura_mask, voice_aura_opacity,
+};
+pub use voice_message_bubble::{VoiceDirection, VoiceMessageBubble, VoiceMessageStatus};
+pub use waveform_player::{WaveformPlayer, WaveformStatus};
 
 /// Marker: [`init`] already ran for this app.
 struct KitReady;

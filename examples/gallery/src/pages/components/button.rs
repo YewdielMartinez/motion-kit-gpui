@@ -87,6 +87,24 @@ pub fn render(
                     .on_click(noop),
             ),
         );
+    let celebrate = p
+        .row(24.0)
+        .child(
+            p.cell(
+                p.tr("Celebrar · partículas", "Celebrate · particles"),
+                Button::primary("btn-party", t, p.tr("Completar paso", "Complete step"))
+                    .celebrate(true)
+                    .on_click(noop),
+            ),
+        )
+        .child(
+            p.cell(
+                p.tr("Celebrar · tonal", "Celebrate · tonal"),
+                Button::tonal("btn-party-tonal", t, p.tr("Celebrar", "Celebrate"))
+                    .celebrate(true)
+                    .on_click(noop),
+            ),
+        );
     let states = p
         .row(24.0)
         .child(p.cell(
@@ -136,6 +154,15 @@ pub fn render(
                 )),
                 sizes,
                 None,
+            ),
+            p.example(
+                p.tr("Celebrar", "Celebrate"),
+                Some(p.tr(
+                    "Cada activación lanza 9 pares de partículas de 5 px a 52 px, sin anillo (particle-button). Decorativo: el clic actúa primero y el movimiento reducido no pinta partículas.",
+                    "Every activation fires 9 pairs of 5 px particles flying 52 px, no ring (particle-button). Decoration only: the click acts first and reduced motion paints no particles.",
+                )),
+                celebrate,
+                Some("button-celebrate"),
             ),
             p.example(
                 p.tr("Estados", "States"),

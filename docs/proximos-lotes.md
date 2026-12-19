@@ -8,7 +8,7 @@ Ya cubiertos con otro nombre: `stepper` (StepIndicator), `quantity` (NumberStepp
 `command-search` (CommandPalette), `radio-group` (+RadioCards), `fade-content` (FadeIn),
 `resizable-panel`, `virtual-list`, `radial-chart` (RadialMeter), `heatmap-chart`.
 
-## Estado (2026-12-05)
+## Estado (2026-12-07)
 
 - **Primitivas 1–6 hechas**: `motion::FlowIn` (`flow_in.rs`), `motion::chips` (`chips.rs`), `segment_field.rs`, `dates.rs`,
   curvas GSAP exactas `elastic_out` / `back_out` / `ELASTIC_WEB` (`motion/gsap_curves.rs`), `motion::HoverIntent`
@@ -22,7 +22,26 @@ Ya cubiertos con otro nombre: `stepper` (StepIndicator), `quantity` (NumberStepp
   `IconButton::badge` se queda como extra), DateRangePicker, AgentDots, con página en la galería. Sin probar a mano.
   Faltan en DataTable: vista en tarjetas (`reflow`), deslizar acciones, asa de arrastre, demo «Combinada» y el panel
   `filter-builder` (hoy filtro «contiene» por columna). PageDots sin flechas RTL.
-- Siguiente: lote 11.
+- **Lote 11 hecho**: HoldButton, SlideConfirm, LikeButton, `Button::celebrate`, StarRating, RatingScale,
+  `Slider::origin` + BidirectionalSlider (componente aparte: el web es muy distinto del Slider), BarSlider, PillButton,
+  PieChart, RadarChart, con página en la galería. Sin probar a mano.
+- **Lote 12 hecho** (fuera del plan, pedido por el usuario): arreglos visuales del lote 11 (textos partidos en
+  SlideConfirm/HoldButton, pistas de BidirectionalSlider/BarSlider, relleno redondeado, burbuja oculta en reposo,
+  leyenda de StarRating, centro del donut) y componentes de IA: Chat, ChatBackground (6 variantes, 5 presets,
+  energía, busy), VoiceAura, WaveformPlayer, VoiceMessageBubble y AiMascot (jelly/blob, 8 estados). La página
+  `chat` monta ChatBackground + VoiceAura + Chat como la demo web. Sin audio real (nivel/posición los da la app);
+  degradados radiales y blur aproximados con anillos. Fondos vivos animan mientras se ven (excepción documentada).
+  Sin probar a mano.
+- **Lote 13 hecho** (pedido por el usuario): Chat y ChatBackground iguales al web y personalizables del todo.
+  `Theme.palette` + `Theme::m3_roles()` (los temas a mano usan los roles `oled`, que es lo que pinta el sitio web);
+  ChatBackground con todas las opciones del web (`paused`, `color(slot)`, `saturate`, `opacity`, `lean`, patrón,
+  `surface`, duraciones), transiciones en vivo, `ChatBackgroundOptions`/`resolved()`, degradado radial con rampa CSS
+  compuesta (64 anillos) y matriz `saturate` de Filter Effects; `busy(false)` vuelve a la energía de la app.
+  Chat con `ChatColors` (16 colores) y `ChatMetrics` (14 medidas), `set_colors`/`set_metrics` en vivo, flecha de
+  enviar del web, `add_styled`. Páginas `chat` y `chat-background` con panel «Personalizar» (todas las opciones,
+  presets de tema, «Restablecer») y `pages/customize.rs` reutilizable. Pendiente: grano con textura de ruido real
+  (necesita el crate `image`) y fundido al cambiar de variante. Sin probar a mano.
+- Siguiente: probar a mano la galería (sobre todo lote 12) y decidir el siguiente plan (huecos de DataTable, PageDots RTL).
 
 ## Primitivas que hay que portar antes
 
